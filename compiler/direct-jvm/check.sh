@@ -1,31 +1,7 @@
 #!/usr/bin/env bash
-# Standalone to keep the experiment independent of the bootstrapped compiler.
 set -euo pipefail
-root=$(cd "$(dirname "$0")" && pwd)
-cd "$root"
-if [[ -z ${KOTLIN_CP:-} ]]; then
-    cache=${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1
-    for dependency in org.jetbrains.kotlin/kotlin-compiler-embeddable/2.5.0 \
-        org.jetbrains.kotlin/kotlin-stdlib/2.5.0 org.jetbrains.kotlin/kotlin-reflect/2.5.0 \
-        org.jetbrains.kotlin/kotlin-script-runtime/2.5.0 org.jetbrains/annotations/26.0.2 \
-        org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm/1.11.0; do
-        name=${dependency%/*}
-        jar=("$cache/$dependency"/*/"${name##*/}-${dependency##*/}.jar")
-        [[ -f ${jar[0]} ]] || { echo "Missing $dependency. Set KOTLIN_CP." >&2; exit 1; }
-        KOTLIN_CP="${KOTLIN_CP:+$KOTLIN_CP:}${jar[0]}"
-    done
-fi
-stdlib=${KOTLIN_STDLIB:-$(tr : '\n' <<< "$KOTLIN_CP" | awk '/\/kotlin-stdlib-2[.]5[.]0.jar$/{print;exit}')}
-test -f "$stdlib"
-build=${DIRECT_BUILD_DIR:-$root/build}
-mkdir -p "$build"
-out=$(mktemp -d "$build/check.XXXXXXXX")
-cd "$out"
+source "$(dirname "$0")/build.sh"
 printf '%s' "$stdlib" > sources.cp
-vm=(java -XX:TieredStopAtLevel=1 -XX:ActiveProcessorCount=2 -Xmx2g --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow)
-compiler=("${vm[@]}" -cp "$KOTLIN_CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 25)
-"${compiler[@]}" -Werror -classpath "$KOTLIN_CP" "$root"/src/*.kt -d frontend.jar
-"${compiler[@]}" -Werror -classpath "$KOTLIN_CP:frontend.jar" "$root"/backend/*.kt -d backend.jar
 stock=("${compiler[@]}" -Xcompanion-blocks-and-extensions -Xcollection-literals -jvm-default=no-compatibility -Xlambdas=indy -Xno-param-assertions -Xno-receiver-assertions -Xno-call-assertions)
 direct=("${vm[@]}" -cp "backend.jar:frontend.jar:$KOTLIN_CP" CompilerKt)
 compare() {
