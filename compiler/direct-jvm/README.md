@@ -78,6 +78,51 @@ thread. Startup, classpath preparation, comparison and storage durability
 are outside the measurement. Set `DIRECT_BUILD_DIR` to an absolute path
 with room for 576 published copies. Each run uses a new subdirectory.
 
+## Upstream box tests
+
+Run `bash box.sh` from this directory to compile the upstream box tests
+with the direct compiler inside the Kotlin test framework and run them.
+`DirectJvmFacade` replaces the four K2 steps of the JVM test pipeline.
+The framework still splits files and modules, applies directives and
+preprocessors, and its `JvmBoxRunner` verifies the classes and calls
+`box()`. Besides the libraries of the local check, the script looks for
+kotlin-compiler, kotlin-compiler-internal-test-framework, kotlin-test and
+kotlin-stdlib-jdk8 2.5.0, JUnit 5.14.4 and opentest4j 1.3.0 in the local
+Gradle cache. Set `BOX_CP` and `BOX_KOTLIN_TEST` to use other paths.
+
+```bash
+bash box.sh compiler/testData/codegen/box/enum --only inPackage
+```
+
+Arguments are test data paths relative to the checkout, followed by
+runner options. Without a path the script runs `compiler/testData/codegen/box`.
+Each test ends in one of four states.
+
+* `PASS`: the compiler accepted every module and `box()` returned `OK`.
+* `DECLINED`: the compiler or the facade refused a module. The facade
+  refuses Java sources, scripts, multiplatform modules, language flags
+  and a specific JDK, because the compiler supports none of them.
+* `SKIPPED`: the test is not for the JVM, or upstream mutes it there.
+* `FAIL`: the compiler accepted the test and it then failed verification
+  or returned another result, or the compiler threw another exception.
+
+`tests/box/passing.txt` lists the passing tests. The run fails on any
+`FAIL`, on a listed test that no longer passes and on a passing test
+that is not listed. `--update` adds the unlisted passing tests and never
+removes a line. The script prints the path of a report with the state
+and reason of every test.
+
+The framework is built against the unshaded Kotlin compiler and the
+direct compiler against the embeddable one, so `DirectBridge` runs the
+compiler in its own class loader. The compiler always compiles against
+the running JDK, where the upstream box tests default to a mock JDK. It
+also keeps the flags of the local check, such as no parameter assertions,
+which the upstream tests do not assume. A test that fails the framework
+before the facade runs is skipped: the test data can be newer than the
+2.5.0 framework. On a failure `JvmBoxRunner` tries to print the bytecode
+as text, which finished class files do not support, so it prints that
+exception in place of the listing.
+
 ## Upstream comparison
 
 Run `bash audit.sh` from this directory to check the current checkout's
