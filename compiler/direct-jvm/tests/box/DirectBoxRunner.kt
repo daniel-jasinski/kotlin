@@ -54,7 +54,7 @@ private class Result(val outcome: Outcome, val detail: String = "")
  * failure before the facade ran cannot be the compiler's and is a skip.
  */
 private fun run(path: String): Result {
-    DirectRun.reset()
+    val run = DirectRun.start()
     val test = DirectJvmBoxTest()
     test.initTestInfo(testInfo("DirectJvmBoxTest", path))
     val failure = try {
@@ -66,13 +66,13 @@ private fun run(path: String): Result {
     val problems = failure?.unfold()?.toList().orEmpty()
     val declined = problems.filterIsInstance<DirectDeclined>().firstOrNull()
     return when {
-        DirectRun.mutedForJvm -> Result(Outcome.SKIPPED, "muted for the JVM backend")
+        run.mutedForJvm -> Result(Outcome.SKIPPED, "muted for the JVM backend")
         declined != null -> Result(Outcome.DECLINED, declined.message.orEmpty())
         problems.any { it is TestAbortedException } -> Result(Outcome.SKIPPED, "not a JVM test")
         // The test data can be newer than the framework, which then rejects a directive it does not know.
-        failure != null && !DirectRun.reachedFacade -> Result(Outcome.SKIPPED, "framework: ${failure.summary()}")
+        failure != null && !run.reachedFacade -> Result(Outcome.SKIPPED, "framework: ${failure.summary()}")
         failure != null -> Result(Outcome.FAIL, failure.summary())
-        DirectRun.admittedModules == 0 -> Result(Outcome.SKIPPED, "no module reached the compiler")
+        run.admittedModules == 0 -> Result(Outcome.SKIPPED, "no module reached the compiler")
         else -> Result(Outcome.PASS)
     }
 }
@@ -85,10 +85,8 @@ private fun run(path: String): Result {
  */
 fun main(args: Array<String>) {
     val arguments = RunnerArguments(args)
-    val results = LinkedHashMap<String, Result>()
-    for (path in testFiles(arguments.roots, arguments.only)) {
-        val result = run(path)
-        results[path] = result
+    val results = runTests(testFiles(arguments.roots, arguments.only), arguments.workers, ::run)
+    for ((path, result) in results) {
         if (result.outcome == Outcome.PASS || result.outcome == Outcome.FAIL) println("${result.outcome} $path ${result.detail}".trim())
     }
     arguments.report?.writeText(results.entries.joinToString("") { (path, result) -> "${result.outcome}\t$path\t${result.detail}\n" })

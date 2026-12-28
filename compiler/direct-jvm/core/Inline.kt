@@ -1,0 +1,284 @@
+package org.jetbrains.kotlin.direct
+
+import java.util.concurrent.ConcurrentHashMap
+import org.jetbrains.org.objectweb.asm.ClassReader
+import org.jetbrains.org.objectweb.asm.ClassVisitor
+import org.jetbrains.org.objectweb.asm.MethodVisitor
+import org.jetbrains.org.objectweb.asm.Opcodes
+import org.jetbrains.org.objectweb.asm.Type as AsmType
+import org.jetbrains.org.objectweb.asm.tree.AbstractInsnNode
+import org.jetbrains.org.objectweb.asm.tree.InsnNode
+import org.jetbrains.org.objectweb.asm.tree.InvokeDynamicInsnNode
+import org.jetbrains.org.objectweb.asm.tree.LdcInsnNode
+import org.jetbrains.org.objectweb.asm.tree.MethodInsnNode
+import org.jetbrains.org.objectweb.asm.tree.MethodNode
+import org.jetbrains.org.objectweb.asm.tree.TypeInsnNode
+import org.jetbrains.org.objectweb.asm.tree.VarInsnNode
+import org.jetbrains.org.objectweb.asm.tree.analysis.Analyzer
+import org.jetbrains.org.objectweb.asm.tree.analysis.BasicInterpreter
+import org.jetbrains.org.objectweb.asm.tree.analysis.BasicValue
+import org.jetbrains.org.objectweb.asm.tree.analysis.Frame as AsmFrame
+
+/** How a call is expanded in place. [code] is the bytecode of a library function, null for one of the module. */
+internal class Plan(val inlined: BooleanArray, val code: InlineCode?)
+
+/** A function parameter on the simulated stack or in a simulated local. */
+internal class ParamValue(val slot: Int) : BasicValue(AsmType.getObjectType("java/lang/Object")) {
+    override fun equals(other: Any?) = other is ParamValue && other.slot == slot
+    override fun hashCode() = slot
+}
+
+/**
+ * The bytecode of one library function, with the state of the operand stack
+ * at every instruction. The analysis follows each function parameter from its
+ * slot to its uses, so an expansion can put the body of a lambda where the
+ * parameter is invoked. A parameter with any other use has to be an object.
+ */
+internal class InlineCode(val owner: String, val node: MethodNode) {
+    val frames: Array<AsmFrame<BasicValue>?>
+    val slots: IntArray
+
+    /** Slots of parameters that are only invoked. */
+    val direct = HashSet<Int>()
+    val catches: Boolean get() = node.tryCatchBlocks.isNotEmpty()
+
+    /** Why the code cannot run in another class, or null. */
+    var problem: String? = null
+
+    init {
+        val params = paramDescs(node.desc)
+        val static = node.access and Opcodes.ACC_STATIC != 0
+        var at = if (static) 0 else 1
+        slots = IntArray(params.size) { i -> at.also { at += sizeOf(params[i]) } }
+        for ((i, p) in params.withIndex()) if (p.startsWith("Lkotlin/jvm/functions/Function")) direct.add(slots[i])
+        frames = Analyzer(Tracker(direct.toSet())).analyzeAndComputeMaxs(owner, node)
+        // The parameter is overwritten, or merges with something else.
+        val count = node.instructions.size()
+        for (i in 0 until count) {
+            val frame = frames[i] ?: continue
+            check(node.instructions[i], frame)
+        }
+    }
+
+    private fun escape(v: BasicValue?) { if (v is ParamValue) direct.remove(v.slot) }
+
+    private fun check(insn: AbstractInsnNode, frame: AsmFrame<BasicValue>) {
+        fun top(down: Int) = frame.getStack(frame.stackSize - 1 - down)
+        when (insn) {
+            is VarInsnNode -> if (insn.opcode == Opcodes.ASTORE) {
+                val old = frame.getLocal(insn.`var`)
+                if (insn.`var` in slots && top(0) != old) escape(old)
+            }
+            is MethodInsnNode -> {
+                val count = AsmType.getArgumentCount(insn.desc)
+                val self = if (insn.opcode == Opcodes.INVOKESTATIC) 0 else 1
+                val invoked = insn.name == "invoke" && insn.owner.startsWith("kotlin/jvm/functions/Function")
+                val checked = insn.owner == "kotlin/jvm/internal/Intrinsics" && insn.name == "checkNotNullParameter"
+                for (i in 0 until count + self) {
+                    val v = top(i)
+                    if (invoked && i == count || checked && i == 1) continue
+                    escape(v)
+                }
+                if (insn.owner.startsWith(owner.substringBefore("__") + "$") && insn.name == "<init>") problem = "anonymous class in an inline function"
+                if (insn.owner == "kotlin/jvm/internal/Intrinsics" && insn.name == "needClassReification") problem = "class reification"
+            }
+            is InvokeDynamicInsnNode -> {
+                for (i in 0 until AsmType.getArgumentCount(insn.desc)) escape(top(i))
+                if (insn.bsm.owner != "java/lang/invoke/StringConcatFactory") problem = "lambda in an inline function"
+            }
+            is TypeInsnNode -> if (insn.opcode != Opcodes.NEW && insn.opcode != Opcodes.CHECKCAST) escape(top(0))
+            else -> when (insn.opcode) {
+                Opcodes.ARETURN, Opcodes.ATHROW, Opcodes.IFNULL, Opcodes.IFNONNULL, Opcodes.PUTSTATIC, Opcodes.PUTFIELD, Opcodes.MONITORENTER, Opcodes.MONITOREXIT -> escape(top(0))
+                Opcodes.IF_ACMPEQ, Opcodes.IF_ACMPNE -> { escape(top(0)); escape(top(1)) }
+                Opcodes.AASTORE -> escape(top(0))
+                Opcodes.DUP, Opcodes.DUP_X1, Opcodes.DUP_X2, Opcodes.DUP2, Opcodes.DUP2_X1, Opcodes.DUP2_X2, Opcodes.SWAP -> for (i in 0 until minOf(4, frame.stackSize)) escape(top(i))
+            }
+        }
+    }
+
+    private class Tracker(private val params: Set<Int>) : BasicInterpreter(Opcodes.API_VERSION) {
+        override fun newParameterValue(instance: Boolean, local: Int, type: AsmType): BasicValue = if (local in params) ParamValue(local) else super.newParameterValue(instance, local, type)
+        override fun copyOperation(insn: AbstractInsnNode, value: BasicValue): BasicValue = value
+        override fun unaryOperation(insn: AbstractInsnNode, value: BasicValue): BasicValue? =
+            if (insn.opcode == Opcodes.CHECKCAST && value is ParamValue) value else super.unaryOperation(insn, value)
+        override fun merge(a: BasicValue, b: BasicValue): BasicValue = if (a == b) a else if (a is ParamValue || b is ParamValue) Mixed else super.merge(a, b)
+    }
+
+    private object Mixed : BasicValue(AsmType.getObjectType("java/lang/Object")) {
+        private fun readResolve(): Any = Mixed
+    }
+
+    companion object {
+        private val loaded = ConcurrentHashMap<Library, ConcurrentHashMap<String, Any>>()
+
+        fun load(library: Library, owner: String, name: String, desc: String): InlineCode? =
+            loaded.getOrPut(library) { ConcurrentHashMap() }.getOrPut("$owner.$name$desc") {
+                var found: MethodNode? = null
+                library.path.read("$owner.class")?.let { bytes ->
+                    ClassReader(bytes).accept(object : ClassVisitor(Opcodes.API_VERSION) {
+                        override fun visitMethod(access: Int, n: String, d: String, signature: String?, exceptions: Array<out String>?): MethodVisitor? =
+                            if (n == name && d == desc) MethodNode(Opcodes.API_VERSION, access, n, d, signature, null).also { found = it } else null
+                    }, ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
+                }
+                found?.let { InlineCode(owner, it) } ?: Unit
+            } as? InlineCode
+    }
+}
+
+/** The library functions whose bodies only say that the compiler replaces them. */
+private val replaced = setOf("isInitialized", "typeOf", "enumEntries", "suspendCoroutineUninterceptedOrReturn", "startCoroutineUninterceptedOrReturn", "suspendCoroutine", "contract")
+
+internal class InlinePlans(private val module: Module) {
+    private val analyzed = HashMap<FunctionSymbol, Boolean>()
+
+    fun plan(e: Call): Plan? {
+        val f = e.fn
+        if (!f.isInline || f.intrinsic != null) return null
+        if (f.origin == Origin.SOURCE) return source(e, f)
+        if (f.origin != Origin.KOTLIN) return null
+        if (f.name in replaced) decline("intrinsic ${f.name}")
+        val lambdas = BooleanArray(f.params.size) { i -> candidate(f.params[i], e.args[i]) }
+        val out = f.params.indices.any { (e.args[it]?.real as? LambdaExpr)?.frame?.returnsOut == true }
+        val reified = f.typeParams.any { it.reified }
+        val must = f.inlineOnly || reified || out
+        if (!must && lambdas.none { it }) return null
+        checkReified(f, e.typeArgs)
+        val defaults = f.params.indices.any { e.args[it] == null && f.params[it].vararg == null }
+        val desc = f.desc()
+        val code = if (!defaults) InlineCode.load(module.library, f.body!!, f.jvmName, desc) else defaultCode(f, desc)
+        val problem = when {
+            code == null -> "inline body is missing"
+            code.problem != null -> code.problem
+            out && code.catches -> "return through an inline function that catches"
+            else -> null
+        }
+        if (problem != null) { if (must) decline(problem) else return null }
+        val shift = if (code!!.node.access and Opcodes.ACC_STATIC == 0 || f.receiver == null) 0 else 1
+        for (i in lambdas.indices) if (lambdas[i] && code.slots[i + shift + (if (defaults && f.owner != null) 1 else 0)] !in code.direct) {
+            if ((e.args[i]?.real as? LambdaExpr)?.frame?.returnsOut == true) decline("return from a lambda that is not inlined")
+            lambdas[i] = false
+        }
+        if (!must && lambdas.none { it }) return null
+        return Plan(lambdas, code)
+    }
+
+    private fun defaultCode(f: FunctionSymbol, desc: String): InlineCode? =
+        InlineCode.load(module.library, f.body!!, f.jvmName + "\$default", defaultDesc(f, desc))
+
+    /** The getter of an inline library property. */
+    fun getter(p: PropertySymbol): InlineCode? {
+        if (!p.inlineOnly || p.origin != Origin.KOTLIN) return null
+        val file = p.body ?: decline("inline property")
+        val getter = p.getter!!
+        return InlineCode.load(module.library, file, getter.name, getter.desc!!)?.also { it.problem?.let { why -> decline(why) } } ?: decline("inline body is missing")
+    }
+
+    private fun candidate(p: Param, arg: Expr?): Boolean {
+        if (p.noinline || p.type.nullable || p.type.classType?.symbol !is FunctionClass) return false
+        val x = arg?.real
+        return x is LambdaExpr && x.sam == null || x is GetLocal && x.local.inlineable && !x.local.escapes
+    }
+
+    private fun source(e: Call, f: FunctionSymbol): Plan? {
+        analyze(f)
+        val frame = f.frame ?: decline("inline function without a body")
+        val lambdas = BooleanArray(f.params.size) { i -> candidate(f.params[i], e.args[i]) && !frame.params[i].escapes }
+        for (i in lambdas.indices) if (!lambdas[i] && (e.args[i]?.real as? LambdaExpr)?.frame?.returnsOut == true) decline("return from a lambda that is not inlined")
+        val reified = f.typeParams.any { it.reified }
+        if (!reified && lambdas.none { it }) return null
+        checkReified(f, e.typeArgs)
+        return Plan(lambdas, null)
+    }
+
+    private fun checkReified(f: FunctionSymbol, args: List<Type>) {
+        for ((i, p) in f.typeParams.withIndex()) if (p.reified) {
+            val t = settled(args[i])
+            if (t is ParamType && !t.param.reified || t is InterType || t.isClass("kotlin/Nothing")) decline("type argument for a reified parameter")
+        }
+    }
+
+    /**
+     * Checks how an inline function uses its function parameters. One that a
+     * lambda or class captures has to be an object. Any use as a value breaks
+     * the rules of the language.
+     */
+    fun analyze(f: FunctionSymbol) {
+        when (analyzed[f]) {
+            true -> return
+            false -> decline("recursive inline function")
+            null -> Unit
+        }
+        analyzed[f] = false
+        val frame = f.frame ?: return
+        for (d in frame.defaults.values) visit(d, false)
+        frame.body?.let { visit(it, false) }
+        analyzed[f] = true
+    }
+
+    private fun use(l: Local, nested: Boolean) {
+        if (!nested) return
+        if (l.param?.crossinline != true) decline("inline parameter in a closure")
+        l.escapes = true
+    }
+
+    private fun visit(expr: Expr, nested: Boolean) {
+        val e = expr.real
+        when (e) {
+            is GetLocal -> if (e.local.inlineable) decline("inline parameter used as a value")
+            is LambdaExpr -> e.frame.children { visit(it, true) }
+            is DeclareFunction -> e.fn.frame?.children { visit(it, true) }
+            is DeclareClass -> classBodies(e.symbol)
+            is New -> {
+                (e.ctor.owner as? SourceClass)?.let { if (it.anonymous) classBodies(it) }
+                e.children { visit(it, nested) }
+            }
+            is Call -> {
+                val plan = plan(e)
+                val callee = e.dispatch
+                if (callee is GetLocal && callee.local.inlineable && e.fn.owner is FunctionClass) use(callee.local, nested) else callee?.let { visit(it, nested) }
+                e.receiver?.let { visit(it, nested) }
+                for ((i, a) in e.args.withIndex()) {
+                    val x = a?.real ?: continue
+                    if (x is GetLocal && x.local.inlineable) {
+                        val p = e.fn.params[i]
+                        if (!e.fn.isInline || p.noinline || p.type.classType?.symbol !is FunctionClass) decline("inline parameter used as a value")
+                        use(x.local, nested)
+                        if (plan?.inlined?.get(i) != true) x.local.escapes = true
+                    } else if (x is LambdaExpr && plan?.inlined?.get(i) == true) x.frame.children { visit(it, nested) }
+                    else visit(x, nested)
+                }
+            }
+            else -> e.children { visit(it, nested) }
+        }
+    }
+
+    private fun classBodies(c: SourceClass) {
+        for (f in c.allDeclaredFunctions) f.frame?.children { visit(it, true) }
+        for (p in c.allDeclaredProperties) {
+            p.initial?.let { visit(it, true) }
+            p.getterFrame?.children { visit(it, true) }
+            p.setterFrame?.children { visit(it, true) }
+        }
+        c.initFrame?.children { visit(it, true) }
+        c.superCall?.let { visit(it, true) }
+    }
+}
+
+/** `f$default` takes the instance, every parameter, one mask for each 32 of them and a marker. */
+internal fun defaultDesc(f: FunctionSymbol, desc: String): String {
+    val masks = "I".repeat((f.params.size + 31) / 32)
+    // Such a parameter is an object here and not in the function itself.
+    if (f.params.any { it.type is ParamType && isPrimitive(descOf(it.type)) }) decline("default beside a type parameter with a primitive bound")
+    val params = desc.substring(1, desc.indexOf(')'))
+    if (f.isConstructor) return "($params${masks}Lkotlin/jvm/internal/DefaultConstructorMarker;)V"
+    val self = if (f.owner != null) "L${f.owner!!.jvmName};" else ""
+    return "($self$params$masks$OBJECT)" + desc.substringAfter(')')
+}
+
+/** Skips the instructions that only feed a check of an inlined lambda. */
+internal fun isInlineMarker(insn: AbstractInsnNode): Boolean = insn is MethodInsnNode && insn.owner == "kotlin/jvm/internal/InlineMarker"
+internal val AbstractInsnNode.constant: Any? get() = when (this) {
+    is LdcInsnNode -> cst
+    is InsnNode -> if (opcode in Opcodes.ICONST_M1..Opcodes.ICONST_5) opcode - Opcodes.ICONST_0 else null
+    else -> null
+}

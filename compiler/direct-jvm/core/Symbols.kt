@@ -1,0 +1,383 @@
+package org.jetbrains.kotlin.direct
+
+import java.nio.file.Path
+
+enum class ClassKind { CLASS, INTERFACE, ENUM, ENUM_ENTRY, ANNOTATION, OBJECT }
+enum class Modality { FINAL, OPEN, ABSTRACT, SEALED }
+enum class Visibility { PRIVATE, PROTECTED, INTERNAL, PUBLIC, PACKAGE, LOCAL }
+enum class Origin { SOURCE, KOTLIN, JAVA, BUILTIN }
+
+/** A class id is `package/path/Outer.Nested`. Members are those the class itself declares. */
+abstract class ClassSymbol(val id: String, val origin: Origin) {
+    abstract val kind: ClassKind
+    abstract val modality: Modality
+    abstract val visibility: Visibility
+    abstract val outer: ClassSymbol?
+    open val inner: Boolean get() = false
+    open val data: Boolean get() = false
+    open val value: Boolean get() = false
+    open val functional: Boolean get() = false
+    open val companionObject: Boolean get() = false
+
+    /** Own parameters, then those of the outer classes an inner class can see. */
+    abstract val params: List<TypeParam>
+    abstract val supertypes: List<ClassType>
+    abstract val constructors: List<FunctionSymbol>
+    abstract fun functions(name: String): List<FunctionSymbol>
+    abstract fun properties(name: String): List<PropertySymbol>
+    abstract fun nested(name: String): ClassSymbol?
+    abstract val companion: ClassSymbol?
+    abstract val memberNames: Set<String>
+    open val sealedInheritors: List<ClassSymbol>? get() = null
+    open val entries: List<PropertySymbol> get() = emptyList()
+
+    /** Static Java members, in a separate scope because a subclass sees them without an instance. */
+    open fun staticFunctions(name: String): List<FunctionSymbol> = emptyList()
+    open fun staticProperties(name: String): List<PropertySymbol> = emptyList()
+
+    val name: String = id.substringAfterLast('/').substringAfterLast('.')
+    val pack: String = id.substringBeforeLast('/', "")
+    abstract val jvmName: String
+    val superclass: ClassSymbol? get() = supertypes.firstOrNull { !it.symbol.isInterface }?.symbol
+    val isInterface: Boolean get() = kind == ClassKind.INTERFACE || kind == ClassKind.ANNOTATION
+    val isObject: Boolean get() = kind == ClassKind.OBJECT
+
+    private var notNull: ClassType? = null
+    private var orNull: ClassType? = null
+    fun plain(nullable: Boolean): ClassType =
+        if (nullable) orNull ?: ClassType(this, emptyList(), true).also { orNull = it }
+        else notNull ?: ClassType(this, emptyList(), false).also { notNull = it }
+
+    /** The type of `this` inside the class. */
+    val self: ClassType by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (params.isEmpty()) plain(false) else ClassType(this, params.map { Arg(Variance.INV, it.type) }, false)
+    }
+
+    /** Every supertype by symbol, in terms of this class's own parameters. */
+    val ancestry: Map<ClassSymbol, ClassType> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val result = LinkedHashMap<ClassSymbol, ClassType>()
+        result[this] = self
+        for (parent in supertypes) {
+            if (parent.symbol === this) decline("cyclic hierarchy")
+            val subst = substOf(parent)
+            for ((symbol, view) in parent.symbol.ancestry) if (symbol !in result) result[symbol] = subst(view) as ClassType
+        }
+        result
+    }
+
+    private val scopes = java.util.concurrent.ConcurrentHashMap<String, List<Member<FunctionSymbol>>>()
+    private val propertyScopes = java.util.concurrent.ConcurrentHashMap<String, List<Member<PropertySymbol>>>()
+
+    /** Declared and inherited functions, without those another one in the list overrides. */
+    fun allFunctions(name: String): List<Member<FunctionSymbol>> {
+        scopes[name]?.let { return it }
+        return inherit(functions(name), { it.allFunctions(name) }, ::overrides).also { scopes[name] = it }
+    }
+
+    fun allProperties(name: String): List<Member<PropertySymbol>> {
+        propertyScopes[name]?.let { return it }
+        return inherit(properties(name), { it.allProperties(name) }, ::overridesProperty).also { propertyScopes[name] = it }
+    }
+
+    private inline fun <S : CallableSymbol> inherit(
+        own: List<S>, inherited: (ClassSymbol) -> List<Member<S>>, overrides: (S, Subst, S, Subst) -> Boolean,
+    ): List<Member<S>> {
+        val result = ArrayList<Member<S>>(own.size)
+        for (f in own) result.add(Member(f, self))
+        for (parent in supertypes) {
+            val subst = substOf(parent)
+            for (m in inherited(parent.symbol)) {
+                if (m.symbol.visibility == Visibility.PRIVATE) continue
+                val view = subst(m.owner) as ClassType
+                val at = result.indexOfFirst { overrides(it.symbol, substOf(it.owner), m.symbol, substOf(view)) }
+                if (at < 0) result.add(Member(m.symbol, view))
+                else {
+                    // Neither overrides the other when both are inherited. The one from the subtype wins, then an implementation, then the narrower result.
+                    val known = result[at]
+                    if (known.symbol.owner !== this && (m.symbol.owner !== known.symbol.owner && m.symbol.owner!!.ancestry.containsKey(known.symbol.owner!!) ||
+                        known.symbol.modality == Modality.ABSTRACT && (m.symbol.modality != Modality.ABSTRACT || !known.symbol.owner!!.ancestry.containsKey(m.symbol.owner!!) && narrower(Member(m.symbol, view), known) < 0))
+                    ) result[at] = Member(m.symbol, view)
+                }
+            }
+        }
+        return result
+    }
+
+    override fun toString() = id
+}
+
+/** Whether a call can leave the parameter out. An override takes its defaults from what it overrides. */
+internal fun FunctionSymbol.hasDefault(i: Int): Boolean = params[i].default || defaultSource(i) != null
+
+/** The overridden function that declares the default of a parameter. */
+internal fun FunctionSymbol.defaultSource(i: Int): Member<FunctionSymbol>? {
+    val c = owner ?: return null
+    if (!isOverride && origin == Origin.SOURCE || params[i].default) return null
+    for (parent in c.supertypes) {
+        val view = substOf(parent)
+        for (m in parent.symbol.allFunctions(name)) {
+            if (m.symbol.params.size != params.size) continue
+            val owner = view(m.owner) as ClassType
+            if (!overrides(this, Subst.NONE, m.symbol, substOf(owner))) continue
+            if (m.symbol.params[i].default) return Member(m.symbol, owner)
+            m.symbol.defaultSource(i)?.let { return Member(it.symbol, substOf(owner)(it.owner) as ClassType) }
+        }
+    }
+    return null
+}
+
+/** A callable and the supertype it was found in, in terms of the class that was searched. */
+class Member<S : CallableSymbol>(val symbol: S, val owner: ClassType)
+
+internal fun substOf(t: ClassType): Subst =
+    if (t.args.isEmpty()) Subst.NONE else Subst(t.symbol.params, t.args.map { if (it.variance == Variance.INV) it.type else capture(it, t) })
+
+private fun capture(arg: Arg, t: ClassType): Type {
+    val declared = t.symbol.params[t.args.indexOf(arg)].bounds.firstOrNull { it !is ParamType && !recursive(it) }
+    val upper = when (arg.variance) {
+        Variance.OUT -> arg.type
+        else -> declared ?: Builtins.anyOrNull
+    }
+    return CapturedType(arg, upper)
+}
+
+private fun recursive(t: Type): Boolean = when (t) {
+    is ClassType -> t.args.any { it.variance != Variance.STAR && recursive(it.type) }
+    is FlexType -> recursive(t.lower)
+    else -> t is ParamType
+}
+
+internal fun overrides(f: FunctionSymbol, fs: Subst, g: FunctionSymbol, gs: Subst): Boolean {
+    if (f.params.size != g.params.size || f.typeParams.size != g.typeParams.size || (f.receiver == null) != (g.receiver == null)) return false
+    if (f.contexts != g.contexts) return false
+    val generic = if (g.typeParams.isEmpty()) gs else Subst.of(g.typeParams, f.typeParams.map { it.type }).then(gs)
+    if (f.receiver != null && !sameParam(fs(f.receiver!!), generic(g.receiver!!))) return false
+    return f.params.indices.all { sameParam(fs(f.params[it].type), generic(g.params[it].type)) }
+}
+
+internal fun overridesProperty(f: PropertySymbol, fs: Subst, g: PropertySymbol, gs: Subst): Boolean {
+    if ((f.receiver == null) != (g.receiver == null)) return false
+    // A Java field hides a field, but no property.
+    if (f.origin == Origin.JAVA && g.origin != Origin.JAVA) return false
+    val generic = if (g.typeParams.size != f.typeParams.size) return false else Subst.of(g.typeParams, f.typeParams.map { it.type }).then(gs)
+    return f.receiver == null || sameParam(fs(f.receiver!!), generic(g.receiver!!))
+}
+
+/** Parameter types agree for overriding when they are equal up to the uncertainty of a Java type. */
+private fun sameParam(a: Type, b: Type): Boolean = a == b || when {
+    a is FlexType && b is FlexType -> sameParam(a.lower, b.lower) || sameParam(a.upper, b.upper)
+    a is FlexType -> sameParam(a.lower, b) || sameParam(a.upper, b) || admitsNull(b).let { sameParam(a.lower.with(it), b) || sameParam(a.upper.with(it), b) }
+    b is FlexType -> sameParam(b, a)
+    a is ClassType && b is ClassType -> a.symbol === b.symbol && a.nullable == b.nullable && a.args.size == b.args.size &&
+        a.args.indices.all {
+            // `Collection<out E>` is `Collection<E>`, since the class declares the parameter so.
+            val declared = a.symbol.params[it].variance
+            fun use(v: Variance) = if (v == declared) Variance.INV else v
+            use(a.args[it].variance) == use(b.args[it].variance) && sameParam(a.args[it].type, b.args[it].type)
+        }
+    else -> false
+}
+
+class Param(
+    val name: String, var type: Type, val default: Boolean = false, val vararg: Type? = null,
+    val crossinline: Boolean = false, val noinline: Boolean = false,
+) {
+    /** The syntax node, for a parameter of a source declaration. */
+    var node = -1
+    var local: Local? = null
+}
+
+sealed class CallableSymbol(val name: String) {
+    var owner: ClassSymbol? = null
+    var pack: String = ""
+    var origin = Origin.SOURCE
+    var visibility = Visibility.PUBLIC
+    var modality = Modality.FINAL
+    var typeParams: List<TypeParam> = emptyList()
+    var receiver: Type? = null
+
+    /** The number of leading [FunctionSymbol.params] that are context parameters. */
+    var contexts = 0
+    var isStatic = false
+    var isOverride = false
+    var isExternal = false
+    var isInline = false
+    var hidden = false
+    var lowPriority = false
+    var optIn: List<String> = emptyList()
+
+    /** The class file with the bytecode of an inline member, when it is not [jvmOwner]. */
+    var body: String? = null
+    var inlineOnly = false
+    var contract: Pair<org.jetbrains.kotlin.metadata.ProtoBuf.Contract, ProtoSource>? = null
+
+    /** Whether a caller should use the result, or null when nobody asked yet. */
+    var returnStatus: org.jetbrains.kotlin.metadata.ProtoBuf.ReturnValueStatus? = null
+    var notes: List<Note> = emptyList()
+    val deprecated: Boolean get() = notes.any { it.id == "kotlin/Deprecated" }
+
+    /** Whether nothing can override the member, whatever its declaration says. */
+    val closed: Boolean get() = modality == Modality.FINAL || (owner as? SourceClass)?.let { it.modality == Modality.FINAL && it.kind != ClassKind.ENUM || it.kind == ClassKind.OBJECT } == true
+
+    /** The class file that holds the member. */
+    var jvmOwner: String = ""
+    var file: SourceFile? = null
+    var node = -1
+    var scope: Scope? = null
+}
+
+class FunctionSymbol(name: String) : CallableSymbol(name) {
+    var params: List<Param> = emptyList()
+    private var type: Type? = null
+    private var pending: (() -> Type)? = null
+    var result: Type
+        get() = type ?: pending!!().also { type = it }
+        set(value) { type = value }
+    fun infer(compute: () -> Type) { pending = compute }
+    val inferred: Boolean get() = type != null
+
+    var isConstructor = false
+    var isOperator = false
+    var isInfix = false
+    var isSuspend = false
+    var isTailrec = false
+    var lambdaOverload = false
+    var stableNames = true
+    var jvmName: String = name
+
+    /** Null until the back end erases the declared types. */
+    var jvmDesc: String? = null
+
+    /** Marks a constructor or function that a SAM conversion or an intrinsic replaces. */
+    var intrinsic: String? = null
+    var primary = false
+
+    /** The resolved body of a source function, null until something resolves it. */
+    var frame: Frame? = null
+
+    /** The constructor a secondary constructor starts with, null for an implicit call of the superclass. */
+    var delegation: New? = null
+    var delegatesToThis = false
+    override fun toString() = (owner?.id ?: pack) + "." + name
+}
+
+class PropertySymbol(name: String) : CallableSymbol(name) {
+    private var known: Type? = null
+    private var pending: (() -> Type)? = null
+    var type: Type
+        get() = known ?: pending!!().also { known = it }
+        set(value) { known = value }
+    fun infer(compute: () -> Type) { pending = compute }
+
+    var isVar = false
+    var isConst = false
+    var isLateinit = false
+    var constant: Any? = null
+    var setterVisibility = Visibility.PUBLIC
+
+    /** Accessor methods, null when the property is read or written through its field. */
+    var getter: Accessor? = null
+    var setter: Accessor? = null
+    var fieldName: String? = null
+    var fieldDesc: String? = null
+    var fieldStatic = false
+    var fieldOwner: String = ""
+    var hasField = false
+    var delegated = false
+    var customGetter = false
+    var enumEntry: ClassSymbol? = null
+
+    /** The Java accessors behind a synthetic property. */
+    var javaGetter: FunctionSymbol? = null
+    var javaSetter: FunctionSymbol? = null
+    var param: Param? = null
+    var jvmField = false
+
+    /** The source annotates the property itself, for which a method carries the annotations. */
+    var annotated = false
+    var getterNode = -1
+    var setterNode = -1
+    var getterFrame: Frame? = null
+    var setterFrame: Frame? = null
+    var initial: Expr? = null
+
+    /** The type written in the source or known since, null while it still depends on a body. */
+    val declaredType: Type? get() = known
+    var delegateField: PropertySymbol? = null
+    var delegateType: Type? = null
+    override fun toString() = (owner?.id ?: pack) + "." + name
+}
+
+class Accessor(val name: String, val desc: String?)
+
+/** A local variable, parameter or temporary. */
+class Local(val name: String, var type: Type, val isVar: Boolean) {
+    var reassigned = false
+
+    /** Used by a method other than the one that declares it. */
+    var crossed = false
+
+    /** A function parameter of an inline function that the body uses as a value. */
+    var escapes = false
+    var lateinit = false
+    var delegate: DelegateAccess? = null
+
+    /** Declared without a value, so reads and writes depend on the flow. */
+    var uninitialized = false
+
+    /** A constructor parameter that is also a `var`, so its name means the property. */
+    var shared = false
+
+    /** The stable value this one is a copy of. */
+    var alias: Any? = null
+    var owner: Any? = null
+    var inlineable = false
+    var node = -1
+    var param: Param? = null
+    override fun toString() = name
+}
+
+class DelegateAccess(val holder: Local, val property: PropertySymbol)
+
+/** The fundamental types. A process has one standard library, so they are the same objects for every compilation. */
+object Builtins {
+    lateinit var library: Library
+        private set
+    private var source: List<Path> = emptyList()
+
+    /** The JDK and the standard library, which every other library builds on. */
+    @Synchronized
+    fun platform(standard: List<Path>): Library {
+        if (source.isEmpty()) {
+            library = Library(ClassPath(standard))
+            source = standard
+        }
+        if (source != standard) decline("another standard library")
+        return library
+    }
+
+    private fun type(id: String) = lazy { (library.classOrNull(id) ?: error("Missing $id")).plain(false) }
+    val any by type("kotlin/Any")
+    val anyOrNull by lazy { any.with(true) }
+    val nothing by type("kotlin/Nothing")
+    val nothingOrNull by lazy { nothing.with(true) }
+    val unit by type("kotlin/Unit")
+    val string by type("kotlin/String")
+    val boolean by type("kotlin/Boolean")
+    val int by type("kotlin/Int")
+    val long by type("kotlin/Long")
+    val short by type("kotlin/Short")
+    val byte by type("kotlin/Byte")
+    val char by type("kotlin/Char")
+    val float by type("kotlin/Float")
+    val double by type("kotlin/Double")
+    val throwable by type("kotlin/Throwable")
+    fun array(element: Type, variance: Variance = Variance.INV) =
+        ClassType(library.classOrNull("kotlin/Array")!!, listOf(Arg(variance, element)), false)
+}
+
+internal val primitives = mapOf(
+    "kotlin/Int" to "I", "kotlin/Long" to "J", "kotlin/Short" to "S", "kotlin/Byte" to "B",
+    "kotlin/Char" to "C", "kotlin/Boolean" to "Z", "kotlin/Float" to "F", "kotlin/Double" to "D",
+)
+internal val primitiveArrays = primitives.entries.associate { (k, v) -> k + "Array" to "[$v" }

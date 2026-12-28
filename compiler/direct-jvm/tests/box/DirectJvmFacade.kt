@@ -4,6 +4,7 @@ import org.jetbrains.kotlin.codegen.state.GenerationState
 import org.jetbrains.kotlin.descriptors.impl.ModuleDescriptorImpl
 import org.jetbrains.kotlin.fileClasses.JvmSimpleFileClassInfo
 import org.jetbrains.kotlin.ir.declarations.IrClass
+import org.jetbrains.kotlin.load.kotlin.PackagePartClassUtils
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.storage.LockBasedStorageManager
@@ -30,16 +31,16 @@ private object NoIrClasses : JvmBackendClassResolver {
     override fun resolveToClasses(type: Type): List<IrClass> = emptyList()
 }
 
-/** What the facade saw during the current test. The runner resets it before each test. */
-object DirectRun {
+/** What the facade saw during a test. The runner takes a new one for each test, which runs on one thread. */
+class DirectRun {
     var reachedFacade = false
     var admittedModules = 0
     var mutedForJvm = false
 
-    fun reset() {
-        reachedFacade = false
-        admittedModules = 0
-        mutedForJvm = false
+    companion object {
+        private val runs = ThreadLocal.withInitial { DirectRun() }
+        val current: DirectRun get() = runs.get()
+        fun start(): DirectRun = DirectRun().also { runs.set(it) }
     }
 }
 
@@ -56,11 +57,12 @@ class DirectJvmFacade(private val testServices: TestServices) : AbstractTestFaca
     override fun shouldTransform(module: TestModule): Boolean = true
 
     override fun transform(module: TestModule, inputArtifact: ResultingArtifact.Source): BinaryArtifacts.Jvm {
-        DirectRun.reachedFacade = true
-        if (testServices.codegenSuppressionChecker.failuresInModuleAreIgnored(module)) DirectRun.mutedForJvm = true
+        val run = DirectRun.current
+        run.reachedFacade = true
+        if (testServices.codegenSuppressionChecker.failuresInModuleAreIgnored(module)) run.mutedForJvm = true
         val input = directInput(testServices, module)
         val output = DirectCompiler.compile(input)
-        DirectRun.admittedModules++
+        run.admittedModules++
 
         val state = GenerationState(
             testServices.compilerConfigurationProvider.getProject(module),
@@ -78,7 +80,7 @@ class DirectJvmFacade(private val testServices: TestServices) : AbstractTestFaca
         return files.mapNotNull { file ->
             val text = testServices.sourceFileProvider.getContentOfSourceFile(file)
             val pack = packageDirective.find(text)?.groupValues?.get(1).orEmpty().replace("`", "")
-            val name = file.toLightTreeShortName().removeSuffix(".kt").replaceFirstChar { it.uppercase() } + "Kt"
+            val name = PackagePartClassUtils.getFilePartShortName(file.toLightTreeShortName())
             val facade = if (pack.isEmpty()) name else "$pack.$name"
             if ("${facade.replace('.', '/')}.class" !in outputs) return@mapNotNull null
             SourceFileInfo(sourceFiles.getValue(file), JvmSimpleFileClassInfo(FqName(facade), false))

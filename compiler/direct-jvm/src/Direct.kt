@@ -9,6 +9,14 @@ import org.jetbrains.kotlin.com.intellij.psi.tree.TokenSet
 import org.jetbrains.kotlin.lexer.KotlinLexer
 import org.jetbrains.kotlin.lexer.KtTokens.*
 
+/** Receives the nodes of one file in source order. [open] and [close] nest. */
+interface SyntaxSink {
+    fun begin(capacity: Int)
+    fun token(type: IElementType, start: Int, end: Int)
+    fun open(type: IElementType, start: Int, end: Int)
+    fun close()
+}
+
 /** Per-worker input cursor. KotlinParsing supplies the grammar including expression precedence. */
 class DirectParser : UserDataHolderBase(), SemanticWhitespaceAwarePsiBuilder {
     private val lexer = KotlinLexer()
@@ -38,7 +46,18 @@ class DirectParser : UserDataHolderBase(), SemanticWhitespaceAwarePsiBuilder {
     private var prev = IntArray(4096)
 
     fun parse(tree: Tree) {
-        text=tree.text
+        read(tree.text)
+        write(tree)
+    }
+
+    /** Parses [source] into [sink], without the string kinds of a [Tree]. */
+    fun parse(source: String, sink: SyntaxSink) {
+        read(source)
+        write(sink)
+    }
+
+    private fun read(source: String) {
+        text=source
         used=1
         tail=0
         next[0]=0
@@ -78,7 +97,6 @@ class DirectParser : UserDataHolderBase(), SemanticWhitespaceAwarePsiBuilder {
         pos=skip(0)
         KotlinParsing.createForTopLevelNonLazy(this).parseFile()
         check(eof())
-        write(tree)
     }
 
     private fun skip(start:Int):Int {
@@ -115,6 +133,26 @@ class DirectParser : UserDataHolderBase(), SemanticWhitespaceAwarePsiBuilder {
             event=next[event]
         }
         check(parent<0 && cursor==count)
+    }
+    private fun write(sink: SyntaxSink) {
+        var event = next[0]
+        var cursor = skip(0)
+        sink.begin(count + used)
+        while (event != 0) {
+            val m = marks[event shr 1]
+            val opening = event and 1 == 0
+            val limit = if (opening) m.first else m.limit
+            while (cursor < limit) {
+                sink.token(tokens[cursor]!!, offsets[cursor], offsets[cursor + 1])
+                cursor = skip(cursor + 1)
+            }
+            if (opening) {
+                require(m.issue == null) { "${m.issue} at ${m.startOffset}" }
+                sink.open(m.type!!, m.startOffset, m.endOffset)
+                if (m.collapsed) cursor = m.limit
+            } else sink.close()
+            event = next[event]
+        }
     }
     private fun link(before:Int, id:Int) {
         val after=next[before]

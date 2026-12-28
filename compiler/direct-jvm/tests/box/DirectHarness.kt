@@ -2,10 +2,14 @@ import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.net.URLClassLoader
+import java.util.concurrent.Executors
 import org.jetbrains.kotlin.cli.jvm.config.jvmClasspathRoots
 import org.jetbrains.kotlin.cli.jvm.config.jvmModularRoots
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.ASSERTIONS_MODE
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.JDK_KIND
+import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.LAMBDAS
+import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.SAM_CONVERSIONS
 import org.jetbrains.kotlin.test.directives.LanguageSettingsDirectives
 import org.jetbrains.kotlin.test.model.TestFile
 import org.jetbrains.kotlin.test.model.TestModule
@@ -27,7 +31,7 @@ class DirectDeclined(val stage: String, reason: String) : RuntimeException("$sta
 /**
  * Loads the direct compiler in a class loader that shares only the JDK with
  * the test framework. `direct.jvm.classpath` names the bridge, the compiler
- * and its libraries. `direct.jvm.cache` is where it keeps classpath indexes.
+ * and its libraries.
  */
 internal object DirectCompiler {
     private const val DECLINED = "direct-jvm declined: "
@@ -35,7 +39,7 @@ internal object DirectCompiler {
     private val bridge: Any by lazy {
         val urls = System.getProperty("direct.jvm.classpath").split(File.pathSeparator).map { File(it).toURI().toURL() }
         val loader = URLClassLoader(urls.toTypedArray(), ClassLoader.getPlatformClassLoader())
-        loader.loadClass("DirectBridge").getConstructor(String::class.java).newInstance(System.getProperty("direct.jvm.cache"))
+        loader.loadClass("DirectBridge").getConstructor().newInstance()
     }
     private val entry: Method by lazy { bridge.javaClass.getMethod("compile", Array<String>::class.java) }
 
@@ -48,8 +52,7 @@ internal object DirectCompiler {
             val cause = e.targetException
             val message = cause.message
             if (cause !is UnsupportedOperationException || message == null || !message.startsWith(DECLINED)) throw cause
-            val detail = message.removePrefix(DECLINED)
-            throw DirectDeclined(detail.substringBefore(": "), detail.substringAfter(": "))
+            throw DirectDeclined("compiler", message.removePrefix(DECLINED))
         }
         return (result as Map<*, *>).entries.associate { (path, bytes) -> path as String to bytes as ByteArray }
     }
@@ -79,6 +82,8 @@ internal fun directInput(testServices: TestServices, module: TestModule): Direct
         directives[LanguageSettingsDirectives.API_VERSION].isNotEmpty() ||
         directives[LanguageSettingsDirectives.LANGUAGE_VERSION].isNotEmpty()
     if (flags) throw DirectDeclined("setup", "language flags")
+    val shapes = directives[ASSERTIONS_MODE].isNotEmpty() || directives[LAMBDAS].isNotEmpty() || directives[SAM_CONVERSIONS].isNotEmpty()
+    if (shapes) throw DirectDeclined("setup", "code generation flags")
     val configuration = try {
         testServices.compilerConfigurationProvider.getCompilerConfiguration(module, CompilationStage.FIRST)
     } catch (e: Exception) {
@@ -124,6 +129,16 @@ internal fun Throwable.summary(): String {
     return "${root.javaClass.simpleName}: ${root.message.orEmpty().lineSequence().firstOrNull().orEmpty().take(200)}$at"
 }
 
+/** Runs the tests on a few threads and returns the results in the order of [paths]. */
+internal fun <R> runTests(paths: List<String>, workers: Int, test: (String) -> R): Map<String, R> {
+    val pool = Executors.newFixedThreadPool(workers)
+    try {
+        return paths.map { path -> path to pool.submit<R> { test(path) } }.associate { (path, result) -> path to result.get() }
+    } finally {
+        pool.shutdown()
+    }
+}
+
 /** A list of recorded tests: one checkout-relative path a line, with `#` comments. */
 internal class TestList(private val file: File) {
     val tests: Set<String> =
@@ -146,6 +161,8 @@ internal class RunnerArguments(args: Array<String>) {
         private set
     var only: String? = null
         private set
+    var workers = 4
+        private set
     val roots = ArrayList<String>()
 
     init {
@@ -156,11 +173,12 @@ internal class RunnerArguments(args: Array<String>) {
                 "--report" -> report = File(rest.next())
                 "--update" -> update = true
                 "--only" -> only = rest.next()
+                "--workers" -> workers = rest.next().toInt()
                 else -> roots.add(arg)
             }
         }
         require(::list.isInitialized && roots.isNotEmpty()) {
-            "Usage: --list <file> [--report <file>] [--update] [--only <substring>] <test data directory or file>..."
+            "Usage: --list <file> [--report <file>] [--update] [--only <substring>] [--workers <count>] <test data directory or file>..."
         }
     }
 }

@@ -1,0 +1,673 @@
+package org.jetbrains.kotlin.direct
+
+class LocalScope(parent: Scope) : Scope(parent) {
+    val variables = HashMap<String, Local>(4)
+    val functions = HashMap<String, ArrayList<FunctionSymbol>>(0)
+    val classes = HashMap<String, SourceClass>(0)
+    override fun classifier(name: String): Any? = classes[name]
+}
+
+/** The receiver of an extension or of a lambda with receiver. */
+class ReceiverScope(val local: Local, val label: String?, parent: Scope) : Scope(parent)
+
+class CallArg(val name: String?, val spread: Boolean, var expr: Expr, val trailing: Boolean = false)
+
+class Candidate(
+    val fn: FunctionSymbol, val owner: ClassType?, val dispatch: Expr?, val receiver: Expr?, val viaSuper: Boolean = false,
+    /** The value whose `invoke` this is, already part of [dispatch]. */
+    val invoke: Boolean = false,
+    /** The alias that names the class of a constructor. */
+    val alias: AliasSymbol? = null,
+)
+
+/** A candidate with its arguments matched to parameters and its type parameters replaced by variables. */
+class Applied(
+    val candidate: Candidate, val slots: IntArray, val vars: List<InferVar>, val subst: Subst, val paramTypes: List<Type>, val result: Type, val defaults: Boolean,
+    val direct: Boolean,
+)
+
+/** Overload resolution and type inference for the calls of one body. */
+abstract class CallResolver(val module: Module, val file: SourceFile) {
+    val infer = Infer()
+    protected val ast = file.ast
+    protected val library = module.library
+    protected var flow = Flow.START
+    protected lateinit var scope: Scope
+    protected lateinit var frame: Frame
+
+    /** A lambda or reference argument that waits for its parameter type. */
+    protected inner class Postponed(val expr: Deferred, val wanted: Type, val scope: Scope, val flow: Flow, val inlined: Boolean, val inPlace: Boolean, val call: Any) {
+        val frame = this@CallResolver.frame
+    }
+
+    protected val postponed = ArrayList<Postponed>()
+
+    /** Checks that wait until every type variable has its type. */
+    private val afterwards = ArrayList<() -> Unit>()
+    protected fun later(check: () -> Unit) { afterwards.add(check) }
+    protected val open = ArrayList<InferVar>()
+
+    protected abstract fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, result: Type?, inlined: Boolean, inPlace: Boolean): LambdaExpr
+    protected abstract fun reference(n: Int, wanted: Type?): Expr?
+    protected abstract fun convert(e: Expr, to: Type): Expr?
+    protected abstract fun implicitThis(s: Scope): Expr?
+
+    /** An extension property read on [receiver], or null when it does not accept that receiver. */
+    protected abstract fun extensionValue(p: PropertySymbol, receiver: Expr): Expr?
+    protected abstract fun readProperty(p: PropertySymbol, owner: ClassType?, dispatch: Expr?, receiver: Expr?): Expr
+    protected abstract fun readLocal(l: Local): Expr
+    protected abstract fun canSee(s: CallableSymbol, dispatch: Expr?, visibility: Visibility = s.visibility): Boolean
+
+    // ---- receivers and members ----
+
+    /** The class types whose members a value of the type has. */
+    fun memberTypes(t: Type): List<ClassType> = when (t) {
+        is ClassType -> listOf(t)
+        is FlexType -> memberTypes(t.lower)
+        is ParamType -> t.param.bounds.flatMap { memberTypes(it) }.distinct()
+        is CapturedType -> memberTypes(t.upper) + if (t.arg.variance == Variance.IN) emptyList() else emptyList()
+        is InterType -> t.parts.flatMap { memberTypes(it) }.distinct()
+        is LitType -> listOf(t.default() as ClassType)
+        is VarType -> decline("receiver type is not inferred")
+    }
+
+    protected fun <S : CallableSymbol> members(t: Type, name: String, find: (ClassSymbol, String) -> List<Member<S>>): List<Pair<S, ClassType>> {
+        val types = memberTypes(t)
+        val result = ArrayList<Pair<S, ClassType>>()
+        for (type in types) {
+            val subst = substOf(type)
+            for (m in find(type.symbol, name)) {
+                if (m.symbol.hidden) continue
+                if (result.any { it.first === m.symbol }) continue
+                result.add(m.symbol to subst(m.owner) as ClassType)
+            }
+        }
+        if (types.size > 1 && result.size > 1) {
+            // The same member through two parts of an intersection: keep the overriding one, then the one with the narrower result.
+            val kept = result.filter { (s, _) -> result.none { (o, _) -> o !== s && o.owner !== s.owner && o.owner!!.ancestry.containsKey(s.owner!!) && sameShape(o, s) } }
+            return kept.filterIndexed { i, a -> kept.withIndex().none { (j, b) -> i != j && sameMember(b, a) && narrower(b, a) && (!narrower(a, b) || j < i) } }
+        }
+        return result
+    }
+
+    private fun sameShape(a: CallableSymbol, b: CallableSymbol) = a !is FunctionSymbol || b is FunctionSymbol && a.params.size == b.params.size
+
+    private fun sameMember(a: Pair<CallableSymbol, ClassType>, b: Pair<CallableSymbol, ClassType>): Boolean {
+        val (f, x) = a
+        val (g, y) = b
+        return if (f is FunctionSymbol) g is FunctionSymbol && f.typeParams.isEmpty() && overrides(f, substOf(x), g, substOf(y))
+        else f.typeParams.isEmpty() && overridesProperty(f as PropertySymbol, substOf(x), g as PropertySymbol, substOf(y)) && f.isVar == g.isVar
+    }
+
+    private fun narrower(a: Pair<CallableSymbol, ClassType>, b: Pair<CallableSymbol, ClassType>): Boolean {
+        fun result(m: Pair<CallableSymbol, ClassType>) = substOf(m.second)(m.first.let { if (it is FunctionSymbol) it.result else (it as PropertySymbol).type })
+        return infer.check { infer.sub(result(a), result(b)) }
+    }
+
+    protected fun memberFunctions(receiver: Expr, name: String, viaSuper: Boolean = false): List<Candidate> {
+        val t = infer.zonk(receiver.type)
+        if (admitsNull(t) && t !is FlexType) return emptyList()
+        return members(t, name) { c, n -> c.allFunctions(n) }
+            .filter { (f, _) -> f.receiver == null && canSee(f, receiver) }.map { (f, owner) -> Candidate(f, owner, receiver, null, viaSuper) }
+    }
+
+    /**
+     * The steps of a name lookup, innermost first. All local scopes come before
+     * any class around them. Outward from there, each class gives its instance,
+     * then its statics and companion, then those of its superclasses. The file
+     * comes last. A step that is a value also offers every extension that takes
+     * it as the receiver before the lookup goes on to the next step.
+     */
+    protected sealed class Step
+    protected class LocalStep(val scope: Scope) : Step()
+    protected class SelfStep(val scope: Scope?, val companion: ClassSymbol?) : Step()
+    protected class StaticStep(val owner: ClassSymbol) : Step()
+    protected class FileStep(val scope: FileScope) : Step()
+
+    private var towerScope: Scope? = null
+    private var towerSteps: List<Step> = emptyList()
+
+    protected fun tower(): List<Step> {
+        if (towerScope === scope) return towerSteps
+        val locals = ArrayList<Step>()
+        val outer = ArrayList<Step>()
+        var s: Scope? = scope
+        while (s != null) {
+            when (s) {
+                is LocalScope, is FieldScope -> locals.add(LocalStep(s))
+                is ReceiverScope -> outer.add(SelfStep(s, null))
+                is ClassScope -> {
+                    val own = s.symbol
+                    if (!s.static || own.isObject) outer.add(SelfStep(s, null))
+                    for (c in generateSequence(own) { it.superclass }) {
+                        outer.add(StaticStep(c))
+                        val companion = c.companion?.takeIf { it !== own && (c === own || module.visible(it, scope, file)) } ?: continue
+                        if (c === own) outer.add(StaticStep(companion))
+                        outer.add(SelfStep(null, companion))
+                    }
+                }
+                is FileScope -> outer.add(FileStep(s))
+            }
+            s = s.parent
+        }
+        towerScope = scope
+        towerSteps = locals + outer
+        return towerSteps
+    }
+
+    protected fun valueOf(s: SelfStep): Expr = if (s.companion != null) objectRef(s.companion) else implicitThis(s.scope!!)!!
+
+    protected fun implicits(): List<Expr> = tower().filterIsInstance<SelfStep>().map { valueOf(it) }
+
+    private fun extensionsIn(self: Expr, name: String, receiver: Expr): List<Candidate> =
+        members(infer.zonk(self.type), name) { c, n -> c.allFunctions(n) }
+            .filter { (f, _) -> f.receiver != null && canSee(f, self) }.map { (f, owner) -> Candidate(f, owner, self, receiver) }
+
+    /** Members of a value, with the constructors of the inner classes it can create. */
+    private fun ownFunctions(receiver: Expr, name: String): List<Candidate> {
+        val t = infer.zonk(receiver.type)
+        val inner = if (admitsNull(t)) null
+        else memberTypes(t).flatMap { m -> m.symbol.ancestry.keys }.firstNotNullOfOrNull { it.nested(name)?.takeIf { c -> c.inner } }
+        return memberFunctions(receiver, name) + if (inner != null) innerConstructors(inner, receiver) else emptyList()
+    }
+
+    private fun takesReceiver(value: Expr): Boolean = infer.zonk(value.type).let { t -> t !is VarType && memberTypes(t).any { it.ext } }
+
+    /** Candidates in the order the language tries them. The first list with an applicable one decides. */
+    protected fun levels(name: String, receiver: Expr?): Sequence<List<Candidate>> = if (receiver != null) explicitLevels(name, receiver) else sequence {
+        val steps = tower()
+        // Values of function types with receiver, and the instances that can be that receiver.
+        val values = ArrayList<Expr>()
+        val selves = ArrayList<Expr>()
+        suspend fun SequenceScope<List<Candidate>>.call(found: List<Expr>) {
+            yield(invokes(found))
+            for (v in found) if (takesReceiver(v)) {
+                for (self in selves) yield(invokeOn(v, self))
+                values.add(v)
+            }
+        }
+        for (step in steps) when (step) {
+            is LocalStep -> (step.scope as? LocalScope)?.let { s ->
+                yield(s.functions[name].orEmpty().filter { it.receiver == null }.map { Candidate(it, null, null, null) } + constructors(s.classes[name]))
+                s.variables[name]?.let { call(listOf(readLocal(it))) }
+            }
+            is SelfStep -> {
+                val self = valueOf(step)
+                yield(ownFunctions(self, name))
+                yield(invokes(memberProperties(self, name)))
+                memberProperties(self, name).filterTo(values) { takesReceiver(it) }
+                for (v in values) yield(invokeOn(v, self))
+                selves.add(self)
+                yieldAll(extensionLevels(name, self))
+            }
+            is StaticStep -> {
+                val c = step.owner
+                yield(c.staticFunctions(name).filter { canSee(it, null) }.map { Candidate(it, null, null, null) } + constructors(c.nested(name)?.takeIf { !it.inner }))
+                call(c.staticProperties(name).filter { canSee(it, null) }.map { readProperty(it, null, null, null) })
+                yield(invokeObject(c.nested(name)))
+            }
+            is FileStep -> {
+                val s = step.scope
+                val found = s.classifier(name)
+                val at = if (found == null) -1 else s.classifierLevel(name)
+                val properties = s.propertyLevels(name).toList()
+                var i = 0
+                for (level in s.functionLevels(name)) {
+                    yield(level.filter { it.receiver == null }.map { extension(it, null) } + if (i == at) constructors(found) else emptyList())
+                    call(properties[i].filter { it.receiver == null }.map { topProperty(it) })
+                    if (i == at) yield(invokeObject(found))
+                    i++
+                }
+                if (at >= i) { yield(constructors(found)); yield(invokeObject(found)) }
+            }
+        }
+    }
+
+    private fun explicitLevels(name: String, receiver: Expr): Sequence<List<Candidate>> = sequence {
+        yield(ownFunctions(receiver, name))
+        yield(invokes(memberProperties(receiver, name)))
+        yieldAll(extensionLevels(name, receiver))
+    }
+
+    /** What can follow a dot after [receiver] without being its member. */
+    private fun extensionLevels(name: String, receiver: Expr): Sequence<List<Candidate>> = sequence {
+        for (step in tower()) when (step) {
+            is LocalStep -> (step.scope as? LocalScope)?.let { s ->
+                yield(s.functions[name].orEmpty().filter { it.receiver != null }.map { Candidate(it, null, null, receiver) })
+                s.variables[name]?.let { v -> yield(invokeOn(readLocal(v), receiver)) }
+            }
+            is SelfStep -> {
+                val self = valueOf(step)
+                yield(extensionsIn(self, name, receiver))
+                yield(memberProperties(self, name).flatMap { invokeOn(it, receiver) })
+            }
+            is StaticStep -> yield(step.owner.staticProperties(name).filter { canSee(it, null) }.flatMap { invokeOn(readProperty(it, null, null, null), receiver) })
+            is FileStep -> {
+                val properties = step.scope.propertyLevels(name).toList()
+                for ((i, level) in step.scope.functionLevels(name).withIndex()) {
+                    yield(level.filter { it.receiver != null }.map { extension(it, receiver) })
+                    yield(invokes(properties[i].filter { it.receiver != null }.mapNotNull { extensionValue(it, receiver) }))
+                    yield(properties[i].filter { it.receiver == null }.flatMap { invokeOn(topProperty(it), receiver) })
+                }
+            }
+        }
+    }
+
+    /** Calls the `invoke` of an object or companion named like a function. */
+    private fun invokeObject(found: Any?): List<Candidate> {
+        val c = found as? ClassSymbol ?: return emptyList()
+        val o = (if (c.isObject) c else c.companion) ?: return emptyList()
+        return memberFunctions(objectRef(o), "invoke").filter { it.fn.isOperator }.map { Candidate(it.fn, it.owner, it.dispatch, null, invoke = true) }
+    }
+
+    /** A property of a file, or one imported from an object. */
+    protected fun topProperty(p: PropertySymbol): Expr {
+        val o = p.owner?.takeIf { it.isObject }
+        return readProperty(p, o?.plain(false), o?.let { objectRef(it) }, null)
+    }
+
+    private fun extension(f: FunctionSymbol, receiver: Expr?): Candidate {
+        // A function imported from an object keeps the object as its receiver.
+        val owner = f.owner
+        return if (owner != null && owner.isObject) Candidate(f, owner.plain(false), objectRef(owner), receiver) else Candidate(f, null, null, receiver)
+    }
+
+    protected fun objectRef(c: ClassSymbol): Expr = ObjectRef(c)
+
+    protected fun fileProperties(name: String): Sequence<List<PropertySymbol>> = file.scope.propertyLevels(name)
+
+    protected fun memberProperties(receiver: Expr, name: String): List<Expr> {
+        val t = infer.zonk(receiver.type)
+        if (admitsNull(t) && t !is FlexType) return emptyList()
+        return members(t, name) { c, n -> c.allProperties(n) }.filter { (p, _) -> p.receiver == null && canSee(p, receiver) }
+            .map { (p, owner) -> readProperty(p, owner, receiver, null) }
+    }
+
+    private fun invokes(values: List<Expr>): List<Candidate> = values.flatMap { invokeOn(it, null) }
+
+    /** Calls through a value. A function type with receiver can also take the receiver before the dot. */
+    protected fun invokeOn(value: Expr, receiver: Expr?): List<Candidate> {
+        val t = infer.zonk(value.type)
+        if (t is VarType) return emptyList()
+        if (receiver == null) {
+            val direct = memberFunctions(value, "invoke").filter { it.fn.isOperator }.map { Candidate(it.fn, it.owner, it.dispatch, null, invoke = true) }
+            if (direct.isNotEmpty() || admitsNull(t)) return direct
+            return module.functions(file.pack, "invoke").filter { it.receiver != null && it.isOperator }.map { Candidate(it, null, null, value, invoke = true) }
+        }
+        val type = memberTypes(t).firstOrNull { it.ext } ?: return emptyList()
+        val call = memberFunctions(value, "invoke").firstOrNull() ?: return emptyList()
+        return listOf(ReceiverInvoke.of(call, type, receiver))
+    }
+
+    private object ReceiverInvoke {
+        /** The receiver becomes the first argument, which [CallResolver.apply] accounts for. */
+        fun of(call: Candidate, type: ClassType, receiver: Expr) = Candidate(call.fn, type, call.dispatch, receiver, invoke = true)
+    }
+
+    protected fun constructors(found: Any?): List<Candidate> = when (found) {
+        is ClassSymbol -> when {
+            found.isInterface -> if (found.functional) listOf(Candidate(samConstructor(found), null, null, null)) else emptyList()
+            found.inner -> implicits().firstOrNull { e -> memberTypes(e.type).any { it.symbol.ancestry.containsKey(found.outer!!) } }?.let { self -> innerConstructors(found, self) }.orEmpty()
+            else -> found.constructors.filter { canSee(it, null) }.map { Candidate(it, null, null, null) }
+        }
+        is AliasSymbol -> {
+            if (found.visibility == Visibility.PRIVATE && found.file !== file) decline("invisible alias")
+            val target = found.target as? ClassType
+            if (target == null || target.symbol.inner) emptyList()
+            else if (target.args.isEmpty()) constructors(target.symbol).map { through(it, found) }
+            else if (found.params.size == target.args.size && target.args.indices.all { (target.args[it].type as? ParamType)?.param === found.params[it] }) constructors(target.symbol).map { through(it, found) }
+            else decline("constructor through a specialized alias")
+        }
+        else -> emptyList()
+    }
+
+    private fun through(c: Candidate, alias: AliasSymbol) = Candidate(c.fn, c.owner, c.dispatch, c.receiver, c.viaSuper, c.invoke, alias)
+
+    protected fun innerConstructors(c: ClassSymbol, outer: Expr): List<Candidate> {
+        val view = memberTypes(outer.type).firstNotNullOfOrNull { infer.view(it, c.outer!!) } ?: return emptyList()
+        return c.constructors.filter { canSee(it, null) }.map { Candidate(it, view, outer, null) }
+    }
+
+    private val samConstructors = HashMap<ClassSymbol, FunctionSymbol>()
+    private fun samConstructor(c: ClassSymbol): FunctionSymbol = samConstructors.getOrPut(c) {
+        val f = FunctionSymbol(c.name)
+        f.origin = Origin.BUILTIN
+        f.intrinsic = "sam"
+        val params = c.params.map { TypeParam(it.name, Variance.INV) }
+        val subst = Subst.of(c.params, params.map { it.type })
+        for (i in params.indices) params[i].bounds = c.params[i].bounds.map { subst(it) }
+        f.typeParams = params
+        val self = if (params.isEmpty()) c.plain(false) else ClassType(c, params.map { Arg(Variance.INV, it.type) }, false)
+        f.params = listOf(Param("function", samType(self) ?: decline("functional interface")))
+        f.result = self
+        f
+    }
+
+    /** The Kotlin function type a functional interface stands for. */
+    fun samType(t: ClassType): ClassType? {
+        if (t.symbol is FunctionClass || !t.symbol.functional) return null
+        val method = single(t.symbol) ?: return null
+        val f = method.symbol
+        if (f.typeParams.isNotEmpty() || f.isSuspend) return null
+        val subst = (substOf(method.owner)).then(parameterOf(t))
+        val inputs = listOfNotNull(f.receiver).plus(f.params.map { it.type }).map { Arg(Variance.INV, subst(it)) }
+        return ClassType(library.classOrNull("kotlin/Function${inputs.size}")!!, inputs + Arg(Variance.INV, subst(f.result)), false, f.receiver != null)
+    }
+
+    /** The type a lambda for `Consumer<in T>` implements uses T itself. */
+    private fun parameterOf(t: ClassType): Subst = Subst.of(t.symbol.params, t.args.map { if (it.variance == Variance.STAR) Builtins.anyOrNull else it.type })
+
+    // ---- applicability ----
+
+    protected fun apply(c: Candidate, args: List<CallArg>, types: List<Type>?): Applied? {
+        val fn = c.fn
+        if (types != null && types.size != fn.typeParams.size + (if (fn.isConstructor) constructorParams(c).size else 0)) return null
+        val params = fn.params
+        val extra = if (c.invoke && c.receiver != null && fn.receiver == null) 1 else 0
+        val slots = IntArray(args.size)
+        val used = BooleanArray(params.size)
+        if (extra == 1) { if (params.isEmpty()) return null; used[0] = true }
+        var at = extra
+        var named = false
+        for ((i, a) in args.withIndex()) {
+            val slot = when {
+                a.trailing -> params.lastIndex.also { if (it < 0 || used[it] || params[it].vararg != null) return null }
+                a.name != null -> {
+                    if (!fn.stableNames) return null
+                    named = true
+                    params.indexOfFirst { it.name == a.name }.also { if (it < 0 || used[it]) return null }
+                }
+                else -> {
+                    // Positional arguments can follow named ones that stand in their own position.
+                    if (named) { while (at < params.size && used[at]) at++; if (i > 0 && args[i - 1].name != null && slots[i - 1] != at - 1) return null }
+                    if (at >= params.size) return null
+                    if (params[at].vararg != null) at else at++
+                }
+            }
+            if (a.spread && params[slot].vararg == null) return null
+            if (params[slot].vararg == null || a.name != null) { if (used[slot]) return null }
+            if (a.name != null && slot == at) at++
+            used[slot] = true
+            slots[i] = slot
+            if (a.trailing.not() && a.name == null && params[slot].vararg != null) at = slot
+        }
+        var defaults = false
+        for (i in params.indices) if (!used[i]) {
+            if (fn.hasDefault(i)) defaults = true else if (params[i].vararg == null) return null
+        }
+
+        val generic = if (fn.isConstructor && fn.owner != null) constructorParams(c) else fn.typeParams
+        val vars = if (types == null) generic.map { InferVar(it) } else emptyList()
+        val own = Subst.of(generic, if (types == null) vars.map { it.type } else types)
+        val outer = c.owner?.let { if (fn.isConstructor) Subst.of(it.symbol.params, it.args.map { a -> a.type }) else substOf(it) } ?: Subst.NONE
+        val subst = if (own === Subst.NONE) outer else if (outer === Subst.NONE) own else own.then(outer)
+        for ((i, p) in generic.withIndex()) for (bound in p.bounds) if (bound != Builtins.anyOrNull) {
+            val b = subst(bound)
+            if (!infer.sub(if (types == null) vars[i].type else types[i], b)) return null
+        }
+        for (v in vars) v.bounds = v.uppers.size
+        if (fn.receiver != null) {
+            val actual = c.receiver ?: return null
+            // The receiver of an extension is no integer literal of several types, but an Int or a Long.
+            val type = actual.type.let { if (it is LitType) it.default() else it }
+            if (!infer.sub(type, subst(fn.receiver!!))) return null
+        }
+        val paramTypes = params.map { subst(it.type) }
+        if (extra == 1 && !infer.sub(c.receiver!!.type, paramTypes[0])) return null
+        for ((i, a) in args.withIndex()) {
+            val p = params[slots[i]]
+            val wanted = if (p.vararg != null && !a.spread && a.name == null) subst(p.vararg) else if (p.vararg != null && a.name != null && !a.spread) return null else paramTypes[slots[i]]
+            if (!accepts(a.expr, wanted, fn)) return null
+        }
+        val result = subst(fn.result).let { if (c.alias != null && it is ClassType) ClassType(it.symbol, it.args, it.nullable, it.ext, Written(c.alias, it.args, false)) else it }
+        return Applied(c, slots, vars, subst, paramTypes, result, defaults, types != null || vars.isEmpty())
+    }
+
+    protected fun constructorParams(c: Candidate): List<TypeParam> = c.fn.owner!!.let { o -> if (o.inner) o.params.dropLast(o.outer!!.params.size) else o.params }
+
+    private fun accepts(e: Expr, wanted: Type, fn: FunctionSymbol): Boolean {
+        if (e !is Deferred) return infer.takes(wanted, e.type) || samArgument(e, wanted, fn)
+        val t = infer.zonk(wanted)
+        if (t is VarType) return ast.kind(e.node) != FUNCTION || t.v.uppers.none { it is ClassType && it.symbol is FunctionClass } || decline("anonymous function for a bounded parameter")
+        if (ast.kind(e.node) == CALLABLE_REFERENCE_EXPRESSION || ast.kind(e.node) == FUNCTION) {
+            val target = functionType(t, fn) ?: return t.isClass("kotlin/Any") || t.symbol?.id?.startsWith("kotlin/reflect/K") == true
+            return target.args.isNotEmpty()
+        }
+        val target = functionType(t, fn) ?: return t is ClassType && (t.symbol === Builtins.any.symbol || t.symbol.id == "kotlin/Function")
+        // The shape of a lambda decides applicability. Its body does not.
+        val list = ast.child(ast.child(e.node, FUNCTION_LITERAL), VALUE_PARAMETER_LIST)
+        val arity = target.args.size - 1 - if (target.ext) 1 else 0
+        val explicit = ast.children(list, VALUE_PARAMETER)
+        if (list >= 0) {
+            if (explicit.size != arity && !(target.ext && explicit.size == arity + 1)) return false
+            val inputs = target.args.dropLast(1).takeLast(explicit.size)
+            for ((i, p) in explicit.withIndex()) {
+                val declared = ast.child(p, TYPE_REFERENCE)
+                if (declared >= 0 && !infer.sub(inputs[i].type, module.typeOf(file, declared, scope))) return false
+            }
+            return true
+        }
+        return arity <= 1
+    }
+
+    /** A Java parameter accepts a value of a Kotlin function type where it wants a functional interface. */
+    private fun samArgument(e: Expr, wanted: Type, fn: FunctionSymbol): Boolean {
+        val t = infer.zonk(wanted).classType ?: return false
+        if (memberTypes(infer.zonk(e.type).let { if (it is VarType) return false else it }).none { it.symbol is FunctionClass || it.symbol.ancestry.keys.any { a -> a is FunctionClass } }) return false
+        val target = functionType(t, fn) ?: return false
+        if (t.symbol is FunctionClass) return false
+        return infer.sub(e.type, target)
+    }
+
+    protected fun functionType(t: Type, fn: FunctionSymbol?): ClassType? {
+        val c = t.classType ?: return null
+        if (c.symbol is FunctionClass) return c
+        return samType(c)
+    }
+
+    /** Tries each level in turn and commits the constraints of the chosen candidate. */
+    protected fun choose(levels: Sequence<List<Candidate>>, args: List<CallArg>, types: List<Type>?, expected: Type?): Applied? {
+        for (level in levels) {
+            if (level.isEmpty()) continue
+            val fitting = ArrayList<Applied>()
+            for (c in level) {
+                val m = infer.mark()
+                apply(c, args, types)?.let { fitting.add(it) }
+                infer.rollback(m)
+            }
+            if (fitting.isEmpty()) continue
+            val normal = fitting.filter { !it.candidate.fn.lowPriority }
+            val best = specific(normal.ifEmpty { fitting }, args)
+            return apply(best.candidate, args, types)!!
+        }
+        return null
+    }
+
+    private fun specific(all: List<Applied>, args: List<CallArg>): Applied {
+        if (all.size == 1) return all[0]
+        val distinct = all.distinctBy { it.candidate.fn }
+        if (distinct.size == 1) return distinct[0]
+        if (args.any { it.expr is Deferred && ast.kind((it.expr as Deferred).node) == CALLABLE_REFERENCE_EXPRESSION }) decline("overload by reference")
+        mostSpecific(distinct, args, false)?.let { return it }
+        mostSpecific(distinct, args, true)?.let { return it }
+        if (args.any { it.expr is Deferred } && distinct.any { it.candidate.fn.lambdaOverload }) decline("overload by lambda result")
+        decline("ambiguous call: ${distinct[0].candidate.fn.name}")
+    }
+
+    /** The candidate at least as specific as every other. Among equals the one without varargs and with fewer defaults wins. */
+    private fun mostSpecific(all: List<Applied>, args: List<CallArg>, preferPlain: Boolean): Applied? {
+        fun generic(a: Applied) = a.candidate.fn.let { f -> if (f.isConstructor) f.owner!!.params.isNotEmpty() else f.typeParams.isNotEmpty() }
+        val best = all.filter { a ->
+            all.all { b -> a === b || if (preferPlain && (generic(a) || generic(b))) !generic(a) else noLessSpecific(a, b, args) }
+        }
+        fun beats(a: Applied, b: Applied): Boolean {
+            val x = a.candidate.fn.params.any { it.vararg != null }
+            val y = b.candidate.fn.params.any { it.vararg != null }
+            if (x != y) return y
+            return unfilled(a) <= unfilled(b)
+        }
+        return best.singleOrNull { a -> best.none { b -> a !== b && beats(b, a) } }
+    }
+
+    private fun unfilled(a: Applied): Int = a.candidate.fn.params.indices.count { it !in a.slots && a.candidate.fn.params[it].vararg == null }
+
+    private fun noLessSpecific(a: Applied, b: Applied, args: List<CallArg>): Boolean {
+        val f = a.candidate.fn
+        val g = b.candidate.fn
+        val own = if (g.isConstructor) constructorParams(b.candidate) else g.typeParams
+        val vars = own.map { InferVar(it) }
+        val gs = Subst.of(own, vars.map { it.type }).then(b.candidate.owner?.let { substOf(it) } ?: Subst.NONE)
+        val fs = a.candidate.owner?.let { substOf(it) } ?: Subst.NONE
+        return infer.check {
+            own.indices.all { i -> own[i].bounds.all { it == Builtins.anyOrNull || infer.sub(vars[i].type, gs(it)) } } &&
+                (f.receiver == null || g.receiver == null || infer.sub(fs(f.receiver!!), gs(g.receiver!!))) && args.indices.all { i ->
+                val p = f.params[a.slots[i]].let { if (it.vararg != null && !args[i].spread) it.vararg else it.type }
+                val q = g.params[b.slots[i]].let { if (it.vararg != null && !args[i].spread) it.vararg else it.type }
+                moreSpecific(fs(p), gs(q), args[i].expr)
+            }
+        }
+    }
+
+    private fun moreSpecific(p: Type, q: Type, arg: Expr): Boolean {
+        if (infer.check { infer.sub(p, q) }) return infer.sub(p, q)
+        val specific = (if (p is FlexType) p.lower else p).classType?.symbol?.id
+        val general = (if (q is FlexType) q.upper else q).classType?.symbol?.id
+        when (specific) {
+            "kotlin/Int" -> if (general == "kotlin/Long" || general == "kotlin/Short" || general == "kotlin/Byte") return true
+            "kotlin/Short" -> if (general == "kotlin/Byte") return true
+            "kotlin/Double" -> if (general == "kotlin/Float") return true
+        }
+        if (arg is Deferred || memberTypesOrEmpty(arg.type).any { it.symbol is FunctionClass }) {
+            // A Kotlin function type is more specific than a functional interface.
+            val a = p.classType ?: return false
+            val b = q.classType ?: return false
+            if (a.symbol is FunctionClass && b.symbol !is FunctionClass && b.symbol.functional) {
+                val sam = samType(b)
+                if (sam != null && !(sam.args.size == a.args.size && infer.check { (0 until sam.args.size - 1).all { infer.sub(a.args[it].type, sam.args[it].type) && infer.sub(sam.args[it].type, a.args[it].type) } })) decline("overload on a functional interface")
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun memberTypesOrEmpty(t: Type) = infer.zonk(t).let { if (it is VarType) emptyList() else memberTypes(it) }
+
+    // ---- completion ----
+
+    /**
+     * Fixes every variable created since [firstVar] and resolves every lambda
+     * postponed since [firstLambda]. A lambda is resolved as soon as its
+     * inputs are known, because its result can determine other variables.
+     */
+    protected fun complete(firstVar: Int, firstLambda: Int) {
+        while (true) {
+            val ready = (firstLambda until postponed.size).firstOrNull { i -> inputsKnown(postponed[i]) }
+            if (ready != null) {
+                val p = postponed[ready]
+                for (i in firstLambda until postponed.size) postponed[i].let { q ->
+                    if (q.call !== p.call && q.expr.node < p.expr.node && !inputsKnown(q) && inputVars(q).any { v -> infer.solve(v) == null }) decline("order of lambdas")
+                }
+                analyze(postponed.removeAt(ready))
+                continue
+            }
+            val vars = (firstVar until open.size).map { open[it] }.filter { it.fixed == null }
+            if (vars.isEmpty()) {
+                if (postponed.size > firstLambda) decline("lambda without a type")
+                break
+            }
+            val waiting = (firstLambda until postponed.size).flatMap { inputVars(postponed[it]) }.toSet()
+            val pool = if (waiting.isEmpty()) vars else vars.filter { it in waiting || dependsOn(it, waiting) }.ifEmpty { vars }
+            val next = pool.firstOrNull { proper(it) && infer.solve(it) != null } ?: pool.firstOrNull { infer.solve(it) != null } ?: decline("not enough information to infer a type")
+            val type = infer.solve(next)!!
+            if (!infer.fix(next, type)) decline("type mismatch")
+        }
+        while (open.size > firstVar) open.removeLast()
+        if (open.isEmpty() && afterwards.isNotEmpty()) { val checks = ArrayList(afterwards); afterwards.clear(); for (check in checks) check() }
+    }
+
+    private fun dependsOn(v: InferVar, targets: Set<InferVar>): Boolean = targets.any { t -> (t.lowers + t.equals + t.uppers).any { mentions(infer.zonk(it), v) } }
+    private fun proper(v: InferVar): Boolean = (v.lowers + v.equals).none { infer.zonk(it).mentionsVar() }
+    protected fun mentions(t: Type, v: InferVar): Boolean = when (t) {
+        is ClassType -> t.args.any { it.variance != Variance.STAR && mentions(it.type, v) }
+        is VarType -> t.v === v
+        is FlexType -> mentions(t.lower, v)
+        else -> false
+    }
+
+    private fun collect(t: Type, into: MutableSet<InferVar>) {
+        when (t) {
+            is ClassType -> t.args.forEach { if (it.variance != Variance.STAR) collect(it.type, into) }
+            is VarType -> into.add(t.v)
+            is FlexType -> collect(t.lower, into)
+            else -> Unit
+        }
+    }
+
+    private fun inputVars(p: Postponed): Set<InferVar> {
+        val result = LinkedHashSet<InferVar>()
+        val t = infer.zonk(p.wanted)
+        if (t is VarType) { result.add(t.v); return result }
+        functionType(t, null)?.args?.dropLast(1)?.forEach { if (it.variance != Variance.STAR) collect(infer.zonk(it.type), result) }
+        return result
+    }
+
+    private fun inputsKnown(p: Postponed): Boolean {
+        val t = infer.zonk(p.wanted)
+        if (t is VarType) return t.v.lowers.isEmpty() && t.v.equals.isEmpty() && t.v.uppers.all { u -> infer.zonk(u).let { it is VarType || functionType(it, null) == null } }
+        return inputVars(p).isEmpty()
+    }
+
+    /** Resolves the lambdas of a nested call whose inputs are known, so that their results take part in the outer call. */
+    protected fun advance(firstLambda: Int) {
+        while (true) {
+            val ready = (firstLambda until postponed.size).firstOrNull { i -> ast.kind(postponed[i].expr.node) == LAMBDA_EXPRESSION && infer.zonk(postponed[i].wanted) !is VarType && inputsKnown(postponed[i]) } ?: return
+            analyze(postponed.removeAt(ready))
+        }
+    }
+
+    private fun analyze(p: Postponed) {
+        val savedScope = scope
+        val savedFlow = flow
+        val savedFrame = frame
+        scope = p.scope
+        flow = p.flow
+        frame = p.frame
+        val wanted = infer.zonk(p.wanted)
+        val n = p.expr.node
+        if (ast.kind(n) == CALLABLE_REFERENCE_EXPRESSION) {
+            val e = reference(n, if (wanted is VarType) null else wanted) ?: decline("callable reference")
+            if (wanted is VarType) { if (!infer.sub(e.type, wanted)) decline("type mismatch") }
+            p.expr.actual = e
+        } else {
+            val target = functionType(wanted, null)
+            val lambda = if (target == null) lambda(n, null, false, null, p.inlined, p.inPlace)
+            else lambda(n, target.args.dropLast(1).map { input(it) }, target.ext, output(target.args.last()), p.inlined, p.inPlace)
+            if (target == null) {
+                if (!infer.sub(lambda.type, wanted)) decline("type mismatch")
+            } else {
+                val c = wanted.classType!!
+                if (c.symbol !is FunctionClass) {
+                    lambda.sam = plainArgs(c)
+                    lambda.type = lambda.sam!!
+                }
+            }
+            p.expr.actual = lambda
+        }
+        p.expr.type = p.expr.actual!!.type
+        scope = savedScope
+        frame = savedFrame
+        flow = if (p.inPlace) flow else savedFlow
+        if (p.inPlace) flow = savedFlow.withAssignments(flow)
+    }
+
+    private fun input(a: Arg): Type = when (a.variance) { Variance.STAR -> Builtins.nothing; else -> infer.zonk(a.type) }
+    private fun output(a: Arg): Type = if (a.variance == Variance.STAR) Builtins.anyOrNull else infer.zonk(a.type)
+    private fun plainArgs(c: ClassType): ClassType = ClassType(c.symbol, c.args.map { Arg(Variance.INV, if (it.variance == Variance.STAR) Builtins.anyOrNull else it.type) }, false)
+}
+
+internal fun FileScope.classifierLevel(name: String): Int {
+    if (file.imports.any { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name && file.module.classifierByPath(it.path) != null }) return 0
+    if (file.module.classifier(file.pack, name) != null) return 1
+    if (file.imports.any { it.star && (file.module.classifier(it.path, name) ?: (file.module.classifierByPath(it.path) as? ClassSymbol)?.nested(name)) != null }) return 2
+    return 3
+}

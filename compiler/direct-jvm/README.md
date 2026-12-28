@@ -5,19 +5,64 @@ the standard Kotlin compiler for builds. The experiment has no fallback
 and can reject valid programs or accept invalid ones. It does not implement
 general compiler plugins, diagnostics or incremental compilation.
 
+There are two compilers here. `core` is the one under development, and
+"The core compiler" describes it. The older one resolves with `src` and
+writes classes with `backend`. It covers a small subset with output equal
+to K2 byte for byte, and `check.sh`, `audit.sh` and `benchmark.sh` run
+it. It goes away when `core` covers its fixtures. `core` uses only the
+parser from `src`.
+
 The front end in `src` builds an index over an immutable classpath and resolves
 fresh sources on one worker. The JVM backend in `backend` writes classes
 and metadata with ASM. The worker publishes the complete directory in one
 atomic move. The output path must be unused and exclusively owned.
-The experiment reuses Kotlin's parser, metadata utilities and shaded ASM.
-It does not run FIR or load reference output during direct compilation.
+Both compilers reuse Kotlin's parser, metadata utilities and shaded ASM.
+Neither runs FIR or loads reference output during direct compilation.
 
 ## Role
 
 The compiler is a fast path beside K2, not a replacement. It refuses any
 program it is not sure about. K2 then compiles that program, and K2
-reports every diagnostic. The compiler does not meet this yet: it can
-still accept a program that K2 rejects.
+reports every diagnostic. The caller has to start K2. "Upstream soundness
+check" tests the rule for `core`. The older compiler does not follow it.
+
+## The core compiler
+
+`DirectCompiler.compile` takes a classpath, a module name and sources, and
+returns the class files. It throws `Decline` with a reason when it does
+not support or cannot prove something. One such place declines the whole
+module. The steps are:
+
+1. `Syntax.kt` packs the parsed files into arrays, and `Shape.kt` declines
+   syntax that the compiler does not know.
+2. `Library.kt`, `KotlinClasses.kt` and `JavaClasses.kt` load symbols from
+   the classpath on first use. The JDK and the standard library stay
+   loaded between compilations.
+3. `Source.kt` and `SourceClass.kt` declare the symbols of the module.
+4. `Bodies.kt`, `Calls.kt`, `Inference.kt` and `Flow.kt` resolve bodies
+   into the typed tree of `Tree.kt`. `Checks.kt` looks for programs that
+   K2 rejects.
+5. `Closures.kt` finds what local code captures.
+6. `Classes.kt`, `Inherited.kt`, `Emit.kt` and `Inline.kt` write the
+   classes, and `Metadata.kt` and `Signatures.kt` describe them to Kotlin
+   and Java.
+
+A new construct needs a rule for each way K2 can reject it. Without the
+rule, decline. A type that depends on inference can be open until the
+class is written, so read it through `settled`.
+
+Class files have the declarations, metadata and generic signatures of K2,
+but not its exact bytes. The known differences are:
+
+* There is no SMAP, so a debugger sees inlined code at its call site.
+* `InnerClasses` leaves out classes that the code only refers to.
+* `val x by ::y` and `val x by SomeObject` keep a delegate field, where K2
+  adds a static `getX$delegate` method.
+* The constructor of a local class can take captured values in another order.
+* A class that implements `Cloneable` without a `clone` of its own gets no
+  public `clone`.
+* Rare classes that extend a Java collection or join two builtin
+  collections get other bridges.
 
 ## Local check
 
@@ -27,14 +72,14 @@ and kotlinx-coroutines-core-jvm 1.11.0 in the local Gradle cache. To use
 an existing compiler classpath, set `KOTLIN_CP` and `KOTLIN_STDLIB` to
 absolute paths. It does not download dependencies or change the Gradle build.
 
-Each run builds both halves under a fresh `build/check.*` directory,
+Each run builds the older compiler under a fresh `build/check.*` directory,
 compiles the same fixtures independently with stock K2 and the direct
 worker, compares every output byte, and checks rejection leaves no files.
 The target uses JVM 25 and disables parameter, receiver and call assertions.
 The experimental companion block and collection literal flags match the
 metadata pre-release bit produced by the worker. These checks cover only the included fixtures.
 
-## Extending the compiler
+## Extending the older compiler
 
 * Start with a positive Kotlin fixture and a nearby example K2 rejects.
   Capture symbol identity, inferred type and argument mapping in the
@@ -107,8 +152,9 @@ Each test ends in one of four states.
 
 * `PASS`: the compiler accepted every module and `box()` returned `OK`.
 * `DECLINED`: the compiler or the facade refused a module. The facade
-  refuses Java sources, scripts, multiplatform modules, language flags
-  and a specific JDK, because the compiler supports none of them.
+  refuses Java sources, scripts, multiplatform modules, language and code
+  generation flags and a specific JDK, because the compiler supports none
+  of them.
 * `SKIPPED`: the test is not for the JVM, or upstream mutes it there.
 * `FAIL`: the compiler accepted the test and it then failed verification
   or returned another result, or the compiler threw another exception.
@@ -117,7 +163,8 @@ Each test ends in one of four states.
 `FAIL`, on a listed test that no longer passes and on a passing test
 that is not listed. `--update` adds the unlisted passing tests and never
 removes a line. The script prints the path of a report with the state
-and reason of every test.
+and reason of every test. `--workers` sets the number of
+threads, 4 by default.
 
 The framework is built against the unshaded Kotlin compiler and the
 direct compiler against the embeddable one, so `DirectBridge` runs the
@@ -136,8 +183,9 @@ Run `bash soundness.sh` from this directory to test the rule in "Role":
 the compiler must refuse every program that K2 rejects. The script gives
 each upstream diagnostics test to the compiler. When the compiler accepts
 a module, the stock K2 compiler gets the same sources and classpath
-under the flags of the local check. The script needs the same libraries
-as `box.sh`, and both scripts share `harness.sh`.
+under the flags of the local check. Its answer is kept in
+`build/k2-verdicts` under a hash of everything it depends on. The script
+needs the same libraries as `box.sh`, and both scripts share `harness.sh`.
 
 ```bash
 bash soundness.sh compiler/testData/diagnostics/tests/overload

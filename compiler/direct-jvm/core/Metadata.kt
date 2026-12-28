@@ -1,0 +1,444 @@
+package org.jetbrains.kotlin.direct
+
+import org.jetbrains.kotlin.metadata.ProtoBuf
+import org.jetbrains.kotlin.metadata.deserialization.Flags
+import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmFlags
+import org.jetbrains.kotlin.metadata.deserialization.MetadataVersion
+import org.jetbrains.kotlin.metadata.jvm.JvmModuleProtoBuf
+import org.jetbrains.kotlin.metadata.jvm.JvmProtoBuf
+import org.jetbrains.kotlin.metadata.jvm.deserialization.ClassMapperLite
+import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmProtoBufUtil
+import org.jetbrains.kotlin.metadata.jvm.deserialization.PackageParts
+import org.jetbrains.kotlin.metadata.jvm.deserialization.serializeToByteArray
+import org.jetbrains.kotlin.metadata.jvm.serialization.JvmStringTable
+import org.jetbrains.kotlin.metadata.serialization.Interner
+import org.jetbrains.kotlin.metadata.serialization.MutableVersionRequirementTable
+import org.jetbrains.kotlin.serialization.VersionRequirementUtils
+import org.jetbrains.org.objectweb.asm.ClassVisitor
+
+private const val CLASS_KIND = 1
+private const val FILE_KIND = 2
+private const val SYNTHETIC_KIND = 3
+
+private val conversions = setOf("toByte", "toShort", "toInt", "toLong", "toFloat", "toDouble", "toChar", "unaryMinus")
+
+/** Written by the JVM IR back end with a stable ABI. */
+private const val STABLE = 0x30
+
+/**
+ * The Kotlin view of one class file: the declarations as other Kotlin code and
+ * reflection see them. Strings are numbered in the order they are first
+ * written, so the order here is the order of K2.
+ */
+internal class MetadataWriter(private val emitter: ModuleEmitter, private val gen: ClassGen) {
+    private val strings = JvmStringTable()
+    private val requirements = MutableVersionRequirementTable()
+
+    /** The type parameters in reach of one declaration. Its own are written by name, the others by number. */
+    private inner class Level(val own: List<TypeParam>, val ids: Interner<TypeParam>) {
+        fun inner(own: List<TypeParam>) = Level(own, Interner(ids))
+    }
+
+    private fun id(name: String) = strings.getStringIndex(name)
+
+    // ---- types ----
+
+    private fun classId(c: ClassSymbol): Int {
+        if (c !is SourceClass || !c.isLocal) return strings.getQualifiedClassNameIndex(c.id.removePrefix("/"), false)
+        var top: SourceClass = c
+        while (top.outer != null) top = top.outer as SourceClass
+        val rest = c.jvmName.substring(top.jvmName.length)
+        return strings.getQualifiedClassNameIndex(top.jvmName + rest.replace('$', '.'), true)
+    }
+
+    private fun Level.type(type: Type, upper: Boolean = true, expand: Boolean = true, name: String? = null): ProtoBuf.Type.Builder {
+        when (val t = settled(type)) {
+            is ClassType -> {
+                val written = t.written
+                if (!expand && written != null) return alias(written)
+                val result = ProtoBuf.Type.newBuilder()
+                result.className = classId(t.symbol)
+                fill(result, t.symbol, t.args, expand)
+                if (t.nullable) result.nullable = true
+                if (name != null) result.addAnnotation(parameterName(name))
+                if (t.ext) result.addAnnotation(ProtoBuf.Annotation.newBuilder().setId(strings.getQualifiedClassNameIndex("kotlin/ExtensionFunctionType", false)))
+                if (expand && written != null) result.setAbbreviatedType(alias(written))
+                return result
+            }
+            is ParamType -> {
+                val result = ProtoBuf.Type.newBuilder()
+                if (t.param in own) result.typeParameterName = id(t.param.name) else result.typeParameter = ids.intern(t.param)
+                if (t.definite) result.flags = Flags.getTypeFlags(false, true)
+                if (t.nullable) result.nullable = true
+                if (name != null) result.addAnnotation(parameterName(name))
+                return result
+            }
+            is FlexType -> {
+                val lower = type(t.lower)
+                val bound = type(t.upper)
+                lower.flexibleTypeCapabilitiesId = id(JvmProtoBufUtil.PLATFORM_TYPE_ID)
+                lower.setFlexibleUpperBound(bound)
+                return lower
+            }
+            is LitType -> return type(t.default())
+            is CapturedType -> if (upper) return type(if (t.nullable) t.upper.with(true) else t.upper) else decline("captured type in a signature")
+            is InterType -> decline("intersection type in a signature")
+            is VarType -> decline("type is not inferred")
+        }
+    }
+
+    /** An inner class takes its own arguments and leaves the rest to its outer classes. */
+    private fun Level.fill(result: ProtoBuf.Type.Builder, c: ClassSymbol, args: List<Arg>, expand: Boolean) {
+        val outer = if (c.inner) c.outer else null
+        val own = if (outer == null) args.size else args.size - outer.params.size
+        for (i in 0 until own) result.addArgument(argument(args[i], expand))
+        if (outer == null || c is SourceClass && c.isLocal) return
+        val around = ProtoBuf.Type.newBuilder()
+        around.className = classId(outer)
+        fill(around, outer, args.subList(own, args.size), true)
+        result.setOuterType(around)
+    }
+
+    private fun Level.argument(a: Arg, expand: Boolean): ProtoBuf.Type.Argument.Builder {
+        val result = ProtoBuf.Type.Argument.newBuilder()
+        when (a.variance) {
+            Variance.STAR -> { result.projection = ProtoBuf.Type.Argument.Projection.STAR; return result }
+            Variance.IN -> result.projection = ProtoBuf.Type.Argument.Projection.IN
+            Variance.OUT -> result.projection = ProtoBuf.Type.Argument.Projection.OUT
+            Variance.INV -> Unit
+        }
+        return result.setType(type(a.type, a.variance != Variance.IN, expand, a.name))
+    }
+
+    private fun Level.alias(w: Written): ProtoBuf.Type.Builder {
+        val result = ProtoBuf.Type.newBuilder()
+        result.typeAliasName = strings.getQualifiedClassNameIndex(w.alias.id.removePrefix("/"), false)
+        for (a in w.args) result.addArgument(argument(a, true))
+        if (w.nullable) result.nullable = true
+        return result
+    }
+
+    private fun parameterName(name: String): ProtoBuf.Annotation.Builder {
+        val result = ProtoBuf.Annotation.newBuilder().setId(strings.getQualifiedClassNameIndex("kotlin/ParameterName", false))
+        val value = ProtoBuf.Annotation.Argument.Value.newBuilder().setType(ProtoBuf.Annotation.Argument.Value.Type.STRING)
+        val key = id("name")
+        value.stringValue = id(name)
+        return result.addArgument(ProtoBuf.Annotation.Argument.newBuilder().setNameId(key).setValue(value))
+    }
+
+    private fun Level.param(p: TypeParam): ProtoBuf.TypeParameter.Builder {
+        val result = ProtoBuf.TypeParameter.newBuilder()
+        result.id = ids.intern(p)
+        result.name = id(p.name)
+        if (p.reified) result.reified = true
+        if (p.variance != Variance.INV) result.variance = if (p.variance == Variance.IN) ProtoBuf.TypeParameter.Variance.IN else ProtoBuf.TypeParameter.Variance.OUT
+        if (p.bounded) for (b in p.bounds) result.addUpperBound(type(b))
+        return result
+    }
+
+    // ---- flags ----
+
+    private fun visibility(v: Visibility): ProtoBuf.Visibility = when (v) {
+        Visibility.PRIVATE -> ProtoBuf.Visibility.PRIVATE
+        Visibility.PROTECTED -> ProtoBuf.Visibility.PROTECTED
+        Visibility.INTERNAL -> ProtoBuf.Visibility.INTERNAL
+        Visibility.LOCAL -> ProtoBuf.Visibility.LOCAL
+        else -> ProtoBuf.Visibility.PUBLIC
+    }
+
+    private fun modality(m: Modality): ProtoBuf.Modality = when (m) {
+        Modality.FINAL -> ProtoBuf.Modality.FINAL
+        Modality.OPEN -> ProtoBuf.Modality.OPEN
+        Modality.ABSTRACT -> ProtoBuf.Modality.ABSTRACT
+        Modality.SEALED -> ProtoBuf.Modality.SEALED
+    }
+
+    /** An override answers to the declaration it overrides first. */
+    private fun status(s: CallableSymbol): ProtoBuf.ReturnValueStatus {
+        s.returnStatus?.let { return it }
+        val c = s.owner
+        if (c == null || !s.isOverride && s.origin != Origin.JAVA) return ProtoBuf.ReturnValueStatus.UNSPECIFIED
+        for (parent in c.supertypes) {
+            val above = if (s is FunctionSymbol) parent.symbol.allFunctions(s.name).firstOrNull { overrides(s, Subst.NONE, it.symbol, substOf(substOf(parent)(it.owner) as ClassType)) }
+            else parent.symbol.allProperties(s.name).firstOrNull { overridesProperty(s as PropertySymbol, Subst.NONE, it.symbol, substOf(substOf(parent)(it.owner) as ClassType)) }
+            if (above != null) return status(above.symbol)
+        }
+        return ProtoBuf.ReturnValueStatus.UNSPECIFIED
+    }
+
+    /** Whether other modules are told that the value is a constant. The arithmetic on literals does not count. */
+    private fun known(e: Expr): Boolean = when (e) {
+        is Const -> e.value != null
+        is Concat -> e.parts.all { known(it) }
+        is GetProp -> e.prop.isConst
+        is Call -> e.fn.origin == Origin.BUILTIN && e.args.isEmpty() && e.fn.name in conversions && e.dispatch?.let { known(it) } == true
+        else -> false
+    }
+
+    // ---- members ----
+
+    private fun method(name: String?, desc: String?): JvmProtoBuf.JvmMethodSignature {
+        val result = JvmProtoBuf.JvmMethodSignature.newBuilder()
+        if (name != null) result.name = id(name)
+        if (desc != null) result.desc = id(desc)
+        return result.build()
+    }
+
+    /** The descriptor a reader derives from the Kotlin type alone. */
+    private fun plainDesc(type: Type): String? {
+        val t = settled(type).classType ?: return null
+        return ClassMapperLite.mapClass(if (t.symbol is SourceClass && t.symbol.isLocal) return null else t.symbol.id.removePrefix("/"))
+    }
+
+    private fun Level.valueParam(p: Param): ProtoBuf.ValueParameter.Builder {
+        val result = ProtoBuf.ValueParameter.newBuilder()
+        val flags = Flags.getValueParameterFlags(false, p.default, p.crossinline, p.noinline)
+        if (flags != result.flags) result.flags = flags
+        result.name = id(p.name)
+        result.setType(type(p.type))
+        p.vararg?.let { result.setVarargElementType(type(it)) }
+        return result
+    }
+
+    /** A function parameter of an inline function can only be checked for null by compilers that know to skip the check. */
+    private fun checksFunctions(f: FunctionSymbol): Boolean =
+        f.isInline && f.visibility != Visibility.PRIVATE && (f.params.any { isFunction(it.type) } || f.receiver?.let { isFunction(it) } == true)
+
+    private fun isFunction(t: Type) = settled(t).classType?.symbol is FunctionClass
+
+    private fun Level.function(f: FunctionSymbol, name: String, desc: String): ProtoBuf.Function.Builder {
+        val result = ProtoBuf.Function.newBuilder()
+        val local = inner(f.typeParams)
+        val kind = if (f in gen.fromDelegates) ProtoBuf.MemberKind.DELEGATION else if (f.intrinsic != null) ProtoBuf.MemberKind.SYNTHESIZED else ProtoBuf.MemberKind.DECLARATION
+        val status = if (f.intrinsic != null && f.isOverride) ProtoBuf.ReturnValueStatus.MUST_USE else status(f)
+        val flags = Flags.getFunctionFlags(
+            notes(f).isNotEmpty(), visibility(f.visibility), modality(f.modality), kind, f.isOperator, f.isInfix, f.isInline, f.isTailrec,
+            f.isExternal, f.isSuspend, false, true, false, status,
+        )
+        if (flags != result.flags) result.flags = flags
+        result.name = id(f.name)
+        result.setReturnType(local.type(f.result))
+        for (p in f.typeParams) result.addTypeParameter(local.param(p))
+        f.receiver?.let { result.setReceiverType(local.type(it, upper = false)) }
+        for (p in f.params) result.addValueParameter(local.valueParam(p))
+        val plain = buildString {
+            append('(')
+            for (t in listOfNotNull(f.receiver) + f.params.map { it.type }) append(plainDesc(t) ?: "?")
+            append(')').append(plainDesc(f.result) ?: "?")
+        }
+        if (name != f.name || plain != desc) result.setExtension(JvmProtoBuf.methodSignature, method(name.takeIf { it != f.name }, desc.takeIf { it != plain }))
+        if (checksFunctions(f)) result.addVersionRequirement(VersionRequirementUtils.writeVersionRequirement(1, 3, 50, ProtoBuf.VersionRequirement.VersionKind.COMPILER_VERSION, requirements))
+        for (n in notes(f)) result.addAnnotation(annotation(n))
+        return result
+    }
+
+    private fun Level.constructor(f: FunctionSymbol, desc: String): ProtoBuf.Constructor.Builder {
+        val result = ProtoBuf.Constructor.newBuilder()
+        val flags = Flags.getConstructorFlags(false, visibility(f.visibility), !f.primary, true, ProtoBuf.ReturnValueStatus.UNSPECIFIED)
+        if (flags != result.flags) result.flags = flags
+        val local = inner(emptyList())
+        for (p in f.params) result.addValueParameter(local.valueParam(p))
+        result.setExtension(JvmProtoBuf.constructorSignature, method("<init>", desc))
+        return result
+    }
+
+    private fun Level.property(p: PropertySymbol): ProtoBuf.Property.Builder {
+        val result = ProtoBuf.Property.newBuilder()
+        val local = inner(p.typeParams)
+        val notes = notes(p)
+        val localDelegate = p in gen.localDelegates()
+        val shown = visibility(if (localDelegate) Visibility.LOCAL else p.visibility)
+        val modality = modality(p.modality)
+        fun accessor(custom: Boolean, v: Visibility) = Flags.getAccessorFlags(false, visibility(v), modality, custom || v != p.visibility, false, false)
+        val plain = Flags.getAccessorFlags(notes.isNotEmpty(), shown, modality, false, false, false)
+        val isLocal = p.visibility == Visibility.LOCAL
+        val getter = accessor(!isLocal && (p.customGetter || p.delegated) && p !in gen.fromDelegates, p.visibility)
+        if (getter != plain) result.getterFlags = getter
+        if (p.isVar) {
+            val body = p.setterFrame?.takeIf { p.setterNode >= 0 }
+            val setter = accessor(!isLocal && (body != null || p.delegated), p.setterVisibility)
+            if (setter != plain) result.setterFlags = setter
+            if (Flags.IS_NOT_DEFAULT.get(setter)) {
+                val name = body?.params?.lastOrNull()?.name ?: if (p.delegated) "<set-?>" else "value"
+                result.setSetterValueParameter(local.inner(emptyList()).valueParam(Param(name, p.type)))
+            }
+        }
+        val constant = p.isConst || !p.isVar && (isPrimitive(descOf(p.type)) || p.type == Builtins.string) && p.initial?.let { known(it) } == true
+        val flags = Flags.getPropertyFlags(
+            notes.isNotEmpty(), shown, modality, if (p in gen.fromDelegates) ProtoBuf.MemberKind.DELEGATION else ProtoBuf.MemberKind.DECLARATION, p.isVar, true, p.isVar, constant, p.isConst, p.isLateinit,
+            p.isExternal, p.delegated || localDelegate, false, false, status(p),
+        )
+        if (flags != result.flags) result.flags = flags
+        result.name = id(p.name)
+        result.setReturnType(local.type(p.type))
+        for (t in p.typeParams) result.addTypeParameter(local.param(t))
+        p.receiver?.let { result.setReceiverType(local.type(it, upper = false)) }
+        if (!isLocal) signature(p)?.let { result.setExtension(JvmProtoBuf.propertySignature, it) }
+        for (n in notes) result.addAnnotation(annotation(n))
+        return result
+    }
+
+    private fun signature(p: PropertySymbol): JvmProtoBuf.JvmPropertySignature? {
+        val result = JvmProtoBuf.JvmPropertySignature.newBuilder()
+        val field = p.delegateField ?: p.takeIf { it.hasField }
+        if (p.annotated) result.syntheticMethod = method(annotationsName(p), annotationsDesc(p))
+        p.getter?.let { result.getter = method(it.name, getterDesc(p)) }
+        p.setter?.let { if (p.isVar) result.setter = method(it.name, setterDesc(p)) }
+        // The table of strings lists the field last.
+        if (field != null) {
+            val f = JvmProtoBuf.JvmFieldSignature.newBuilder()
+            val desc = fieldDesc(field)
+            if (field.fieldName != p.name) f.name = id(field.fieldName!!)
+            if (desc != plainDesc(p.type)) f.desc = id(desc)
+            result.setField(f)
+        }
+        return result.build().takeIf { it.serializedSize > 0 }
+    }
+
+    // ---- annotations ----
+
+    private fun notes(s: CallableSymbol): List<Note> = s.notes
+
+    private fun annotation(n: Note): ProtoBuf.Annotation.Builder {
+        val result = ProtoBuf.Annotation.newBuilder().setId(strings.getQualifiedClassNameIndex(n.id, false))
+        for ((name, v) in n.args) result.addArgument(ProtoBuf.Annotation.Argument.newBuilder().setNameId(id(name)).setValue(value(v)))
+        return result
+    }
+
+    private fun value(v: Any): ProtoBuf.Annotation.Argument.Value.Builder {
+        val result = ProtoBuf.Annotation.Argument.Value.newBuilder()
+        when (v) {
+            is String -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.STRING; result.stringValue = id(v) }
+            is Note -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.ANNOTATION; result.setAnnotation(annotation(v)) }
+            is List<*> -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.ARRAY; for (e in v) result.addArrayElement(value(e!!)) }
+            else -> decline("annotation value")
+        }
+        return result
+    }
+
+    // ---- containers ----
+
+    private fun level(c: SourceClass): Level {
+        val around = c.outer?.takeIf { !c.isLocal }?.let { level(it as SourceClass).ids }
+        val ids = Interner(around)
+        for (p in c.declaredParams) ids.intern(p)
+        return Level(c.declaredParams, ids)
+    }
+
+    private fun classProto(c: SourceClass): ProtoBuf.Class {
+        val result = ProtoBuf.Class.newBuilder()
+        val level = level(c)
+        val kind = when (c.kind) {
+            ClassKind.CLASS -> ProtoBuf.Class.Kind.CLASS
+            ClassKind.INTERFACE -> ProtoBuf.Class.Kind.INTERFACE
+            ClassKind.ENUM -> ProtoBuf.Class.Kind.ENUM_CLASS
+            ClassKind.ENUM_ENTRY -> ProtoBuf.Class.Kind.ENUM_ENTRY
+            ClassKind.ANNOTATION -> ProtoBuf.Class.Kind.ANNOTATION_CLASS
+            ClassKind.OBJECT -> if (c.companionObject) ProtoBuf.Class.Kind.COMPANION_OBJECT else ProtoBuf.Class.Kind.OBJECT
+        }
+        val nameless = c.anonymous || c.kind == ClassKind.ENUM_ENTRY
+        // Entries with a body leave their enum final here, although its class is not.
+        val closed = nameless || c.kind == ClassKind.ENUM
+        val hidden = nameless || c.outer?.kind == ClassKind.ENUM_ENTRY
+        val flags = Flags.getClassFlags(
+            false, visibility(if (hidden) Visibility.LOCAL else c.visibility), modality(if (closed) Modality.FINAL else c.modality), kind,
+            c.inner, c.data, false, false, c.value, c.declaredFun, c.kind == ClassKind.ENUM,
+        )
+        if (flags != result.flags) result.flags = flags
+        result.fqName = classId(c)
+        for (p in c.declaredParams) result.addTypeParameter(level.param(p))
+        for (t in c.supertypes) if (!c.implicitAny || t !== c.supertypes[0] || c.supertypes.size == 1) result.addSupertype(level.type(t))
+        if (!nameless) for (f in c.constructors) result.addConstructor(level.constructor(f, emitter.constructorDesc(f)))
+        val members = ArrayList<CallableSymbol>(c.allDeclaredFunctions.size + c.allDeclaredProperties.size + c.entries.size)
+        for (f in c.allDeclaredFunctions) if (f.node >= 0) members.add(f)
+        members.addAll(c.allDeclaredProperties)
+        members.addAll(c.entries)
+        members.sortBy { it.node }
+        // The compiler's own members follow, and among them those of `Any` by name.
+        val (override, added) = c.allDeclaredFunctions.filter { it.node < 0 }.partition { it.isOverride }
+        members.addAll(added)
+        members.addAll((override + gen.fromDelegates.filterIsInstance<FunctionSymbol>()).sortedBy { it.name })
+        members.addAll(gen.fromDelegates.filterIsInstance<PropertySymbol>().sortedBy { it.name })
+        for (m in members) when (m) {
+            is FunctionSymbol -> result.addFunction(level.function(m, m.binaryName(), m.desc()))
+            is PropertySymbol -> if (m.enumEntry != null) result.addEnumEntry(ProtoBuf.EnumEntry.newBuilder().setName(id(m.name))) else result.addProperty(level.property(m))
+        }
+        for (n in c.nestedList) result.addNestedClassName(id(n.name))
+        if (c.modality == Modality.SEALED) for (s in c.sealedInheritors.orEmpty()) result.addSealedSubclassFqName(classId(s))
+        c.companion?.let { result.companionObjectName = id(it.name) }
+        if (emitter.module.name != JvmProtoBufUtil.DEFAULT_MODULE_NAME) result.setExtension(JvmProtoBuf.classModuleName, id(emitter.module.name))
+        for (p in gen.localDelegates()) result.addExtension(JvmProtoBuf.classLocalVariable, level.property(p).build())
+        if (c.isInterface) result.setExtension(JvmProtoBuf.jvmClassFlags, JvmFlags.getClassFlags(true, true))
+        requirements.serialize()?.let { result.versionRequirementTable = it }
+        return result.build()
+    }
+
+    private fun fileProto(file: SourceFile): ProtoBuf.Package {
+        val result = ProtoBuf.Package.newBuilder()
+        val level = Level(emptyList(), Interner())
+        val members: List<Pair<Int, Any>> = file.functions.map { it.node to it } + file.properties.map { it.node to it } + file.aliases.map { it.node to it }
+        for ((_, m) in members.sortedBy { it.first }) when (m) {
+            is FunctionSymbol -> result.addFunction(level.function(m, m.binaryName(), m.desc()))
+            is PropertySymbol -> result.addProperty(level.property(m))
+            is AliasSymbol -> result.addTypeAlias(level.aliasProto(m))
+        }
+        if (emitter.module.name != JvmProtoBufUtil.DEFAULT_MODULE_NAME) result.setExtension(JvmProtoBuf.packageModuleName, id(emitter.module.name))
+        for (p in gen.localDelegates()) result.addExtension(JvmProtoBuf.packageLocalVariable, level.property(p).build())
+        requirements.serialize()?.let { result.versionRequirementTable = it }
+        return result.build()
+    }
+
+    private fun Level.aliasProto(a: AliasSymbol): ProtoBuf.TypeAlias.Builder {
+        val result = ProtoBuf.TypeAlias.newBuilder()
+        val local = inner(a.params)
+        val flags = Flags.getTypeAliasFlags(false, visibility(a.visibility))
+        if (flags != result.flags) result.flags = flags
+        result.name = id(a.id.substringAfterLast('/'))
+        for (p in a.params) result.addTypeParameter(local.param(p))
+        result.setUnderlyingType(local.type(a.target, expand = false))
+        result.setExpandedType(local.type(a.target))
+        return result
+    }
+
+    fun write() {
+        val symbol = gen.symbol
+        when {
+            symbol != null -> annotation(gen.cw, CLASS_KIND, STABLE, JvmProtoBufUtil.writeData(classProto(symbol), strings))
+            gen.isFacade -> annotation(gen.cw, FILE_KIND, STABLE, JvmProtoBufUtil.writeData(fileProto(gen.file), strings))
+            else -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or ((if (gen.known) ProtoBuf.Visibility.PUBLIC_VALUE else ProtoBuf.Visibility.LOCAL_VALUE) shl 8), null)
+        }
+    }
+
+    private fun annotation(cw: ClassVisitor, kind: Int, extra: Int, data: Array<String>?) {
+        val out = cw.visitAnnotation("Lkotlin/Metadata;", true)
+        out.visit("mv", MetadataVersion.INSTANCE.toArray())
+        out.visit("k", kind)
+        out.visit("xi", extra)
+        fun array(name: String, values: Iterable<String>) {
+            val list = out.visitArray(name)
+            for (s in values) list.visit(null, s)
+            list.visitEnd()
+        }
+        if (data != null) {
+            array("d1", data.asIterable())
+            array("d2", strings.strings)
+        }
+        out.visitEnd()
+    }
+}
+
+/** An annotation with the values the compiler knows. */
+class Note(val id: String, val visible: Boolean, val args: List<Pair<String, Any>>)
+
+/** The file that lists the facades of each package, by which other modules find top-level declarations. */
+internal fun moduleFile(facades: Collection<String>): ByteArray {
+    val builder = JvmModuleProtoBuf.Module.newBuilder()
+    builder.setStringTable(ProtoBuf.StringTable.getDefaultInstance())
+    builder.setQualifiedNameTable(ProtoBuf.QualifiedNameTable.getDefaultInstance())
+    for ((pack, names) in facades.groupBy { it.substringBeforeLast('/', "").replace('/', '.') }.toSortedMap()) {
+        val parts = PackageParts(pack)
+        names.sorted().forEach { parts.addPart(it, null) }
+        parts.addTo(builder)
+    }
+    return builder.build().serializeToByteArray(MetadataVersion.INSTANCE, 0)
+}

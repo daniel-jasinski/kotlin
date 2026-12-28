@@ -1,0 +1,219 @@
+package org.jetbrains.kotlin.direct
+
+import java.io.ByteArrayInputStream
+import java.util.concurrent.ConcurrentHashMap
+import org.jetbrains.kotlin.builtins.jvm.JavaToKotlinClassMap
+import org.jetbrains.kotlin.builtins.jvm.JvmBuiltInsSignatures
+import org.jetbrains.kotlin.metadata.ProtoBuf
+import org.jetbrains.kotlin.metadata.deserialization.Flags
+import org.jetbrains.kotlin.metadata.deserialization.MetadataVersion
+import org.jetbrains.kotlin.metadata.deserialization.NameResolver
+import org.jetbrains.kotlin.metadata.deserialization.NameResolverImpl
+import org.jetbrains.kotlin.metadata.deserialization.TypeTable
+import org.jetbrains.kotlin.metadata.deserialization.expandedType
+import org.jetbrains.kotlin.metadata.deserialization.flexibleUpperBound
+import org.jetbrains.kotlin.metadata.deserialization.outerType
+import org.jetbrains.kotlin.metadata.deserialization.receiverType
+import org.jetbrains.kotlin.metadata.deserialization.returnType
+import org.jetbrains.kotlin.metadata.deserialization.supertypes
+import org.jetbrains.kotlin.metadata.deserialization.type
+import org.jetbrains.kotlin.metadata.deserialization.upperBounds
+import org.jetbrains.kotlin.metadata.deserialization.varargElementType
+import org.jetbrains.kotlin.metadata.jvm.JvmProtoBuf
+import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmProtoBufUtil
+import org.jetbrains.kotlin.metadata.jvm.deserialization.ModuleMapping
+import org.jetbrains.kotlin.name.FqName
+import org.jetbrains.kotlin.name.FqNameUnsafe
+import org.jetbrains.kotlin.serialization.deserialization.builtins.BuiltInSerializerProtocol
+import org.jetbrains.org.objectweb.asm.Opcodes
+
+class AliasSymbol(val id: String, val params: List<TypeParam>, expand: () -> Type) {
+    var visibility = Visibility.PUBLIC
+    var file: SourceFile? = null
+    var node = -1
+    private var expanding = false
+    val target: Type by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (expanding && file != null) decline("recursive alias")
+        expanding = true
+        expand().also { expanding = false }
+    }
+}
+
+/**
+ * The symbols of one classpath, loaded on first use and kept for later
+ * compilations. The JDK and the standard library form the [parent] of every
+ * other library, so that their symbols are the same objects everywhere.
+ */
+class Library(val path: ClassPath, private val parent: Library? = null) {
+    private val classes = ConcurrentHashMap<String, Any>()
+    private val packages = ConcurrentHashMap<String, PackageScope>()
+    private val parts = HashMap<String, MutableList<Pair<String, String>>>()
+    private val builtins = HashMap<String, ProtoSource>()
+    private val builtinClasses = HashMap<String, Pair<ProtoSource, ProtoBuf.Class>>()
+
+    init {
+        for (bytes in path.resources(".kotlin_module")) {
+            val mapping = ModuleMapping.loadModuleMapping(bytes, "module", true, true, MetadataVersion.INSTANCE) {}
+            for ((name, found) in mapping.packageFqName2Parts) {
+                val list = parts.getOrPut(name.replace('.', '/')) { ArrayList() }
+                for (part in found.parts) list.add(part to (found.getMultifileFacadeName(part) ?: part))
+            }
+        }
+        for (bytes in path.resources(".kotlin_builtins")) {
+            val input = ByteArrayInputStream(bytes)
+            java.io.DataInputStream(input).let { data -> repeat(data.readInt()) { data.readInt() } }
+            val proto = ProtoBuf.PackageFragment.parseFrom(input, BuiltInSerializerProtocol.extensionRegistry)
+            val names = NameResolverImpl(proto.strings, proto.qualifiedNames)
+            val source = ProtoSource(this, names, TypeTable(proto.`package`.typeTable), null, "", Origin.BUILTIN)
+            for (c in proto.class_List) builtinClasses[names.getQualifiedClassName(c.fqName)] = source to c
+            val first = proto.class_List.firstOrNull() ?: continue
+            val pack = names.getQualifiedClassName(first.fqName).substringBeforeLast('/')
+            builtins[pack] = source.also { it.proto = proto.`package` }
+        }
+    }
+
+    fun hasPackage(name: String): Boolean = path.hasPackage(name) || name in parts || name in builtins || parent != null && parent.hasPackage(name)
+
+    fun packageScope(name: String): PackageScope = packages.getOrPut(name) { PackageScope(name) }
+
+    fun classOrNull(id: String): ClassSymbol? = when (val known = classes[id]) {
+        // Two threads can load a class at once. Only one of the symbols may survive.
+        null -> (parent?.classOrNull(id) ?: load(id) ?: Missing).let { classes.putIfAbsent(id, it) ?: it } as? ClassSymbol
+        is ClassSymbol -> known
+        else -> null
+    }
+
+    private object Missing
+
+    private fun load(id: String): ClassSymbol? {
+        functionClass(id)?.let { return it }
+        // A builtin class that has a class file of its own says there what the JVM calls its members.
+        if (parent == null) compiled(id)?.let { return it }
+        builtinClasses[id]?.let { (pack, proto) ->
+            // Each class numbers its types in a table of its own.
+            return KotlinClass(id, ProtoSource(this, pack.names, TypeTable(proto.typeTable), null, "", Origin.BUILTIN), proto, this)
+        }
+        val binary = id.replace('.', '$')
+        val pack = binary.substringBeforeLast('/', "")
+        if (!path.hasPackage(pack)) return null
+        val file = ClassFile(path.read("$binary.class") ?: return null)
+        if (file.metadata != null) return compiled(id)
+        if (file.name != binary || file.access and Opcodes.ACC_SYNTHETIC != 0) return null
+        if ('.' !in id && '$' in id && file.outerName != null) return null
+        if (file.outerName != null && id.substringBeforeLast('.').replace('.', '$') != file.outerName) return null
+        return JavaClass(id, file, this)
+    }
+
+    /** A Kotlin class read from its own class file. */
+    private fun compiled(id: String): KotlinClass? {
+        val binary = id.replace('.', '$')
+        if (!path.hasPackage(binary.substringBeforeLast('/', ""))) return null
+        val file = ClassFile(path.read("$binary.class") ?: return null)
+        val metadata = file.metadata ?: return null
+        if (metadata.values["k"] != 1 || file.isLocal && file.outerName == null) return null
+        val (names, proto) = JvmProtoBufUtil.readClassDataFrom(strings(metadata, "d1"), strings(metadata, "d2"))
+        if (names.getQualifiedClassName(proto.fqName) != id) return null
+        return KotlinClass(id, ProtoSource(this, names, TypeTable(proto.typeTable), file, file.name, Origin.KOTLIN), proto, this)
+    }
+
+    private fun functionClass(id: String): ClassSymbol? {
+        if (!id.startsWith("kotlin/")) return null
+        val (prefix, kind) = when {
+            id.startsWith("kotlin/Function") -> "kotlin/Function" to 0
+            id.startsWith("kotlin/reflect/KFunction") -> "kotlin/reflect/KFunction" to 1
+            id.startsWith("kotlin/coroutines/SuspendFunction") -> "kotlin/coroutines/SuspendFunction" to 2
+            else -> return null
+        }
+        val arity = id.removePrefix(prefix).toIntOrNull() ?: return null
+        if (arity > 22) decline("large function type")
+        return FunctionClass(id, arity, kind, this)
+    }
+
+    /** The class a Java or JVM name denotes, as Kotlin sees it. */
+    fun classByJavaName(internal: String): ClassSymbol? {
+        val mapped = JavaToKotlinClassMap.mapJavaToKotlin(FqName(internal.replace('/', '.').replace('$', '.')))
+        if (mapped != null) return classOrNull(idOf(mapped))
+        return classOrNull(sourceId(internal))
+    }
+
+    private val sourceIds = ConcurrentHashMap<String, String>()
+
+    /** Dollar signs separate nested classes only when the outer class exists. */
+    private fun sourceId(internal: String): String {
+        if ('$' !in internal) return internal
+        return sourceIds.getOrPut(internal) {
+            val file = path.read("$internal.class")?.let { ClassFile(it) }
+            val outer = file?.outerName
+            if (outer == null) internal else sourceId(outer) + "." + internal.removePrefix("$outer$")
+        }
+    }
+
+    private val markers = ConcurrentHashMap<String, Boolean>()
+
+    /** Whether the annotation class is an opt-in requirement whose violation is an error. */
+    fun isOptInMarker(desc: String): Boolean = markers.getOrPut(desc) {
+        val bytes = if (desc.startsWith("Lorg/jetbrains/annotations/")) null else path.read(desc.substring(1, desc.length - 1) + ".class")
+        val marker = bytes?.let { ClassFile(it) }?.annotations?.find { it.desc == "Lkotlin/RequiresOptIn;" }
+        marker != null && marker.values["level"] != "WARNING"
+    }
+
+    internal fun idOf(id: org.jetbrains.kotlin.name.ClassId): String =
+        id.packageFqName.asString().replace('.', '/') + "/" + id.relativeClassName.asString()
+
+    /** The callables and aliases of one package, over all the files that contribute to it. */
+    inner class PackageScope(val name: String) {
+        private val above = parent?.packageScope(name)
+        private val sources: List<ProtoSource> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+            val list = parts[name].orEmpty().mapNotNull { (part, facade) ->
+                val file = ClassFile(path.read("$part.class") ?: return@mapNotNull null)
+                val metadata = file.metadata ?: return@mapNotNull null
+                val (names, proto) = JvmProtoBufUtil.readPackageDataFrom(strings(metadata, "d1"), strings(metadata, "d2"))
+                ProtoSource(this@Library, names, TypeTable(proto.typeTable), file, facade, Origin.KOTLIN).also { it.proto = proto }
+            }
+            list + listOfNotNull(builtins[name])
+        }
+        private val functionIndex: Map<String, List<Pair<ProtoSource, ProtoBuf.Function>>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+            val index = HashMap<String, MutableList<Pair<ProtoSource, ProtoBuf.Function>>>()
+            for (s in sources) for (f in s.proto!!.functionList) {
+                val list = index.getOrPut(s.names.getString(f.name)) { ArrayList(2) }
+                // The library compiles some functions that the builtins declare as well.
+                if (s.origin == Origin.BUILTIN && list.any { (t, g) -> t.origin != Origin.BUILTIN && g.valueParameterCount == f.valueParameterCount && g.hasReceiverType() == f.hasReceiverType() }) continue
+                list.add(s to f)
+            }
+            index
+        }
+        private val propertyIndex: Map<String, List<Pair<ProtoSource, ProtoBuf.Property>>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+            val index = HashMap<String, MutableList<Pair<ProtoSource, ProtoBuf.Property>>>()
+            for (s in sources) for (p in s.proto!!.propertyList) index.getOrPut(s.names.getString(p.name)) { ArrayList(2) }.add(s to p)
+            index
+        }
+        private val aliases: Map<String, AliasSymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+            val index = HashMap<String, AliasSymbol>()
+            for (s in sources) for (a in s.proto!!.typeAliasList) {
+                val alias = s.names.getString(a.name)
+                val scope = s.scope(a.typeParameterList, null)
+                index[alias] = AliasSymbol("$name/$alias", scope.own) { scope.type(a.expandedType(s.table)) }
+            }
+            index
+        }
+        private val functions = ConcurrentHashMap<String, List<FunctionSymbol>>()
+        private val properties = ConcurrentHashMap<String, List<PropertySymbol>>()
+
+        fun functions(name: String): List<FunctionSymbol> {
+            val found = functionIndex[name] ?: return above?.functions(name).orEmpty()
+            return functions.getOrPut(name) { above?.functions(name).orEmpty() + found.map { (s, f) -> s.function(f, null).also { it.pack = this.name } } }
+        }
+
+        fun properties(name: String): List<PropertySymbol> {
+            val found = propertyIndex[name] ?: return above?.properties(name).orEmpty()
+            return properties.getOrPut(name) { above?.properties(name).orEmpty() + found.map { (s, p) -> s.property(p, null).also { it.pack = this.name } } }
+        }
+
+        fun alias(name: String): AliasSymbol? = above?.alias(name) ?: aliases[name]
+    }
+}
+
+private fun strings(data: AnnotationData, key: String): Array<String> {
+    val values = data.values[key] as? List<*> ?: return emptyArray()
+    return Array(values.size) { values[it] as String }
+}

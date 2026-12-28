@@ -1,0 +1,426 @@
+package org.jetbrains.kotlin.direct
+
+import org.jetbrains.kotlin.builtins.jvm.JavaToKotlinClassMap
+import org.jetbrains.kotlin.load.java.JvmAbi
+import org.jetbrains.kotlin.metadata.ProtoBuf
+import org.jetbrains.kotlin.builtins.jvm.JvmBuiltInsSignatures
+import org.jetbrains.kotlin.metadata.deserialization.Flags
+import org.jetbrains.kotlin.metadata.deserialization.NameResolver
+import org.jetbrains.kotlin.metadata.deserialization.TypeTable
+import org.jetbrains.kotlin.metadata.deserialization.abbreviatedType
+import org.jetbrains.kotlin.metadata.deserialization.flexibleUpperBound
+import org.jetbrains.kotlin.metadata.deserialization.outerType
+import org.jetbrains.kotlin.metadata.deserialization.receiverType
+import org.jetbrains.kotlin.metadata.deserialization.returnType
+import org.jetbrains.kotlin.metadata.deserialization.supertypes
+import org.jetbrains.kotlin.metadata.deserialization.type
+import org.jetbrains.kotlin.metadata.deserialization.upperBounds
+import org.jetbrains.kotlin.metadata.deserialization.varargElementType
+import org.jetbrains.kotlin.metadata.jvm.JvmProtoBuf
+import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmProtoBufUtil
+import org.jetbrains.kotlin.name.FqNameUnsafe
+import org.jetbrains.kotlin.serialization.deserialization.builtins.BuiltInSerializerProtocol
+
+/** Turns the protobuf declarations of one class file or one builtins file into symbols. */
+class ProtoSource(
+    val library: Library, val names: NameResolver, val table: TypeTable, val file: ClassFile?, val facade: String, val origin: Origin,
+) {
+    var proto: ProtoBuf.Package? = null
+
+    /** Type parameters in scope. Ids are unique along the chain of enclosing declarations. */
+    inner class Scope(val own: List<TypeParam>, private val ids: IntArray, private val names: List<String>, private val parent: Scope?) {
+        private fun param(id: Int): TypeParam {
+            for (i in ids.indices) if (ids[i] == id) return own[i]
+            return parent?.param(id) ?: decline("unknown type parameter in metadata")
+        }
+
+        private fun named(name: String): TypeParam {
+            val at = names.indexOf(name)
+            return if (at >= 0) own[at] else parent?.named(name) ?: decline("unknown type parameter in metadata")
+        }
+
+        fun type(p: ProtoBuf.Type): Type {
+            if (p.hasFlexibleTypeCapabilitiesId()) {
+                return flexible(simple(p), type(p.flexibleUpperBound(table)!!))
+            }
+            return simple(p)
+        }
+
+        private fun simple(p: ProtoBuf.Type): Type {
+            if (p.hasTypeParameter() || p.hasTypeParameterName()) {
+                val param = if (p.hasTypeParameter()) param(p.typeParameter) else named(this@ProtoSource.names.getString(p.typeParameterName))
+                return ParamType(param, p.nullable, Flags.DEFINITELY_NOT_NULL_TYPE.get(p.flags))
+            }
+            if (!p.hasClassName()) decline("type without a class in metadata")
+            val id = this@ProtoSource.names.getQualifiedClassName(p.className)
+            val args = ArrayList<Arg>(p.argumentCount)
+            var level: ProtoBuf.Type? = p
+            while (level != null) {
+                for (a in level.argumentList) args.add(arg(a))
+                level = level.outerType(table)
+            }
+            if (Flags.SUSPEND_TYPE.get(p.flags)) {
+                // Encoded as a function that takes a continuation and returns Any?.
+                val continuation = args[args.size - 2].type as ClassType
+                val inputs = args.dropLast(2) + continuation.args.single().let { Arg(Variance.INV, it.type) }
+                val symbol = library.classOrNull("kotlin/coroutines/SuspendFunction${inputs.size - 1}")!!
+                return ClassType(symbol, inputs, p.nullable, extension(p))
+            }
+            val symbol = library.classOrNull(id) ?: decline("missing class $id")
+            val written = p.abbreviatedType(table)?.takeIf { it.hasTypeAliasName() }?.let { a -> alias(this@ProtoSource.names.getQualifiedClassName(a.typeAliasName))?.let { Written(it, a.argumentList.map(::arg), a.nullable) } }
+            if (args.isEmpty()) return if (written == null) symbol.plain(p.nullable) else ClassType(symbol, args, p.nullable, written = written)
+            return ClassType(symbol, args, p.nullable, id.startsWith("kotlin/Function") && extension(p), written)
+        }
+
+        private fun alias(id: String) = library.packageScope(id.substringBeforeLast('/', "")).alias(id.substringAfterLast('/'))
+
+        private fun extension(p: ProtoBuf.Type) = p.annotationList.any { names(it) == "kotlin/ExtensionFunctionType" } || JvmProtoBufTypes.any(p) {
+            names(it) == "kotlin/ExtensionFunctionType"
+        }
+        private fun names(a: ProtoBuf.Annotation) = this@ProtoSource.names.getQualifiedClassName(a.id)
+
+        private fun arg(a: ProtoBuf.Type.Argument): Arg = when (a.projection) {
+            ProtoBuf.Type.Argument.Projection.STAR -> Arg(Variance.STAR, Builtins.anyOrNull)
+            ProtoBuf.Type.Argument.Projection.IN -> Arg(Variance.IN, type(a.type(table)!!))
+            ProtoBuf.Type.Argument.Projection.OUT -> Arg(Variance.OUT, type(a.type(table)!!))
+            else -> Arg(Variance.INV, type(a.type(table)!!))
+        }
+    }
+
+    private object JvmProtoBufTypes {
+        // Compilers before annotations became part of the core format write them as an extension.
+        fun any(p: ProtoBuf.Type, test: (ProtoBuf.Annotation) -> Boolean): Boolean =
+            p.getExtension(BuiltInSerializerProtocol.typeAnnotation).any(test)
+    }
+
+    fun scope(params: List<ProtoBuf.TypeParameter>, parent: Scope?): Scope {
+        if (params.isEmpty()) return parent?.let { Scope(emptyList(), IntArray(0), emptyList(), it) } ?: Scope(emptyList(), IntArray(0), emptyList(), null)
+        val own = params.map {
+            val variance = when (it.variance) {
+                ProtoBuf.TypeParameter.Variance.IN -> Variance.IN
+                ProtoBuf.TypeParameter.Variance.OUT -> Variance.OUT
+                else -> Variance.INV
+            }
+            TypeParam(names.getString(it.name), variance, it.reified)
+        }
+        val scope = Scope(own, IntArray(params.size) { params[it].id }, own.map { it.name }, parent)
+        for (i in params.indices) own[i].bounds = params[i].upperBounds(table).map { scope.type(it) }.ifEmpty { listOf(Builtins.anyOrNull) }
+        return scope
+    }
+
+    fun visibility(flags: Int): Visibility = when (Flags.VISIBILITY.get(flags)) {
+        ProtoBuf.Visibility.INTERNAL -> Visibility.INTERNAL
+        ProtoBuf.Visibility.PRIVATE, ProtoBuf.Visibility.PRIVATE_TO_THIS -> Visibility.PRIVATE
+        ProtoBuf.Visibility.PROTECTED -> Visibility.PROTECTED
+        ProtoBuf.Visibility.PUBLIC -> Visibility.PUBLIC
+        else -> Visibility.LOCAL
+    }
+
+    fun modality(flags: Int): Modality = when (Flags.MODALITY.get(flags)) {
+        ProtoBuf.Modality.OPEN -> Modality.OPEN
+        ProtoBuf.Modality.ABSTRACT -> Modality.ABSTRACT
+        ProtoBuf.Modality.SEALED -> Modality.SEALED
+        else -> Modality.FINAL
+    }
+
+    private fun param(p: ProtoBuf.ValueParameter, scope: Scope): Param {
+        val vararg = p.varargElementType(table)?.let { scope.type(it) }
+        return Param(
+            names.getString(p.name), scope.type(p.type(table)), Flags.DECLARES_DEFAULT_VALUE.get(p.flags), vararg,
+            Flags.IS_CROSSINLINE.get(p.flags), Flags.IS_NOINLINE.get(p.flags),
+        )
+    }
+
+    private fun reached(version: Any?): Boolean {
+        val (major, minor) = (version as? String)?.split('.')?.mapNotNull { it.toIntOrNull() }?.takeIf { it.size >= 2 } ?: return false
+        return major < 2 || major == 2 && minor <= 5
+    }
+
+    /** Annotations that change how a call resolves. They are in the class file, not in the protobuf. */
+    private fun annotate(symbol: CallableSymbol, annotations: List<AnnotationData>) {
+        for (a in annotations) when (a.desc) {
+            "Lkotlin/Deprecated;" -> when (a.values["level"]) {
+                "HIDDEN" -> symbol.hidden = true
+                "ERROR" -> symbol.optIn = symbol.optIn + "deprecated"
+            }
+            "Lkotlin/DeprecatedSinceKotlin;" ->
+                if (reached(a.values["hiddenSince"])) symbol.hidden = true else if (reached(a.values["errorSince"])) symbol.optIn = symbol.optIn + "deprecated"
+            "Lkotlin/internal/LowPriorityInOverloadResolution;" -> symbol.lowPriority = true
+            "Lkotlin/OverloadResolutionByLambdaReturnType;" -> (symbol as? FunctionSymbol)?.lambdaOverload = true
+            else -> if (library.isOptInMarker(a.desc)) symbol.optIn = symbol.optIn + a.desc
+        }
+    }
+
+    fun function(f: ProtoBuf.Function, owner: KotlinClass?): FunctionSymbol {
+        val scope = scope(f.typeParameterList, owner?.scope)
+        val symbol = FunctionSymbol(names.getString(f.name))
+        symbol.owner = owner
+        symbol.origin = origin
+        symbol.typeParams = scope.own
+        symbol.receiver = f.receiverType(table)?.let { scope.type(it) }
+        if (f.hasCompanionExtensionReceiverType() || f.hasCompanionExtensionReceiverTypeId()) symbol.hidden = true
+        symbol.contexts = f.contextParameterCount
+        symbol.params = f.contextParameterList.map { param(it, scope) } + f.valueParameterList.map { param(it, scope) }
+        val result = f.returnType(table)
+        symbol.infer { scope.type(result) }
+        symbol.visibility = visibility(f.flags)
+        symbol.modality = modality(f.flags)
+        symbol.isOperator = Flags.IS_OPERATOR.get(f.flags)
+        symbol.isInfix = Flags.IS_INFIX.get(f.flags)
+        symbol.isInline = Flags.IS_INLINE.get(f.flags)
+        symbol.isSuspend = Flags.IS_SUSPEND.get(f.flags)
+        symbol.returnStatus = Flags.RETURN_VALUE_STATUS_FUNCTION.get(f.flags)
+        symbol.isStatic = Flags.IS_STATIC_FUNCTION.get(f.flags)
+        symbol.stableNames = !Flags.IS_FUNCTION_WITH_NON_STABLE_PARAMETER_NAMES.get(f.flags)
+        symbol.jvmOwner = owner?.jvmName ?: facade
+        if (f.hasContract()) symbol.contract = f.contract to this
+        if (file != null) {
+            val signature = JvmProtoBufUtil.getJvmMethodSignature(f, names, table)
+            if (signature != null) {
+                symbol.jvmName = signature.name
+                symbol.jvmDesc = signature.desc
+                symbol.body = file.name
+                file.method(signature.name, signature.desc)?.let { m ->
+                    annotate(symbol, m.annotations)
+                    // An inline-only function is private in the class file. A call has no choice but to inline it.
+                    symbol.inlineOnly = m.access and org.jetbrains.org.objectweb.asm.Opcodes.ACC_PRIVATE != 0
+                }
+            }
+        } else {
+            if (owner == null) symbol.intrinsic = symbol.name
+            if (symbol.returnStatus == ProtoBuf.ReturnValueStatus.EXPLICITLY_IGNORABLE) symbol.notes = listOf(Note("kotlin/IgnorableReturnValue", true, emptyList()))
+        }
+        return symbol
+    }
+
+    fun property(p: ProtoBuf.Property, owner: KotlinClass?): PropertySymbol {
+        val scope = scope(p.typeParameterList, owner?.scope)
+        val symbol = PropertySymbol(names.getString(p.name))
+        symbol.owner = owner
+        symbol.origin = origin
+        symbol.typeParams = scope.own
+        symbol.receiver = p.receiverType(table)?.let { scope.type(it) }
+        if (p.hasCompanionExtensionReceiverType() || p.hasCompanionExtensionReceiverTypeId() || p.contextParameterCount > 0) symbol.hidden = true
+        val type = p.returnType(table)
+        symbol.infer { scope.type(type) }
+        symbol.visibility = visibility(p.flags)
+        symbol.modality = modality(p.flags)
+        symbol.isVar = Flags.IS_VAR.get(p.flags)
+        symbol.isConst = Flags.IS_CONST.get(p.flags)
+        symbol.returnStatus = Flags.RETURN_VALUE_STATUS_PROPERTY.get(p.flags)
+        symbol.isLateinit = Flags.IS_LATEINIT.get(p.flags)
+        symbol.isStatic = Flags.IS_STATIC_PROPERTY.get(p.flags)
+        symbol.delegated = Flags.IS_DELEGATED.get(p.flags)
+        symbol.setterVisibility = if (p.hasSetterFlags()) visibility(p.setterFlags) else symbol.visibility
+        symbol.customGetter = p.hasGetterFlags() && Flags.IS_NOT_DEFAULT.get(p.getterFlags)
+        symbol.jvmOwner = owner?.jvmName ?: facade
+        if (file == null) {
+            symbol.getter = Accessor(builtinGetter(symbol.name, owner?.id), null)
+            if (p.hasExtension(BuiltInSerializerProtocol.compileTimeValue)) {
+                val value = p.getExtension(BuiltInSerializerProtocol.compileTimeValue)
+                symbol.constant = when (value.type) {
+                    ProtoBuf.Annotation.Argument.Value.Type.INT -> value.intValue.toInt()
+                    ProtoBuf.Annotation.Argument.Value.Type.LONG -> value.intValue
+                    ProtoBuf.Annotation.Argument.Value.Type.SHORT -> value.intValue.toShort()
+                    ProtoBuf.Annotation.Argument.Value.Type.BYTE -> value.intValue.toByte()
+                    ProtoBuf.Annotation.Argument.Value.Type.CHAR -> value.intValue.toInt().toChar()
+                    ProtoBuf.Annotation.Argument.Value.Type.FLOAT -> value.floatValue
+                    ProtoBuf.Annotation.Argument.Value.Type.DOUBLE -> value.doubleValue
+                    else -> null
+                }
+            }
+            return symbol
+        }
+        val signature = p.getExtension(JvmProtoBuf.propertySignature)
+        if (signature.hasGetter()) {
+            val getter = Accessor(names.getString(signature.getter.name), names.getString(signature.getter.desc))
+            symbol.getter = getter
+            file.method(getter.name, getter.desc!!)?.let {
+                symbol.isInline = Flags.IS_INLINE_ACCESSOR.get(p.getterFlags)
+                symbol.inlineOnly = it.access and org.jetbrains.org.objectweb.asm.Opcodes.ACC_PRIVATE != 0
+                symbol.body = file.name
+            }
+        }
+        if (signature.hasSetter()) symbol.setter = Accessor(names.getString(signature.setter.name), names.getString(signature.setter.desc))
+        if (signature.hasSyntheticMethod()) {
+            val desc = names.getString(signature.syntheticMethod.desc)
+            file.method(names.getString(signature.syntheticMethod.name), desc)?.let { annotate(symbol, it.annotations) }
+        }
+        val field = JvmProtoBufUtil.getJvmFieldSignature(p, names, table)
+        if (field != null) {
+            symbol.fieldName = field.name
+            symbol.fieldDesc = field.desc
+            symbol.hasField = true
+            // The fields of a companion are static fields of the class around it.
+            val moved = owner != null && owner.companionObject && !JvmProtoBufUtil.isMovedFromInterfaceCompanion(p)
+            symbol.fieldOwner = if (moved) owner.outer!!.jvmName else symbol.jvmOwner
+            symbol.fieldStatic = owner == null || owner.isObject
+            if (symbol.isConst) {
+                val holder = if (moved) library.path.read("${symbol.fieldOwner}.class")?.let { ClassFile(it) } else file
+                val value = holder?.fields?.find { it.name == field.name }?.value
+                symbol.constant = when {
+                    value is Int && field.desc == "Z" -> value != 0
+                    value is Int && field.desc == "C" -> value.toChar()
+                    value is Int && field.desc == "B" -> value.toByte()
+                    value is Int && field.desc == "S" -> value.toShort()
+                    else -> value
+                }
+            }
+        }
+        return symbol
+    }
+
+    fun constructor(c: ProtoBuf.Constructor, owner: KotlinClass): FunctionSymbol {
+        val symbol = FunctionSymbol("<init>")
+        symbol.owner = owner
+        symbol.origin = origin
+        symbol.isConstructor = true
+        symbol.primary = !Flags.IS_SECONDARY.get(c.flags)
+        symbol.params = c.valueParameterList.map { param(it, owner.scope) }
+        symbol.result = owner.self
+        symbol.visibility = visibility(c.flags)
+        symbol.jvmOwner = owner.jvmName
+        if (file != null) {
+            val signature = JvmProtoBufUtil.getJvmConstructorSignature(c, names, table)
+            symbol.jvmDesc = signature?.desc
+            if (signature != null) file.method("<init>", signature.desc)?.let { annotate(symbol, it.annotations) }
+        }
+        return symbol
+    }
+}
+
+/** The JVM name of a property that a builtin class declares and a Java class implements. */
+internal fun builtinGetter(name: String, owner: String?): String = when {
+    name == "size" || name == "length" || owner == "kotlin/Enum" -> name
+    owner != null && owner.startsWith("kotlin/collections/") && name == "values" -> name
+    name == "keys" -> "keySet"
+    name == "entries" -> "entrySet"
+    else -> JvmAbi.getterName(name)
+}
+
+class KotlinClass(id: String, private val source: ProtoSource, private val proto: ProtoBuf.Class, private val library: Library) :
+    ClassSymbol(id, source.origin) {
+    override val outer: ClassSymbol? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if ('.' in id.substringAfterLast('/')) library.classOrNull(id.substringBeforeLast('.')) else null
+    }
+    override val kind: ClassKind = when (Flags.CLASS_KIND.get(proto.flags)!!) {
+        ProtoBuf.Class.Kind.INTERFACE -> ClassKind.INTERFACE
+        ProtoBuf.Class.Kind.ENUM_CLASS -> ClassKind.ENUM
+        ProtoBuf.Class.Kind.ENUM_ENTRY -> ClassKind.ENUM_ENTRY
+        ProtoBuf.Class.Kind.ANNOTATION_CLASS -> ClassKind.ANNOTATION
+        ProtoBuf.Class.Kind.OBJECT, ProtoBuf.Class.Kind.COMPANION_OBJECT -> ClassKind.OBJECT
+        else -> ClassKind.CLASS
+    }
+    override val companionObject = Flags.CLASS_KIND.get(proto.flags) == ProtoBuf.Class.Kind.COMPANION_OBJECT
+    override val modality = source.modality(proto.flags)
+    override val visibility = source.visibility(proto.flags)
+    override val inner = Flags.IS_INNER.get(proto.flags)
+    override val data = Flags.IS_DATA.get(proto.flags)
+    override val value = Flags.IS_VALUE_CLASS.get(proto.flags)
+    override val functional = Flags.IS_FUN_INTERFACE.get(proto.flags)
+    override val jvmName: String = if (origin == Origin.BUILTIN) {
+        val mapped = JavaToKotlinClassMap.mapKotlinToJava(FqNameUnsafe(id.replace('/', '.')))
+        mapped?.let { library.idOf(it).replace('.', '$') } ?: id.replace('.', '$')
+    } else source.file!!.name
+
+    internal val scope: ProtoSource.Scope by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        source.scope(proto.typeParameterList, if (inner) (outer as KotlinClass).scope else null)
+    }
+    override val params: List<TypeParam> by lazy(LazyThreadSafetyMode.PUBLICATION) { if (inner) scope.own + outer!!.params else scope.own }
+    override val supertypes: List<ClassType> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val list = proto.supertypes(source.table).mapTo(ArrayList()) { scope.type(it) as ClassType }
+        // Java makes some builtin classes serializable, which their Kotlin declaration does not say.
+        if (origin == Origin.BUILTIN && JvmBuiltInsSignatures.isSerializableInJava(FqNameUnsafe(id.replace('/', '.')))) library.classOrNull("java/io/Serializable")?.let { list.add(it.plain(false)) }
+        list.ifEmpty { if (id == "kotlin/Any" || id == "kotlin/Nothing") emptyList() else listOf(Builtins.any) }
+    }
+    override val constructors: List<FunctionSymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) { proto.constructorList.map { source.constructor(it, this) } }
+    private val functions: Map<String, List<FunctionSymbol>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        proto.functionList.map { source.function(it, this) }.groupBy { it.name }
+    }
+    private val properties: Map<String, List<PropertySymbol>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        proto.propertyList.map { source.property(it, this) }.groupBy { it.name }
+    }
+
+    /** JDK methods a mapped class has beyond its Kotlin declaration, such as `List.stream`. */
+    private val platform: JavaClass? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (origin != Origin.BUILTIN || id in primitives || !jvmName.startsWith("java/")) null
+        else library.path.read("$jvmName.class")?.let { JavaClass(jvmName.replace('$', '.'), ClassFile(it), library) }
+    }
+
+    override fun functions(name: String): List<FunctionSymbol> = functions[name] ?: platform?.mappedFunctions(name, this).orEmpty()
+    internal fun platformFunctions(name: String): List<FunctionSymbol> = platform?.mappedFunctions(name, this, all = true).orEmpty()
+    override fun properties(name: String): List<PropertySymbol> = properties[name].orEmpty()
+    private val nestedNames = proto.nestedClassNameList.mapTo(HashSet()) { source.names.getString(it) }
+    private val entryNames = proto.enumEntryList.map { source.names.getString(it.name) }
+    override fun nested(name: String): ClassSymbol? = if (name in nestedNames) library.classOrNull("$id.$name") else null
+    override val companion: ClassSymbol? get() = if (proto.hasCompanionObjectName()) nested(source.names.getString(proto.companionObjectName)) else null
+    override val memberNames: Set<String> get() = functions.keys + properties.keys
+    override val entries: List<PropertySymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        entryNames.map { entry ->
+            PropertySymbol(entry).also {
+                it.owner = this
+                it.origin = origin
+                it.type = self
+                it.isStatic = true
+                it.hasField = true
+                it.fieldStatic = true
+                it.fieldName = entry
+                it.fieldDesc = "L$jvmName;"
+                it.fieldOwner = jvmName
+                it.jvmOwner = jvmName
+                it.enumEntry = this
+            }
+        }
+    }
+    override fun staticProperties(name: String): List<PropertySymbol> = if (name in entryNames) entries.filter { it.name == name } else emptyList()
+    override val sealedInheritors: List<ClassSymbol>? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (modality != Modality.SEALED) null
+        else proto.sealedSubclassFqNameList.map { library.classOrNull(source.names.getQualifiedClassName(it)) ?: decline("missing sealed subclass") }
+    }
+    val underlying: Type? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (!value) null else constructors.first { it.primary }.params.single().type
+    }
+}
+
+/** `FunctionN`, `KFunctionN` and `SuspendFunctionN`, which have no declaration. */
+class FunctionClass(id: String, val arity: Int, private val family: Int, private val library: Library) : ClassSymbol(id, Origin.BUILTIN) {
+    override val kind get() = ClassKind.INTERFACE
+    override val modality get() = Modality.ABSTRACT
+    override val visibility get() = Visibility.PUBLIC
+    override val outer: ClassSymbol? get() = null
+    override val params: List<TypeParam> = List(arity) { TypeParam("P${it + 1}", Variance.IN) } + TypeParam("R", Variance.OUT)
+    override val supertypes: List<ClassType> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val result = Arg(Variance.INV, params.last().type)
+        when (family) {
+            1 -> listOf(
+                ClassType(library.classOrNull("kotlin/reflect/KFunction")!!, listOf(result), false),
+                ClassType(library.classOrNull("kotlin/Function$arity")!!, params.map { Arg(Variance.INV, it.type) }, false),
+            )
+            else -> listOf(ClassType(library.classOrNull("kotlin/Function")!!, listOf(result), false))
+        }
+    }
+    override val constructors: List<FunctionSymbol> get() = emptyList()
+    private val invoke = FunctionSymbol("invoke").also { f ->
+        f.owner = this
+        f.origin = Origin.BUILTIN
+        f.modality = Modality.ABSTRACT
+        f.isOperator = true
+        f.returnStatus = ProtoBuf.ReturnValueStatus.MUST_USE
+        f.stableNames = false
+        f.isSuspend = family == 2
+        f.params = params.dropLast(1).map { Param(it.name.lowercase(), it.type) }
+        f.result = params.last().type
+    }
+
+    init {
+        for (p in params) p.bounds = listOf(Builtins.anyOrNull)
+        invoke.jvmOwner = "kotlin/jvm/functions/Function" + if (arity > 22) "N" else "$arity"
+    }
+
+    override fun functions(name: String): List<FunctionSymbol> = if (name == "invoke" && family != 1) listOf(invoke) else emptyList()
+    override fun properties(name: String): List<PropertySymbol> = emptyList()
+    override fun nested(name: String): ClassSymbol? = null
+    override val companion: ClassSymbol? get() = null
+    override val memberNames: Set<String> get() = setOf("invoke")
+    override val jvmName: String get() = if (family == 1) "kotlin/reflect/KFunction" else "kotlin/jvm/functions/Function" + if (arity > 22) "N" else "$arity"
+}

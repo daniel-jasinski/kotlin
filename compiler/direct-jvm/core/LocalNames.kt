@@ -1,0 +1,71 @@
+package org.jetbrains.kotlin.direct
+
+/**
+ * The binary names of what a file declares inside bodies. A name lists the
+ * declarations around the place, and a number stands for each one without a
+ * name. Other tools show these names, so they are the ones of K2.
+ */
+internal class LocalNames(private val file: SourceFile) {
+    private val ast = file.ast
+    private val names = HashMap<Int, String>()
+    private val counts = HashMap<String, Int>()
+
+    init {
+        ast.each(0) { n -> if (ast.kind(n) == CLASS || ast.kind(n) == OBJECT_DECLARATION) type(n, prefix() + ast.name(n)) else declaration(n, file.facade) }
+    }
+
+    /** The name of a class or callable reference at a node. */
+    fun of(n: Int): String = names[n] ?: decline("local class without a name")
+
+    private fun prefix() = if (file.pack.isEmpty()) "" else file.pack + "/"
+    private fun number(around: String): String = around + "$" + counts.merge(around.uppercase(), 1, Int::plus)
+    private fun children(n: Int, around: String) = ast.each(n) { walk(it, around) }
+
+    private fun type(n: Int, own: String) {
+        ast.each(ast.child(ast.child(n, PRIMARY_CONSTRUCTOR), VALUE_PARAMETER_LIST)) { children(it, own) }
+        ast.each(ast.child(n, SUPER_TYPE_LIST)) { children(it, own) }
+        ast.each(ast.child(n, CLASS_BODY)) { member(it, own) }
+    }
+
+    private fun member(n: Int, own: String) {
+        when (ast.kind(n)) {
+            CLASS -> type(n, own + "$" + ast.name(n))
+            OBJECT_DECLARATION -> type(n, own + "$" + ast.name(n).ifEmpty { "Companion" })
+            ENUM_ENTRY -> if (ast.has(n, CLASS_BODY)) { val entry = own + "$" + ast.name(n); children(ast.child(n, INITIALIZER_LIST), entry); type(n, entry) } else children(n, own)
+            FUNCTION, PROPERTY -> declaration(n, own)
+            else -> children(n, own)
+        }
+    }
+
+    private fun declaration(n: Int, around: String) {
+        when (ast.kind(n)) {
+            FUNCTION -> children(n, ast.name(n).let { if (it.isEmpty()) number(around) else around + "$" + sanitize(it) })
+            PROPERTY -> {
+                val own = around + "$" + sanitize(ast.name(n))
+                // A delegated property can need a class of its own.
+                if (ast.has(n, PROPERTY_DELEGATE)) number(own)
+                children(n, own)
+            }
+            else -> children(n, around)
+        }
+    }
+
+    private fun walk(n: Int, around: String) {
+        when (ast.kind(n)) {
+            FUNCTION, PROPERTY -> declaration(n, around)
+            CLASS -> { val own = around + "$" + sanitize(ast.name(n)); names[n] = own; type(n, own) }
+            OBJECT_LITERAL -> {
+                val body = ast.child(n, OBJECT_DECLARATION)
+                val own = number(around)
+                names[body] = own
+                // The constructor arguments of an anonymous class belong to the code around it.
+                ast.each(ast.child(body, SUPER_TYPE_LIST)) { children(it, if (ast.kind(it) == SUPER_TYPE_CALL_ENTRY) around else own) }
+                ast.each(ast.child(body, CLASS_BODY)) { member(it, own) }
+            }
+            LAMBDA_EXPRESSION -> children(ast.child(n, FUNCTION_LITERAL), number(around))
+            CALLABLE_REFERENCE_EXPRESSION -> { val own = number(around); names[n] = own; children(n, own) }
+            MODIFIER_LIST, TYPE_REFERENCE, TYPE_ARGUMENT_LIST -> Unit
+            else -> children(n, around)
+        }
+    }
+}

@@ -1,0 +1,1954 @@
+package org.jetbrains.kotlin.direct
+
+import org.jetbrains.org.objectweb.asm.Handle
+import org.jetbrains.org.objectweb.asm.Label
+import org.jetbrains.org.objectweb.asm.MethodVisitor
+import org.jetbrains.org.objectweb.asm.Opcodes
+import org.jetbrains.org.objectweb.asm.Type as AsmType
+import org.jetbrains.org.objectweb.asm.tree.FieldInsnNode
+import org.jetbrains.org.objectweb.asm.tree.IincInsnNode
+import org.jetbrains.org.objectweb.asm.tree.IntInsnNode
+import org.jetbrains.org.objectweb.asm.tree.InsnNode
+import org.jetbrains.org.objectweb.asm.tree.InvokeDynamicInsnNode
+import org.jetbrains.org.objectweb.asm.tree.JumpInsnNode
+import org.jetbrains.org.objectweb.asm.tree.LabelNode
+import org.jetbrains.org.objectweb.asm.tree.LdcInsnNode
+import org.jetbrains.org.objectweb.asm.tree.LookupSwitchInsnNode
+import org.jetbrains.org.objectweb.asm.tree.MethodInsnNode
+import org.jetbrains.org.objectweb.asm.tree.MultiANewArrayInsnNode
+import org.jetbrains.org.objectweb.asm.tree.TableSwitchInsnNode
+import org.jetbrains.org.objectweb.asm.tree.TypeInsnNode
+import org.jetbrains.org.objectweb.asm.tree.VarInsnNode
+
+internal fun refDesc(desc: String) = "Lkotlin/jvm/internal/Ref$" + (if (isPrimitive(desc)) kotlinName(desc) else "Object") + "Ref;"
+internal fun kotlinName(p: String) = when (p) { "I" -> "Int"; "J" -> "Long"; "S" -> "Short"; "B" -> "Byte"; "C" -> "Char"; "Z" -> "Boolean"; "F" -> "Float"; else -> "Double" }
+
+/** Where a variable lives. [field] names the field of the local class [holder] that captured it. */
+internal class Slot(val index: Int, val desc: String, val cell: Boolean, val field: String? = null, val holder: ClassSymbol? = null)
+
+/** An instance at hand: `this`, or the receiver of a member function that is expanded in place. */
+internal class Self(val cls: ClassSymbol, val slot: Int)
+internal class InlineLambda(val lambda: LambdaExpr, val env: Env)
+
+/** Where a `return` goes when its function has no JVM method of its own. */
+internal class Target(val end: Label, val slot: Int, val desc: String, val held: Int, val tries: Int)
+
+internal class Env(val parent: Env?, val self: Self?, val types: Subst) {
+    val slots = HashMap<Local, Slot>()
+    val lambdas = HashMap<Local, InlineLambda>(0)
+    val targets = HashMap<Frame, Target>(0)
+
+    /** The class whose constructor made the closure at hand before its instance was there. */
+    var early: SourceClass? = null
+        get() = field ?: parent?.early
+    fun slot(l: Local): Slot? = slots[l] ?: parent?.slot(l)
+    fun lambda(l: Local): InlineLambda? = lambdas[l] ?: if (l in slots) null else parent?.lambda(l)
+    fun target(f: Frame): Target? = targets[f] ?: parent?.target(f)
+}
+
+/** One value that waits on the operand stack, or in a local while a `try` has the stack to itself. */
+private class Held(val desc: String, val slot: Int = -1)
+
+private class LoopLabels(val next: Label, val end: Label, val held: Int, val tries: Int)
+
+private class TryScope(val finally: Expr?, val env: Env) {
+    val gaps = ArrayList<Pair<Label, Label>>()
+    var open: Label? = null
+}
+
+/** Counts instructions, because the labels of the packaged ASM do not tell their offsets. */
+internal class Code(to: MethodVisitor) : MethodVisitor(Opcodes.API_VERSION, to) {
+    private var count = 0
+
+    /** The line of the next instruction. It waits, because a line cannot start at the end of the code. */
+    var line = 0
+
+    private fun next() {
+        if (line > 0) {
+            val l = Label()
+            mv.visitLabel(l)
+            mv.visitLineNumber(line, l)
+            line = 0
+        }
+        count++
+    }
+
+    override fun visitLabel(label: Label) { label.info = count; mv.visitLabel(label) }
+    override fun visitInsn(opcode: Int) { next(); mv.visitInsn(opcode) }
+    override fun visitIntInsn(opcode: Int, operand: Int) { next(); mv.visitIntInsn(opcode, operand) }
+    override fun visitVarInsn(opcode: Int, slot: Int) { next(); mv.visitVarInsn(opcode, slot) }
+    override fun visitTypeInsn(opcode: Int, type: String) { next(); mv.visitTypeInsn(opcode, type) }
+    override fun visitFieldInsn(opcode: Int, owner: String, name: String, descriptor: String) { next(); mv.visitFieldInsn(opcode, owner, name, descriptor) }
+    override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, isInterface: Boolean) { next(); mv.visitMethodInsn(opcode, owner, name, descriptor, isInterface) }
+    override fun visitInvokeDynamicInsn(name: String, descriptor: String, bootstrap: Handle, vararg arguments: Any) { next(); mv.visitInvokeDynamicInsn(name, descriptor, bootstrap, *arguments) }
+    override fun visitJumpInsn(opcode: Int, label: Label) { next(); mv.visitJumpInsn(opcode, label) }
+    override fun visitLdcInsn(value: Any) {
+        if (value is String && value.length > 21845 && value.toByteArray().size > 65535) decline("long string constant")
+        next(); mv.visitLdcInsn(value) }
+    override fun visitIincInsn(slot: Int, increment: Int) { next(); mv.visitIincInsn(slot, increment) }
+    override fun visitTableSwitchInsn(min: Int, max: Int, default: Label, vararg labels: Label) { next(); mv.visitTableSwitchInsn(min, max, default, *labels) }
+    override fun visitLookupSwitchInsn(default: Label, keys: IntArray, labels: Array<Label>) { next(); mv.visitLookupSwitchInsn(default, keys, labels) }
+    override fun visitMultiANewArrayInsn(descriptor: String, dimensions: Int) { next(); mv.visitMultiANewArrayInsn(descriptor, dimensions) }
+}
+
+private val Label.offset: Int get() = info as Int
+
+/** Writes the code of one JVM method. */
+internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env, private var next: Int, val desc: String, val name: String) {
+    private val result = desc.substringAfter(')')
+    private val out = cls.module
+    private val held = ArrayList<Held>()
+    private val loops = HashMap<Loop, LoopLabels>()
+    private val tries = ArrayList<TryScope>()
+    private var lastLine = -1
+
+    /** Set while the arguments of a super constructor run, when `this` is not an object yet. */
+    var early = false
+
+    fun desc(t: Type) = slotDesc(t, env.types)
+    private fun reference(t: Type) = referenceDesc(t, env.types)
+    private fun kotlin(t: Type) = env.types(settled(t))
+
+    fun alloc(desc: String): Int = next.also { next += sizeOf(desc) }
+
+    // ---- small instructions ----
+
+    fun load(desc: String, slot: Int) = mv.visitVarInsn(when (desc) { "I", "S", "B", "C", "Z" -> Opcodes.ILOAD; "J" -> Opcodes.LLOAD; "F" -> Opcodes.FLOAD; "D" -> Opcodes.DLOAD; else -> Opcodes.ALOAD }, slot)
+    fun store(desc: String, slot: Int) = mv.visitVarInsn(when (desc) { "I", "S", "B", "C", "Z" -> Opcodes.ISTORE; "J" -> Opcodes.LSTORE; "F" -> Opcodes.FSTORE; "D" -> Opcodes.DSTORE; else -> Opcodes.ASTORE }, slot)
+    fun op(code: Int) = mv.visitInsn(code)
+    fun ret(desc: String) = op(when (desc) { NONE -> Opcodes.RETURN; "I", "S", "B", "C", "Z" -> Opcodes.IRETURN; "J" -> Opcodes.LRETURN; "F" -> Opcodes.FRETURN; "D" -> Opcodes.DRETURN; else -> Opcodes.ARETURN })
+    fun pop(desc: String) { when (sizeOf(desc)) { 1 -> op(Opcodes.POP); 2 -> op(Opcodes.POP2) } }
+    fun dup(desc: String) = op(if (sizeOf(desc) == 2) Opcodes.DUP2 else Opcodes.DUP)
+    fun static(owner: String, name: String, desc: String, itf: Boolean = false) = mv.visitMethodInsn(Opcodes.INVOKESTATIC, owner, name, desc, itf)
+    fun virtual(owner: String, name: String, desc: String) = mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, owner, name, desc, false)
+    fun iface(owner: String, name: String, desc: String) = mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, owner, name, desc, true)
+    fun special(owner: String, name: String, desc: String, itf: Boolean = false) = mv.visitMethodInsn(Opcodes.INVOKESPECIAL, owner, name, desc, itf)
+    fun type(code: Int, name: String) = mv.visitTypeInsn(code, name)
+    fun int(v: Int) = when (v) {
+        in -1..5 -> op(Opcodes.ICONST_0 + v)
+        in Byte.MIN_VALUE..Byte.MAX_VALUE -> mv.visitIntInsn(Opcodes.BIPUSH, v)
+        in Short.MIN_VALUE..Short.MAX_VALUE -> mv.visitIntInsn(Opcodes.SIPUSH, v)
+        else -> mv.visitLdcInsn(v)
+    }
+    private fun intrinsics(name: String, desc: String) = static("kotlin/jvm/internal/Intrinsics", name, desc)
+
+    private inline fun <T> hold(desc: String, block: () -> T): T {
+        held.add(Held(desc))
+        val r = block()
+        held.removeLast()
+        return r
+    }
+
+    private inline fun scoped(block: () -> Unit) {
+        val saved = next
+        block()
+        next = saved
+    }
+
+    // ---- conversions ----
+
+    /** Converts what is on the stack from one JVM type to another. */
+    fun coerce(from: String, to: String) {
+        if (from == to) return
+        if (to == NONE) return pop(from)
+        if (from == NONE) {
+            mv.visitFieldInsn(Opcodes.GETSTATIC, "kotlin/Unit", "INSTANCE", UNIT)
+            if (isPrimitive(to)) decline("Unit as a primitive")
+            return cast(UNIT, to)
+        }
+        if (isPrimitive(from)) {
+            if (isPrimitive(to)) decline("primitive conversion")
+            box(from)
+            return
+        }
+        if (isPrimitive(to)) return unbox(from, to)
+        cast(from, to)
+    }
+
+    private fun cast(from: String, to: String) {
+        if (to == OBJECT || to == from) return
+        val a = internalName(from)
+        val b = internalName(to)
+        if (from == VOID || !out.hierarchy.isSubclass(a, b)) type(Opcodes.CHECKCAST, b)
+    }
+
+    fun box(desc: String) = static(boxOf(desc), "valueOf", "($desc)L${boxOf(desc)};")
+
+    private fun unbox(from: String, to: String) {
+        val holder = when (to) { "Z" -> "java/lang/Boolean"; "C" -> "java/lang/Character"; else -> "java/lang/Number" }
+        if (unboxedOf(from) != to) cast(from, "L$holder;")
+        val owner = if (unboxedOf(from) == to) boxOf(to) else holder
+        val method = when (to) { "I" -> "intValue"; "J" -> "longValue"; "S" -> "shortValue"; "B" -> "byteValue"; "C" -> "charValue"; "Z" -> "booleanValue"; "F" -> "floatValue"; else -> "doubleValue" }
+        virtual(owner, method, "()$to")
+    }
+
+    fun convert(from: String, to: String) {
+        if (from == to) return
+        val a = if (from in "SBCZ") "I" else from
+        when (a + to) {
+            "IJ" -> op(Opcodes.I2L); "IF" -> op(Opcodes.I2F); "ID" -> op(Opcodes.I2D)
+            "IB" -> op(Opcodes.I2B); "IS" -> op(Opcodes.I2S); "IC" -> op(Opcodes.I2C); "II" -> Unit
+            "JI" -> op(Opcodes.L2I); "JF" -> op(Opcodes.L2F); "JD" -> op(Opcodes.L2D)
+            "FI" -> op(Opcodes.F2I); "FJ" -> op(Opcodes.F2L); "FD" -> op(Opcodes.F2D)
+            "DI" -> op(Opcodes.D2I); "DJ" -> op(Opcodes.D2L); "DF" -> op(Opcodes.D2F)
+            else -> { convert(a, "I"); convert("I", to) }
+        }
+    }
+
+    private fun kotlinNothing() {
+        op(Opcodes.POP)
+        type(Opcodes.NEW, "kotlin/KotlinNothingValueException")
+        op(Opcodes.DUP)
+        special("kotlin/KotlinNothingValueException", "<init>", "()V")
+        op(Opcodes.ATHROW)
+    }
+
+    // ---- expressions ----
+
+    fun line(e: Expr) {
+        if (e.line <= 0 || e.line == lastLine) return
+        lastLine = e.line
+        (mv as Code).line = e.line
+    }
+
+    /** Evaluates an expression and leaves a value of exactly the JVM type [to], or nothing. */
+    fun gen(expr: Expr, to: String) {
+        val e = expr.real
+        line(e)
+        when (e) {
+            is If, is Block, is Try -> {
+                // The branches meet in the type of the whole expression, or a literal would box as the wrong number.
+                val t = kotlin(e.type)
+                if (to != NONE && !isUnit(t) && !(t is ClassType && t.symbol === Builtins.nothing.symbol)) {
+                    val own = desc(t)
+                    if (own != to && !isPrimitive(to) && (isPrimitive(own) || unboxedOf(own) != null)) {
+                        joined(e, own)
+                        return coerce(own, to)
+                    }
+                }
+                joined(e, to)
+            }
+            is Const -> const(e, to)
+            is SetLocal -> { setLocal(e); coerce(NONE, to) }
+            is SetProp -> { setProp(e); coerce(NONE, to) }
+            is SetField -> {
+                if (!e.prop.fieldStatic) gen(e.dispatch!!, "L${e.prop.fieldOwner};")
+                val d = fieldDesc(e.prop)
+                if (e.prop.fieldStatic) arg(e.value, e.prop.type, d) else hold(OBJECT) { arg(e.value, e.prop.type, d) }
+                mv.visitFieldInsn(if (e.prop.fieldStatic) Opcodes.PUTSTATIC else Opcodes.PUTFIELD, e.prop.fieldOwner, e.prop.fieldName, d)
+                coerce(NONE, to)
+            }
+            is Discard -> { gen(e.value, NONE); coerce(NONE, to) }
+            is Loop -> { loop(e); coerce(NONE, to) }
+            is Jump -> jump(e)
+            is Return -> ret(e)
+            is Throw -> { gen(e.value, "Ljava/lang/Throwable;"); op(Opcodes.ATHROW) }
+            is NoMatch -> {
+                type(Opcodes.NEW, "kotlin/NoWhenBranchMatchedException")
+                op(Opcodes.DUP)
+                special("kotlin/NoWhenBranchMatchedException", "<init>", "()V")
+                op(Opcodes.ATHROW)
+            }
+            is DeclareClass -> { out.localClass(e.symbol, this); coerce(NONE, to) }
+            is DeclareFunction -> { cls.localFunction(e.fn, this); coerce(NONE, to) }
+            is Not, is Logic, is Equals, is Compare, is Is -> {
+                val no = Label()
+                val end = Label()
+                branch(e, no, false)
+                int(1)
+                mv.visitJumpInsn(Opcodes.GOTO, end)
+                mv.visitLabel(no)
+                int(0)
+                mv.visitLabel(end)
+                coerce("Z", to)
+            }
+            else -> {
+                val from = value(e)
+                if (from == null) return
+                val t = kotlin(e.type)
+                if (t.isClass("kotlin/Nothing") && !t.nullable) { if (from == NONE) op(Opcodes.ACONST_NULL); return kotlinNothing() }
+                if (e is Call && isUnit(t) && from == OBJECT) { op(Opcodes.POP); return coerce(NONE, to) }
+                coerce(from, to)
+            }
+        }
+    }
+
+    private fun joined(e: Expr, to: String) {
+        when (e) {
+            is If -> conditional(e, to)
+            is Block -> scoped {
+                val saved = env
+                env = Env(env, env.self, env.types)
+                val unit = isUnit(kotlin(e.type)) || e.body.isEmpty()
+                for ((i, s) in e.body.withIndex()) gen(s, if (i == e.body.lastIndex && !unit) to else NONE)
+                env = saved
+                if (unit) coerce(NONE, to)
+            }
+            else -> tryCatch(e as Try, to)
+        }
+    }
+
+    /** Evaluates an argument for a parameter of the Kotlin type [t] whose JVM type is [phys]. */
+    fun arg(e: Expr, t: Type, phys: String) {
+        val wanted = kotlin(t)
+        val own = if (isUnit(wanted)) UNIT else desc(wanted)
+        if (!isPrimitive(phys) && (isPrimitive(own) || unboxedOf(own) != null)) { gen(e, own); coerce(own, phys) }
+        else gen(e, phys)
+        if (!isPrimitive(phys) && !admitsNull(wanted) && wanted !is FlexType && kotlin(e.type) is FlexType) {
+            op(Opcodes.DUP)
+            mv.visitLdcInsn("expression")
+            intrinsics("checkNotNullExpressionValue", "(${OBJECT}Ljava/lang/String;)V")
+        }
+    }
+
+    private fun const(e: Const, to: String) {
+        val v = e.value
+        if (to == NONE) return
+        if (v === Undefined) return default(to)
+        if (v == null) {
+            op(Opcodes.ACONST_NULL)
+            // The branch of a safe call that a non-null receiver never takes.
+            if (isPrimitive(to)) coerce(OBJECT, to)
+            return
+        }
+        if (v is String) { mv.visitLdcInsn(v); return cast("Ljava/lang/String;", to) }
+        val p = if (isPrimitive(to)) to else unboxedOf(to) ?: desc(e.type).let { unboxedOf(it) ?: it }
+        push(v, p)
+        if (!isPrimitive(to)) box(p)
+    }
+
+    fun push(v: Any, desc: String) {
+        when (desc) {
+            "Z" -> int(if (v as Boolean) 1 else 0)
+            "C" -> int(if (v is Char) v.code else decline("constant type"))
+            "J" -> (v as Number).toLong().let { if (it == 0L || it == 1L) op(Opcodes.LCONST_0 + it.toInt()) else mv.visitLdcInsn(it) }
+            "F" -> mv.visitLdcInsn(v as? Float ?: decline("constant type"))
+            "D" -> mv.visitLdcInsn(v as? Double ?: decline("constant type"))
+            else -> int((v as? Number ?: decline("constant type")).toInt())
+        }
+    }
+
+    fun default(desc: String) = when (desc) {
+        "I", "S", "B", "C", "Z" -> op(Opcodes.ICONST_0)
+        "J" -> op(Opcodes.LCONST_0)
+        "F" -> op(Opcodes.FCONST_0)
+        "D" -> op(Opcodes.DCONST_0)
+        else -> op(Opcodes.ACONST_NULL)
+    }
+
+    /** Evaluates an operation and returns the JVM type of what it left, or null when it cannot complete. */
+    private fun value(e: Expr): String? = when (e) {
+        is GetLocal -> getLocal(e.local)
+        is ThisRef -> self(e.owner)
+        is SuperRef -> self(e.owner)
+        is ObjectRef -> objectRef(e.symbol)
+        is GetProp -> getProp(e)
+        is GetField -> {
+            if (!e.prop.fieldStatic) gen(e.dispatch!!, "L${e.prop.fieldOwner};")
+            mv.visitFieldInsn(if (e.prop.fieldStatic) Opcodes.GETSTATIC else Opcodes.GETFIELD, e.prop.fieldOwner, e.prop.fieldName, fieldDesc(e.prop))
+            fieldDesc(e.prop)
+        }
+        is Call -> call(e)
+        is New -> new(e)
+        is ArrayOf -> arrayOf(e)
+        is Cast -> cast(e)
+        is NotNull -> {
+            // The value keeps the type its own code leaves, so that a wrong unchecked cast fails where the value is used.
+            val x = e.value.real
+            var d = reference(x.type)
+            val own = if (x is Call && d != OBJECT && !kotlin(x.type).isClass("kotlin/Nothing")) { line(x); value(x) } else { gen(x, d); d }
+            if (own == null) return null
+            if (own == NONE || isPrimitive(own)) coerce(own, d) else d = own
+            op(Opcodes.DUP)
+            intrinsics("checkNotNull", "($OBJECT)V")
+            d
+        }
+        is Concat -> concat(e)
+        is Step -> {
+            val d = desc(e.value.type)
+            gen(e.value, d)
+            if (d == "J") { mv.visitLdcInsn(e.by.toLong()); op(Opcodes.LADD) } else { int(e.by); op(Opcodes.IADD); convert("I", d) }
+            d
+        }
+        is LambdaExpr -> lambda(e)
+        is FunctionRef -> functionRef(e)
+        is PropertyRef -> propertyRef(e)
+        is SamWrap -> samWrap(e.value, e.type)
+        is SamOrLambda -> samWrap(e.value, e.type)
+        is ClassLit -> classLit(e)
+        else -> decline("no code for ${e.javaClass.simpleName}")
+    }
+
+    // ---- variables ----
+
+    private fun elementDesc(desc: String) = if (isPrimitive(desc)) desc else OBJECT
+
+    /** The JVM type under which a captured variable travels. */
+    private fun travel(l: Local): String = out.travel(l)
+
+    /** Loads a variable as a closure takes it: the cell itself, or the value. */
+    fun loadRaw(l: Local) {
+        val s = env.slot(l) ?: decline("variable out of reach")
+        val d = if (s.cell) refDesc(s.desc) else s.desc
+        if (s.field != null) {
+            if (s.holder != null) self(s.holder) else load(OBJECT, env.self!!.slot)
+            mv.visitFieldInsn(Opcodes.GETFIELD, (s.holder ?: env.self!!.cls).jvmName, s.field, d)
+        } else load(d, s.index)
+    }
+
+    private fun getLocal(l: Local): String {
+        val s = env.slot(l) ?: decline("variable out of reach")
+        loadRaw(l)
+        if (s.cell) {
+            mv.visitFieldInsn(Opcodes.GETFIELD, internalName(refDesc(s.desc)), "element", elementDesc(s.desc))
+            if (!isPrimitive(s.desc)) cast(OBJECT, s.desc)
+        }
+        return s.desc
+    }
+
+    /** Gives a variable a slot. The value is on the stack. */
+    fun define(l: Local, desc: String) {
+        val cell = out.closures.isCell(l)
+        if (cell) {
+            val ref = internalName(refDesc(desc))
+            val value = alloc(desc)
+            store(desc, value)
+            type(Opcodes.NEW, ref)
+            op(Opcodes.DUP)
+            special(ref, "<init>", "()V")
+            op(Opcodes.DUP)
+            load(desc, value)
+            mv.visitFieldInsn(Opcodes.PUTFIELD, ref, "element", elementDesc(desc))
+        }
+        val index = alloc(if (cell) OBJECT else desc)
+        env.slots[l] = Slot(index, desc, cell)
+        store(if (cell) OBJECT else desc, index)
+    }
+
+    private fun setLocal(e: SetLocal) {
+        val l = e.local
+        if (e.declares) {
+            val d = desc(l.type)
+            arg(e.value, l.type, d)
+            define(l, d)
+            return
+        }
+        val s = env.slot(l) ?: decline("variable out of reach")
+        if (s.cell) {
+            loadRaw(l)
+            hold(OBJECT) { arg(e.value, l.type, s.desc) }
+            mv.visitFieldInsn(Opcodes.PUTFIELD, internalName(refDesc(s.desc)), "element", elementDesc(s.desc))
+        } else {
+            arg(e.value, l.type, s.desc)
+            store(s.desc, s.index)
+        }
+    }
+
+    /** Loads the instance of [owner] by way of the outer instances of the one at hand. */
+    fun self(owner: ClassSymbol): String {
+        val self = env.self
+        if (owner.isObject && self?.cls !== owner) return objectRef(owner)
+        var c = self?.cls ?: env.early ?: decline("instance out of reach")
+        if (c === owner) {
+            if (early || self == null) decline("instance used before super constructor")
+            load(OBJECT, self.slot)
+        }
+        var loaded = false
+        while (c !== owner) {
+            val s = c as? SourceClass ?: decline("instance out of reach")
+            // A constructor has the outer instance as a parameter, and so do closures made before the super constructor call.
+            val from = if (env.slot(out.closures.outer(s)) != null) s else out.closures.of(s)?.early
+            val up = out.closures.enclosing(from ?: s) ?: decline("instance out of reach")
+            if (from != null) {
+                if (loaded) op(Opcodes.POP)
+                loadRaw(out.closures.outer(from))
+            } else {
+                if (!loaded) load(OBJECT, self!!.slot)
+                mv.visitFieldInsn(Opcodes.GETFIELD, s.jvmName, "this$0", "L${up.jvmName};")
+            }
+            loaded = true
+            c = up
+        }
+        return "L${owner.jvmName};"
+    }
+
+    private fun objectRef(c: ClassSymbol): String {
+        val d = "L${c.jvmName};"
+        if (c.origin == Origin.BUILTIN && c.companionObject) {
+            val holder = "kotlin/jvm/internal/${c.outer!!.name}CompanionObject"
+            mv.visitFieldInsn(Opcodes.GETSTATIC, holder, "INSTANCE", "L$holder;")
+            return "L$holder;"
+        }
+        // The interface receives its companion only after the companion's own initializer.
+        if (c.companionObject && c.outer!!.isInterface && cls.symbol === c) mv.visitFieldInsn(Opcodes.GETSTATIC, c.jvmName, "$\$INSTANCE", d)
+        else if (c.companionObject) mv.visitFieldInsn(Opcodes.GETSTATIC, c.outer!!.jvmName, c.name, d)
+        else mv.visitFieldInsn(Opcodes.GETSTATIC, c.jvmName, "INSTANCE", d)
+        return d
+    }
+
+    // ---- properties ----
+
+    private fun getProp(e: GetProp): String {
+        val p = e.prop
+        p.constantValue()?.let { v ->
+            if (p.isConst || p.origin == Origin.JAVA) {
+                e.dispatch?.let { if (it !is ObjectRef) gen(it, NONE) }
+                if (v is String) { mv.visitLdcInsn(v); return "Ljava/lang/String;" }
+                val d = desc(p.type)
+                push(v, d)
+                return d
+            }
+        }
+        p.javaGetter?.let { return invoke(it, e.dispatch, null, emptyArray(), null, e.viaSuper, emptyList(), null) }
+        val owner = p.owner
+        if (owner != null && (owner.id == "kotlin/Array" || owner.id in primitiveArrays) && p.name == "size") {
+            gen(e.dispatch!!, desc(e.dispatch.type))
+            op(Opcodes.ARRAYLENGTH)
+            return "I"
+        }
+        out.plans.getter(p)?.let { code ->
+            val receiver = listOfNotNull(e.dispatch, e.receiver)
+            val types = listOfNotNull(e.dispatch?.type, p.receiver)
+            return expand(code, receiver, types, null, null, p.typeParams, emptyList())
+        }
+        val getter = p.getter
+        if (getter == null) {
+            if (p.fieldStatic) mv.visitFieldInsn(Opcodes.GETSTATIC, p.fieldOwner, p.fieldName, fieldDesc(p))
+            else {
+                gen(e.dispatch ?: decline("field without an instance"), "L${p.fieldOwner};")
+                mv.visitFieldInsn(Opcodes.GETFIELD, p.fieldOwner, p.fieldName, fieldDesc(p))
+            }
+            if (p.isLateinit) lateinitCheck(p)
+            return fieldDesc(p)
+        }
+        val d = getterDesc(p)
+        dispatch(e.dispatch, p)
+        if (e.receiver != null) { if (e.dispatch != null) hold(OBJECT) { arg(e.receiver, p.receiver!!, paramDescs(d)[0]) } else arg(e.receiver, p.receiver!!, paramDescs(d)[0]) }
+        invokeMember(p, getter.name, d, e.dispatch, e.viaSuper)
+        return d.substringAfter(')')
+    }
+
+    fun lateinitCheck(p: PropertySymbol) {
+        val fine = Label()
+        op(Opcodes.DUP)
+        mv.visitJumpInsn(Opcodes.IFNONNULL, fine)
+        mv.visitLdcInsn(p.name)
+        intrinsics("throwUninitializedPropertyAccessException", "(Ljava/lang/String;)V")
+        mv.visitLabel(fine)
+    }
+
+    private fun dispatch(e: Expr?, s: CallableSymbol, visibility: Visibility = s.visibility) {
+        if (e == null) return
+        val owner = s.owner!!
+        val c = if (e is SuperRef) e.owner else caller(owner, visibility) ?: receiverClass(e, owner)
+        gen(e, if (owner.id == "kotlin/Array") desc(e.type) else "L${c.jvmName};")
+    }
+
+    private fun invokeMember(s: CallableSymbol, name: String, desc: String, dispatch: Expr?, viaSuper: Boolean) {
+        val owner = s.owner
+        val caller = owner?.let { caller(it, if (s is PropertySymbol && desc.endsWith(")V")) s.setterVisibility else s.visibility) }
+        fun call(opcode: Int, holder: String, itf: Boolean, by: ClassSymbol?) {
+            if (by == null || by === cls.symbol) mv.visitMethodInsn(opcode, holder, name, desc, itf)
+            else {
+                val full = if (opcode == Opcodes.INVOKESTATIC) desc else "(L${by.jvmName};" + desc.substring(1)
+                static(by.jvmName, out.accessor(by, opcode, holder, name, desc, full, itf), full, by.isInterface)
+            }
+        }
+        if (dispatch == null || owner == null) return call(Opcodes.INVOKESTATIC, s.jvmOwner, owner?.isInterface == true, caller)
+        if (viaSuper) {
+            val parent = (dispatch as SuperRef).parent.symbol
+            // The superclass has a method of its own for what it inherits from an interface.
+            if (owner.isInterface && !parent.isInterface) cls.inheritedMethod(parent, s, desc.endsWith(")V") && s is PropertySymbol)?.let { (n, d) -> if (d != desc) {
+                arguments(paramDescs(desc), paramDescs(d))
+                special(parent.jvmName, n, d)
+                return coerce(d.substringAfter(')'), desc.substringAfter(')'))
+            } }
+            if (owner.isInterface && defaultImpls(s, name, desc)) return static("${owner.jvmName}\$DefaultImpls", name, "(L${owner.jvmName};" + desc.substring(1))
+            val cloneable = parent.id == "kotlin/Cloneable"
+            call(Opcodes.INVOKESPECIAL, if (cloneable) "java/lang/Object" else parent.jvmName, parent.isInterface && !cloneable, dispatch.owner)
+        } else if (owner.id == "kotlin/Cloneable") call(Opcodes.INVOKEVIRTUAL, "java/lang/Object", false, caller)
+        else if (owner.isInterface) call(Opcodes.INVOKEINTERFACE, owner.jvmName, true, caller)
+        else call(Opcodes.INVOKEVIRTUAL, if (owner.id == "kotlin/Array" || owner.id in primitiveArrays) "java/lang/Object" else receiverClass(dispatch, owner).jvmName, false, caller)
+    }
+
+    /** Changes the arguments on the stack from the types of one method to those of another. */
+    private fun arguments(have: List<String>, want: List<String>) {
+        val from = have.indices.firstOrNull { have[it] != want[it] } ?: return
+        val slots = IntArray(have.size)
+        for (i in have.indices.reversed()) if (i >= from) { slots[i] = alloc(have[i]); store(have[i], slots[i]) }
+        for (i in from until have.size) { load(have[i], slots[i]); coerce(have[i], want[i]) }
+    }
+
+    /** The class to name in a call: a public subclass at hand when Java keeps the declaring class to its package. */
+    private fun receiverClass(e: Expr, owner: ClassSymbol): ClassSymbol {
+        if (owner.origin != Origin.JAVA || owner.isInterface || owner.visibility == Visibility.PUBLIC) return owner
+        return kotlin(e.type).classType?.symbol?.takeIf { !it.isInterface && it.ancestry.containsKey(owner) } ?: owner
+    }
+
+    /**
+     * The class that must make a call to a protected member. The JVM lets a class
+     * use those of its superclasses, but not the classes inside it. Null when
+     * the class at hand can make the call itself.
+     */
+    private fun caller(owner: ClassSymbol, visibility: Visibility): ClassSymbol? {
+        if (visibility != Visibility.PROTECTED) return null
+        val from = cls.name.substringBeforeLast('/', "")
+        if (owner.jvmName.substringBeforeLast('/', "") == from) return null
+        var c: ClassSymbol? = cls.symbol ?: decline("protected member in a synthetic class")
+        while (c != null) {
+            if (c.ancestry.containsKey(owner)) return c.takeIf { it !== cls.symbol }
+            c = (c as? SourceClass)?.let { it.outer ?: out.closures.of(it)?.parent?.cls }
+        }
+        decline("protected member in a nested class")
+    }
+
+    /** Whether the body of an interface member is in a separate class, as compilers before JVM defaults wrote it. */
+    private fun defaultImpls(s: CallableSymbol, name: String, desc: String): Boolean =
+        s.origin == Origin.KOTLIN && out.classFile(s.owner!!.jvmName)?.method(name, desc)?.let { it.access and Opcodes.ACC_ABSTRACT != 0 } == true
+
+    private fun setProp(e: SetProp) {
+        val p = e.prop
+        p.javaSetter?.let { f ->
+            val d = f.desc()
+            dispatch(e.dispatch, f)
+            hold(OBJECT) { arg(e.value, f.params[0].type, paramDescs(d)[0]) }
+            invokeMember(f, f.binaryName(), d, e.dispatch, e.viaSuper)
+            pop(d.substringAfter(')'))
+            return
+        }
+        val setter = p.setter
+        if (setter == null) {
+            if (p.fieldStatic) { arg(e.value, p.type, fieldDesc(p)); return mv.visitFieldInsn(Opcodes.PUTSTATIC, p.fieldOwner, p.fieldName, fieldDesc(p)) }
+            gen(e.dispatch ?: decline("field without an instance"), "L${p.fieldOwner};")
+            hold(OBJECT) { arg(e.value, p.type, fieldDesc(p)) }
+            return mv.visitFieldInsn(Opcodes.PUTFIELD, p.fieldOwner, p.fieldName, fieldDesc(p))
+        }
+        val d = setterDesc(p)
+        val params = paramDescs(d)
+        dispatch(e.dispatch, p, p.setterVisibility)
+        if (e.dispatch != null) held.add(Held(OBJECT))
+        if (e.receiver != null) { arg(e.receiver, p.receiver!!, params[0]); held.add(Held(params[0])) }
+        arg(e.value, p.type, params.last())
+        if (e.receiver != null) held.removeLast()
+        if (e.dispatch != null) held.removeLast()
+        invokeMember(p, setter.name, d, e.dispatch, e.viaSuper)
+    }
+
+    // ---- calls ----
+
+    private fun call(e: Call): String? {
+        intrinsic(e)?.let { return it }
+        trimmed(e)?.let { mv.visitLdcInsn(it); return "Ljava/lang/String;" }
+        val f = e.fn
+        val callee = e.dispatch
+        if (callee is GetLocal && f.owner is FunctionClass) env.lambda(callee.local)?.let { return expandLambda(it, e) }
+        val plan = out.plans.plan(e)
+        if (plan != null) return if (plan.code != null) expandLibrary(e, plan) else expandSource(e, plan)
+        if (f.inlineOnly) decline("inline function outside a call")
+        return invoke(f, e.dispatch, e.receiver, e.args, e.order, e.viaSuper, e.paramTypes, e.receiverType)
+    }
+
+    /** `trimIndent` and `trimMargin` of a constant are constants too. */
+    private fun trimmed(e: Call): String? {
+        val f = e.fn
+        if (f.pack != "kotlin/text" || f.origin == Origin.SOURCE || f.name != "trimIndent" && f.name != "trimMargin") return null
+        val text = Constants.value(e.receiver ?: return null) as? String ?: return null
+        if (f.name == "trimIndent") return text.trimIndent()
+        val margin = e.args[0]?.let { Constants.value(it) as? String ?: return null } ?: "|"
+        return if (margin.isBlank()) null else text.trimMargin(margin)
+    }
+
+    /** Pushes arguments in parameter order, evaluating them in the order they are written. */
+    private fun arguments(args: Array<Expr?>, order: IntArray?, types: List<Type>, descs: List<String>, symbols: List<Param>) {
+        val start = held.size
+        if (order != null && order.isNotEmpty()) {
+            val saved = IntArray(args.size) { -1 }
+            for (i in order) {
+                val a = args[i] ?: continue
+                arg(a, types[i], descs[i])
+                saved[i] = alloc(descs[i])
+                store(descs[i], saved[i])
+            }
+            for (i in args.indices) if (saved[i] >= 0) load(descs[i], saved[i]) else omitted(symbols[i], args[i], types.getOrNull(i), descs[i])
+            return
+        }
+        for (i in args.indices) {
+            val a = args[i]
+            if (a == null) omitted(symbols[i], null, types.getOrNull(i), descs[i]) else arg(a, types.getOrNull(i) ?: symbols[i].type, descs[i])
+            held.add(Held(descs[i]))
+        }
+        while (held.size > start) held.removeLast()
+    }
+
+    private fun omitted(p: Param, a: Expr?, type: Type?, desc: String) {
+        if (a != null) return arg(a, type ?: p.type, desc)
+        if (p.vararg != null && !p.default) {
+            int(0)
+            newArray((type?.let { desc(it) } ?: desc).substring(1))
+        } else default(desc)
+    }
+
+    /** One mask bit for each parameter that takes its default. */
+    private fun masks(args: Array<Expr?>, symbols: List<Param>) {
+        for (word in 0 until (symbols.size + 31) / 32) {
+            var mask = 0
+            for (i in word * 32 until minOf(symbols.size, word * 32 + 32)) if (args[i] == null && symbols[i].default) mask = mask or (1 shl (i - word * 32))
+            int(mask)
+        }
+    }
+
+    private fun invoke(
+        f: FunctionSymbol, dispatch: Expr?, receiver: Expr?, args: Array<Expr?>, order: IntArray?, viaSuper: Boolean, types: List<Type>, receiverType: Type?,
+    ): String {
+        val desc = f.desc()
+        val name = f.binaryName()
+        val descs = paramDescs(desc)
+        val start = held.size
+        if (f.frame?.isLocalFunction == true) {
+            val b = out.closures.of(f)
+            if (b.usesThis) { val d = self(b.cls!!); held.add(Held(d)) }
+            for (l in b.captures) { loadRaw(l); held.add(Held(travel(l))) }
+        } else if (dispatch != null && !f.isStatic) {
+            dispatch(dispatch, f)
+            held.add(Held(OBJECT))
+        }
+        if (receiver != null) { arg(receiver, receiverType ?: f.receiver!!, descs[0]); held.add(Held(descs[0])) }
+        val shift = if (receiver != null) 1 else 0
+        val own = if (shift == 0) descs else descs.drop(1)
+        arguments(args, order, types, own, f.params)
+        val defaults = f.params.indices.any { args[it] == null && f.params[it].default }
+        while (held.size > start) held.removeLast()
+        if (f.frame?.isLocalFunction == true) {
+            val full = out.localDesc(f)
+            if (defaults) {
+                masks(args, f.params)
+                op(Opcodes.ACONST_NULL)
+                static(cls.functionHome(f), cls.localName(f) + "\$default", full.substringBefore(')') + "I".repeat((f.params.size + 31) / 32) + OBJECT + ")" + full.substringAfter(')'), out.isInterface(cls.functionHome(f)))
+            } else static(cls.functionHome(f), cls.localName(f), full, out.isInterface(cls.functionHome(f)))
+            return desc.substringAfter(')')
+        }
+        if (defaults) {
+            if (viaSuper) decline("super call with defaults")
+            masks(args, f.params)
+            op(Opcodes.ACONST_NULL)
+            val (holder, top) = defaultOwner(f, dispatch)
+            static(holder, "$name\$default", defaultDesc(top, top.desc()), out.isInterface(holder))
+            return top.desc().substringAfter(')')
+        }
+        invokeMember(f, name, desc, if (f.isStatic) null else dispatch, viaSuper)
+        return desc.substringAfter(')')
+    }
+
+    /** The class that has the `$default` method. An override takes its defaults from what it overrides. */
+    private fun defaultOwner(f: FunctionSymbol, dispatch: Expr?): Pair<String, FunctionSymbol> {
+        if (f.origin == Origin.SOURCE) return f.jvmOwner to f
+        if (f.origin != Origin.KOTLIN) decline("default of a foreign function")
+        val name = "${f.jvmName}\$default"
+        val desc = defaultDesc(f, f.desc())
+        if (out.classFile(f.jvmOwner)?.method(name, desc) != null) return f.jvmOwner to f
+        if (dispatch != null && out.classFile("${f.jvmOwner}\$DefaultImpls")?.method(name, desc) != null) return "${f.jvmOwner}\$DefaultImpls" to f
+        // The facade of a multifile class inherits from its parts.
+        val part = f.body
+        if (part != null && out.classFile(part)?.method(name, desc) != null) return f.jvmOwner to f
+        decline("missing default method")
+    }
+
+    private fun new(e: New): String {
+        val c = e.ctor.owner!!
+        if (c.id == "kotlin/Array" || c.id in primitiveArrays) return newArray(e)
+        val name = c.jvmName
+        if (c is SourceClass && c.anonymous) out.localClass(c, this)
+        type(Opcodes.NEW, name)
+        op(Opcodes.DUP)
+        held.add(Held(OBJECT))
+        held.add(Held(OBJECT))
+        constructorArgs(e, emptyList())
+        held.removeLast()
+        held.removeLast()
+        return "L$name;"
+    }
+
+    /** Pushes the arguments of a constructor and invokes it. The uninitialized instance is already on the stack. */
+    fun constructorArgs(e: New, leading: List<Pair<String, () -> Unit>>) {
+        val f = e.ctor
+        val c = f.owner!!
+        val desc = out.constructorDesc(f)
+        val start = held.size
+        for ((d, load) in leading) { load(); held.add(Held(d)) }
+        val outerDesc = if (c.inner) "L${c.outer!!.jvmName};" else null
+        if (outerDesc != null) { gen(e.outer ?: decline("inner class without an outer instance"), outerDesc); held.add(Held(outerDesc)) }
+        val source = c as? SourceClass
+        if (source != null && source.needsThis && source.home != null) { val d = self(out.closures.of(source)!!.parent!!.cls!!); held.add(Held(d)) }
+        val descs = paramDescs(f.desc()).drop((if (outerDesc != null) 1 else 0) + if (c.kind == ClassKind.ENUM && source != null) 2 else 0)
+        arguments(e.args, e.order, e.paramTypes, descs, f.params)
+        for (d in descs) held.add(Held(d))
+        if (source != null && source.home != null) out.closures.of(source)?.captures?.forEach { loadRaw(it); held.add(Held(travel(it))) }
+        while (held.size > start) held.removeLast()
+        if (f.params.indices.any { e.args[it] == null && f.params[it].default }) {
+            masks(e.args, f.params)
+            op(Opcodes.ACONST_NULL)
+            special(c.jvmName, "<init>", desc.substringBefore(')') + "I".repeat((f.params.size + 31) / 32) + "Lkotlin/jvm/internal/DefaultConstructorMarker;)V")
+        } else if (source != null && source.modality == Modality.SEALED && f.visibility != Visibility.PRIVATE && !cls.sameNest(source)) {
+            op(Opcodes.ACONST_NULL)
+            special(c.jvmName, "<init>", desc.substringBefore(')') + "Lkotlin/jvm/internal/DefaultConstructorMarker;)V")
+        } else special(c.jvmName, "<init>", desc)
+    }
+
+    // ---- arrays ----
+
+    fun newArray(element: String) {
+        val code = when (element) { "Z" -> Opcodes.T_BOOLEAN; "C" -> Opcodes.T_CHAR; "F" -> Opcodes.T_FLOAT; "D" -> Opcodes.T_DOUBLE; "B" -> Opcodes.T_BYTE; "S" -> Opcodes.T_SHORT; "I" -> Opcodes.T_INT; "J" -> Opcodes.T_LONG; else -> -1 }
+        if (code >= 0) mv.visitIntInsn(Opcodes.NEWARRAY, code) else type(Opcodes.ANEWARRAY, internalName(element))
+    }
+
+    private fun arrayStore(element: String) = op(when (element) { "Z", "B" -> Opcodes.BASTORE; "C" -> Opcodes.CASTORE; "S" -> Opcodes.SASTORE; "I" -> Opcodes.IASTORE; "J" -> Opcodes.LASTORE; "F" -> Opcodes.FASTORE; "D" -> Opcodes.DASTORE; else -> Opcodes.AASTORE })
+    private fun arrayLoad(element: String) = op(when (element) { "Z", "B" -> Opcodes.BALOAD; "C" -> Opcodes.CALOAD; "S" -> Opcodes.SALOAD; "I" -> Opcodes.IALOAD; "J" -> Opcodes.LALOAD; "F" -> Opcodes.FALOAD; "D" -> Opcodes.DALOAD; else -> Opcodes.AALOAD })
+
+    /** A new array whose element type can be a reified parameter of the function being written. */
+    private fun newArrayOf(array: Type, desc: String) {
+        val element = (kotlin(array).classType)?.args?.singleOrNull()?.type
+        if (element is ParamType && element.param.reified) marker(0, element)
+        newArray(desc.substring(1))
+    }
+
+    private fun marker(kind: Int, t: ParamType) {
+        int(kind)
+        mv.visitLdcInsn(t.param.name + if (t.nullable) "?" else "")
+        intrinsics("reifiedOperationMarker", "(ILjava/lang/String;)V")
+    }
+
+    private fun arrayOf(e: ArrayOf): String {
+        val d = desc(e.type)
+        val element = d.substring(1)
+        if (e.spread.none { it }) {
+            int(e.items.size)
+            newArrayOf(e.type, d)
+            for ((i, item) in e.items.withIndex()) {
+                dup(OBJECT)
+                int(i)
+                hold(OBJECT) { hold(OBJECT) { hold("I") { arg(item, e.element, element) } } }
+                arrayStore(element)
+            }
+            return d
+        }
+        if (e.items.size == 1) {
+            gen(e.items[0], d)
+            op(Opcodes.DUP)
+            op(Opcodes.ARRAYLENGTH)
+            if (isPrimitive(element)) static("java/util/Arrays", "copyOf", "(${d}I)$d")
+            else { static("java/util/Arrays", "copyOf", "([${OBJECT}I)[$OBJECT"); cast("[$OBJECT", d) }
+            return d
+        }
+        val builder = "kotlin/jvm/internal/" + if (isPrimitive(element)) kotlinName(element) + "SpreadBuilder" else "SpreadBuilder"
+        type(Opcodes.NEW, builder)
+        op(Opcodes.DUP)
+        int(e.items.size)
+        special(builder, "<init>", "(I)V")
+        for ((i, item) in e.items.withIndex()) {
+            op(Opcodes.DUP)
+            hold(OBJECT) { hold(OBJECT) { if (e.spread[i]) gen(item, OBJECT) else arg(item, e.element, if (isPrimitive(element)) element else OBJECT) } }
+            virtual(builder, if (e.spread[i]) "addSpread" else "add", if (e.spread[i] || !isPrimitive(element)) "($OBJECT)V" else "($element)V")
+        }
+        if (isPrimitive(element)) { virtual(builder, "toArray", "()$d"); return d }
+        op(Opcodes.DUP)
+        virtual(builder, "size", "()I")
+        newArrayOf(e.type, d)
+        virtual(builder, "toArray", "([$OBJECT)[$OBJECT")
+        cast("[$OBJECT", d)
+        return d
+    }
+
+    /** `Array(n) { }`: a counted loop around the initializer. */
+    private fun newArray(e: New): String {
+        val d = desc(e.type)
+        val element = d.substring(1)
+        gen(e.args[0]!!, "I")
+        val init = e.args.getOrNull(1)?.real
+        if (init == null) { newArrayOf(e.type, d); return d }
+        val size = alloc("I")
+        store("I", size)
+        var function = -1
+        val inlined = init as? LambdaExpr
+        if (inlined == null) { gen(init, "Lkotlin/jvm/functions/Function1;"); function = alloc(OBJECT); store(OBJECT, function) }
+        val array = alloc(OBJECT)
+        load("I", size)
+        newArrayOf(e.type, d)
+        store(OBJECT, array)
+        val i = alloc("I")
+        int(0)
+        store("I", i)
+        val start = Label()
+        val end = Label()
+        mv.visitLabel(start)
+        load("I", i)
+        load("I", size)
+        mv.visitJumpInsn(Opcodes.IF_ICMPGE, end)
+        load(OBJECT, array)
+        load("I", i)
+        hold(OBJECT) {
+            hold("I") {
+                if (inlined != null) {
+                    load("I", i)
+                    val from = expandInline(InlineLambda(inlined, env), listOf("I"))
+                    coerce(from, element)
+                } else {
+                    load(OBJECT, function)
+                    load("I", i)
+                    box("I")
+                    iface("kotlin/jvm/functions/Function1", "invoke", "($OBJECT)$OBJECT")
+                    coerce(OBJECT, element)
+                }
+            }
+        }
+        arrayStore(element)
+        mv.visitIincInsn(i, 1)
+        mv.visitJumpInsn(Opcodes.GOTO, start)
+        mv.visitLabel(end)
+        load(OBJECT, array)
+        cast(OBJECT, d)
+        return d
+    }
+
+    // ---- type tests ----
+
+    private fun mutable(id: String): String? = if (id.startsWith("kotlin/collections/Mutable")) id.substringAfterLast('/').removePrefix("MutableMap.") else null
+
+    /** Replaces the reference on the stack by whether it is an instance of the type. Null is handled before. */
+    private fun instanceOf(t: Type) {
+        if (t is ParamType && t.param.reified) { marker(3, t); return type(Opcodes.INSTANCEOF, internalName(reference(t))) }
+        val c = t.classType
+        if (c != null) {
+            val m = mutable(c.symbol.id)
+            if (m != null) return static("kotlin/jvm/internal/TypeIntrinsics", "is" + if (m == "MutableEntry") "MutableMapEntry" else m, "($OBJECT)Z")
+            if (c.symbol is FunctionClass) {
+                if (c.symbol.jvmName == "kotlin/reflect/KFunction") decline("test of KFunction")
+                int(c.symbol.arity)
+                return static("kotlin/jvm/internal/TypeIntrinsics", "isFunctionOfArity", "(${OBJECT}I)Z")
+            }
+            if (c.symbol === Builtins.nothing.symbol) { op(Opcodes.POP); return int(0) }
+        }
+        type(Opcodes.INSTANCEOF, internalName(reference(t)))
+    }
+
+    private fun cast(e: Cast): String {
+        val t = kotlin(e.target)
+        val d = if (isUnit(t)) UNIT else reference(t)
+        if (t is ParamType && t.param.reified) {
+            if (e.safe) decline("safe cast to a reified type")
+            gen(e.value, OBJECT)
+            marker(1, t)
+            type(Opcodes.CHECKCAST, internalName(d))
+            return d
+        }
+        val c = t.classType
+        if (c != null && c.symbol === Builtins.nothing.symbol && !t.nullable) decline("cast to Nothing")
+        val mutable = c?.let { mutable(it.symbol.id) }
+        val function = c?.symbol as? FunctionClass
+        val own = desc(e.value.type)
+        if (own == d || isPrimitive(own) && "L${boxOf(own)};" == d) gen(e.value, d) else gen(e.value, OBJECT)
+        if (e.safe) {
+            val fine = Label()
+            op(Opcodes.DUP)
+            instanceOf(t.with(false))
+            mv.visitJumpInsn(Opcodes.IFNE, fine)
+            op(Opcodes.POP)
+            op(Opcodes.ACONST_NULL)
+            mv.visitLabel(fine)
+            if (d != OBJECT) type(Opcodes.CHECKCAST, internalName(d))
+            return d
+        }
+        if (!admitsNull(t) && (admitsNull(settled(e.value.type)) || e.value.real.let { it is Call || it is GetProp } && !isPrimitive(own))) {
+            op(Opcodes.DUP)
+            mv.visitLdcInsn("null cannot be cast to non-null type ${kotlinText(t)}")
+            intrinsics("checkNotNull", "(${OBJECT}Ljava/lang/String;)V")
+        }
+        if (mutable != null) {
+            val name = if (mutable == "MutableEntry") "MutableMapEntry" else mutable
+            static("kotlin/jvm/internal/TypeIntrinsics", "as$name", "($OBJECT)$d")
+        } else if (function != null && function.jvmName != "kotlin/reflect/KFunction") {
+            int(function.arity)
+            static("kotlin/jvm/internal/TypeIntrinsics", "beforeCheckcastToFunctionOfArity", "(${OBJECT}I)$OBJECT")
+            type(Opcodes.CHECKCAST, internalName(d))
+        } else if (d != OBJECT && own != d) type(Opcodes.CHECKCAST, internalName(d))
+        return d
+    }
+
+    private fun kotlinText(t: Type): String = when (t) {
+        is ClassType -> t.symbol.id.removePrefix("/").replace('/', '.') + (if (t.args.isEmpty()) "" else t.args.joinToString(", ", "<", ">") { a ->
+            when (a.variance) { Variance.STAR -> "*"; Variance.IN -> "in " + kotlinText(a.type); Variance.OUT -> "out " + kotlinText(a.type); else -> kotlinText(a.type) }
+        }) + if (t.nullable) "?" else ""
+        is ParamType -> t.param.name + if (t.nullable) "?" else ""
+        else -> t.toString()
+    }
+
+    private fun classLit(e: ClassLit): String {
+        val of = e.of?.let { kotlin(it) }
+        val kClass = "Lkotlin/reflect/KClass;"
+        if (of != null) {
+            if (of is ParamType) { marker(4, of); mv.visitLdcInsn(AsmType.getType(reference(of))) }
+            else {
+                val d = if (isUnit(of)) UNIT else desc(of)
+                if (isPrimitive(d)) mv.visitFieldInsn(Opcodes.GETSTATIC, boxOf(d), "TYPE", "Ljava/lang/Class;") else mv.visitLdcInsn(AsmType.getType(d))
+            }
+        } else {
+            val d = desc(e.value!!.type)
+            if (isPrimitive(d)) { gen(e.value, NONE); mv.visitFieldInsn(Opcodes.GETSTATIC, boxOf(d), "TYPE", "Ljava/lang/Class;") }
+            else { gen(e.value, if (isUnit(kotlin(e.value.type))) UNIT else d); virtual("java/lang/Object", "getClass", "()Ljava/lang/Class;") }
+        }
+        static("kotlin/jvm/internal/Reflection", "getOrCreateKotlinClass", "(Ljava/lang/Class;)$kClass")
+        return kClass
+    }
+
+    // ---- strings ----
+
+    private fun concat(e: Concat): String {
+        if (e.parts.size > 180) decline("long string template")
+        val recipe = StringBuilder()
+        val params = StringBuilder("(")
+        val constants = ArrayList<Any>()
+        val start = held.size
+        for (p in e.parts) {
+            val x = Constants.valueOrNull(p.real)?.let { Const(it.toString(), Builtins.string) } ?: p.real
+            if (x is Const && x.value is String && x.value.none { it == '\u0001' || it == '\u0002' }) { recipe.append(x.value); continue }
+            if (x is Const && x.value is String) { recipe.append('\u0002'); constants.add(x.value); continue }
+            val t = kotlin(x.type)
+            val own = if (isUnit(t)) UNIT else desc(t)
+            val d = if (isPrimitive(own) || own == "Ljava/lang/String;") own else OBJECT
+            if (d == OBJECT && unboxedOf(own) != null) { gen(x, own) } else gen(x, d)
+            params.append(d)
+            recipe.append('\u0001')
+            held.add(Held(d))
+        }
+        while (held.size > start) held.removeLast()
+        if (params.length == 1 && constants.isEmpty()) { mv.visitLdcInsn(recipe.toString()); return "Ljava/lang/String;" }
+        if (recipe.length > 21845) decline("long string constant")
+        val bootstrap = Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/StringConcatFactory", "makeConcatWithConstants",
+            "(Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[$OBJECT)Ljava/lang/invoke/CallSite;", false)
+        mv.visitInvokeDynamicInsn("makeConcatWithConstants", "$params)Ljava/lang/String;", bootstrap, recipe.toString(), *constants.toTypedArray())
+        return "Ljava/lang/String;"
+    }
+
+    // ---- conditions ----
+
+    /** Jumps to [to] when the condition equals [on], and falls through otherwise. */
+    fun branch(expr: Expr, to: Label, on: Boolean) {
+        val e = expr.real
+        line(e)
+        when {
+            e is Const && e.value is Boolean -> if (e.value == on) mv.visitJumpInsn(Opcodes.GOTO, to)
+            e is Not -> branch(e.value, to, !on)
+            e is Logic -> {
+                // `a && b` is false as soon as `a` is, `a || b` is true as soon as `a` is.
+                if (e.and != on) { branch(e.left, to, on); branch(e.right, to, on) }
+                else {
+                    val skip = Label()
+                    branch(e.left, skip, !on)
+                    branch(e.right, to, on)
+                    mv.visitLabel(skip)
+                }
+            }
+            e is Equals -> equality(e, to, on != e.negated)
+            e is Compare -> comparison(e, to, on)
+            e is Is -> {
+                val t = kotlin(e.target)
+                val positive = on != e.negated
+                gen(e.value, OBJECT)
+                if (t.isClass("kotlin/Nothing")) { if (t.nullable) mv.visitJumpInsn(if (positive) Opcodes.IFNULL else Opcodes.IFNONNULL, to) else { op(Opcodes.POP); if (!positive) mv.visitJumpInsn(Opcodes.GOTO, to) }; return }
+                if (admitsNull(t) && !(t is ParamType && !t.nullable) && admitsNull(settled(e.value.type))) {
+                    val some = Label()
+                    val end = Label()
+                    op(Opcodes.DUP)
+                    mv.visitJumpInsn(Opcodes.IFNONNULL, some)
+                    op(Opcodes.POP)
+                    mv.visitJumpInsn(Opcodes.GOTO, if (positive) to else end)
+                    mv.visitLabel(some)
+                    instanceOf(t.with(false))
+                    mv.visitJumpInsn(if (positive) Opcodes.IFNE else Opcodes.IFEQ, to)
+                    mv.visitLabel(end)
+                } else {
+                    instanceOf(if (t is ParamType && t.param.reified) t else t.with(false))
+                    mv.visitJumpInsn(if (positive) Opcodes.IFNE else Opcodes.IFEQ, to)
+                }
+            }
+            else -> {
+                gen(e, "Z")
+                mv.visitJumpInsn(if (on) Opcodes.IFNE else Opcodes.IFEQ, to)
+            }
+        }
+    }
+
+    private fun isNull(e: Expr) = e is Const && e.value == null
+
+    /** Whether the JVM holds the value as an object although its type says it is a primitive. An unchecked cast can have left null there. */
+    private fun stored(e: Expr): Boolean = e is GetLocal && !isPrimitive(env.slot(e.local)?.desc ?: "I")
+
+    private fun equality(e: Equals, to: Label, on: Boolean) {
+        val a = e.left.real
+        val b = e.right.real
+        if (isNull(a) || isNull(b)) {
+            val other = if (isNull(b)) a else b
+            val d = desc(other.type)
+            if (isPrimitive(d) && !stored(other)) { gen(other, NONE); if (!on) mv.visitJumpInsn(Opcodes.GOTO, to); return }
+            gen(other, OBJECT)
+            return mv.visitJumpInsn(if (on) Opcodes.IFNULL else Opcodes.IFNONNULL, to)
+        }
+        // A type parameter compares as an object, whatever it stands for here.
+        val generic = settled(a.type) is ParamType || settled(b.type) is ParamType
+        fun known(t: Type) = if (generic) slotDesc(settled(t)).let { d -> if (d == "D" || d == "F" || unboxedOf(d) == "D" || unboxedOf(d) == "F") d else OBJECT } else if (isUnit(kotlin(t))) UNIT else desc(t)
+        val x = known(a.type)
+        val y = known(b.type)
+        if (e.identity && !(isPrimitive(x) && x == y)) {
+            gen(a, OBJECT)
+            hold(OBJECT) { gen(b, OBJECT) }
+            return mv.visitJumpInsn(if (on) Opcodes.IF_ACMPEQ else Opcodes.IF_ACMPNE, to)
+        }
+        if (isPrimitive(x) && x == y) {
+            gen(a, x)
+            hold(x) { gen(b, y) }
+            when (x) {
+                "J" -> op(Opcodes.LCMP)
+                "F" -> op(Opcodes.FCMPL)
+                "D" -> op(Opcodes.DCMPL)
+                else -> return mv.visitJumpInsn(if (on) Opcodes.IF_ICMPEQ else Opcodes.IF_ICMPNE, to)
+            }
+            return mv.visitJumpInsn(if (on) Opcodes.IFEQ else Opcodes.IFNE, to)
+        }
+        val p = if (isPrimitive(x)) x else unboxedOf(x)
+        val q = if (isPrimitive(y)) y else unboxedOf(y)
+        if (p == q && (p == "D" || p == "F")) {
+            // Statically known floating point numbers compare as IEEE 754 demands, even when one can be null.
+            gen(a, x)
+            hold(x) { gen(b, y) }
+            intrinsics("areEqual", "($x$y)Z")
+        } else if (a.type.symbol?.kind == ClassKind.ENUM || b.type.symbol?.kind == ClassKind.ENUM) {
+            gen(a, OBJECT)
+            hold(OBJECT) { gen(b, OBJECT) }
+            return mv.visitJumpInsn(if (on) Opcodes.IF_ACMPEQ else Opcodes.IF_ACMPNE, to)
+        } else {
+            gen(a, OBJECT)
+            hold(OBJECT) { gen(b, OBJECT) }
+            intrinsics("areEqual", "($OBJECT$OBJECT)Z")
+        }
+        mv.visitJumpInsn(if (on) Opcodes.IFNE else Opcodes.IFEQ, to)
+    }
+
+    private fun comparison(e: Compare, to: Label, on: Boolean) {
+        var a = e.left.real
+        var b = e.right.real
+        var d = desc(a.type)
+        // A mixed comparison such as `1 < 2L` arrives as a call of compareTo.
+        if (e.byCall && a is Call && a.fn.owner?.id in primitives && a.args.size == 1) {
+            val p = primitives.getValue(a.fn.owner!!.id)
+            val q = desc(a.fn.params[0].type)
+            d = wider(p, q)
+            val c = a
+            numeric(c.dispatch!!, p, d)
+            hold(d) { numeric(c.args[0]!!, q, d) }
+        } else {
+            gen(a, d)
+            hold(d) { gen(b, d) }
+        }
+        a = b
+        b = a
+        val op = e.op
+        val code = when (op) {
+            LT -> if (on) Opcodes.IFLT else Opcodes.IFGE
+            LTEQ -> if (on) Opcodes.IFLE else Opcodes.IFGT
+            GT -> if (on) Opcodes.IFGT else Opcodes.IFLE
+            else -> if (on) Opcodes.IFGE else Opcodes.IFLT
+        }
+        when (d) {
+            "J" -> op(Opcodes.LCMP)
+            // Any comparison with NaN is false.
+            "F" -> op(if (op == LT || op == LTEQ) Opcodes.FCMPG else Opcodes.FCMPL)
+            "D" -> op(if (op == LT || op == LTEQ) Opcodes.DCMPG else Opcodes.DCMPL)
+            else -> return mv.visitJumpInsn(code + (Opcodes.IF_ICMPEQ - Opcodes.IFEQ), to)
+        }
+        mv.visitJumpInsn(code, to)
+    }
+
+    private fun wider(a: String, b: String): String = when {
+        a == "D" || b == "D" -> "D"
+        a == "F" || b == "F" -> "F"
+        a == "J" || b == "J" -> "J"
+        else -> "I"
+    }
+
+    /** Evaluates a number of the primitive type [own] and widens it. */
+    private fun numeric(e: Expr, own: String, to: String) { gen(e, own); convert(own, to) }
+
+    private fun conditional(e: If, to: String) {
+        val otherwise = Label()
+        val end = Label()
+        branch(e.condition, otherwise, false)
+        val value = if (e.otherwise == null) NONE else to
+        scoped { gen(e.then, value) }
+        if (e.otherwise != null) mv.visitJumpInsn(Opcodes.GOTO, end)
+        mv.visitLabel(otherwise)
+        e.otherwise?.let { scoped { gen(it, value) } }
+        mv.visitLabel(end)
+        if (e.otherwise == null) coerce(NONE, to)
+    }
+
+    // ---- loops, jumps and try ----
+
+    private fun loop(e: Loop) = scoped {
+        val labels = LoopLabels(Label(), Label(), held.size, tries.size)
+        val before = loops.put(e, labels)
+        val saved = env
+        env = Env(env, env.self, env.types)
+        val start = Label()
+        mv.visitLabel(start)
+        if (!e.postTest) e.test?.let { branch(it, labels.end, false) }
+        if (e.postTest) {
+            // The condition can use variables of the body.
+            val body = e.body
+            if (body is Block) for (s in body.body) gen(s, NONE) else gen(body, NONE)
+            mv.visitLabel(labels.next)
+            branch(e.test!!, start, true)
+        } else {
+            gen(e.body, NONE)
+            mv.visitLabel(labels.next)
+            e.step?.let { gen(it, NONE) }
+            mv.visitJumpInsn(Opcodes.GOTO, start)
+        }
+        mv.visitLabel(labels.end)
+        env = saved
+        if (before != null) loops[e] = before else loops.remove(e)
+    }
+
+    private fun jump(e: Jump) {
+        val labels = loops[e.loop] ?: decline("jump target")
+        leave(labels.tries) {
+            unwind(labels.held)
+            mv.visitJumpInsn(Opcodes.GOTO, if (e.next) labels.next else labels.end)
+        }
+    }
+
+    /** Brings the operand stack to its first [count] values before a jump. */
+    private fun unwind(count: Int) {
+        val spilled = held.indexOfFirst { it.slot < 0 }.let { if (it < 0) held.size else it }
+        if (count > spilled && spilled > 0) decline("jump over a partly saved stack")
+        for (i in held.lastIndex downTo maxOf(count, spilled)) pop(held[i].desc)
+        for (i in 0 until minOf(count, spilled)) load(held[i].desc, held[i].slot)
+    }
+
+    /** Runs the `finally` blocks between here and the [depth]-th `try`, then [exit]. */
+    private inline fun leave(depth: Int, exit: () -> Unit) {
+        if (tries.size == depth) return exit()
+        val saved = ArrayList(tries)
+        while (tries.size > depth) {
+            val t = tries.removeLast()
+            t.open = Label().also { mv.visitLabel(it) }
+            if (t.finally != null) {
+                val here = env
+                env = t.env
+                scoped { gen(t.finally, NONE) }
+                env = here
+            }
+        }
+        exit()
+        val end = Label()
+        mv.visitLabel(end)
+        for (t in saved.drop(depth)) {
+            t.gaps.add(t.open!! to end)
+            t.open = null
+        }
+        tries.addAll(saved.drop(depth))
+    }
+
+    private fun ret(e: Return) {
+        val target = env.target(e.target)
+        val d = target?.desc ?: result
+        val depth = target?.tries ?: 0
+        val slot = target?.slot ?: -1
+        val type = e.target.result ?: Builtins.unit
+        if (e.value != null) {
+            if (d == NONE) gen(e.value, NONE) else if (isUnit(kotlin(type))) { gen(e.value, NONE); coerce(NONE, d) } else arg(e.value, type, d)
+        } else if (d != NONE) coerce(NONE, d)
+        if (target != null) {
+            if (d != NONE) store(d, slot)
+            leave(depth) {
+                unwind(target.held)
+                mv.visitJumpInsn(Opcodes.GOTO, target.end)
+            }
+        } else if (tries.isEmpty()) ret(d)
+        else {
+            val saved = if (d == NONE) -1 else alloc(d).also { store(d, it) }
+            leave(0) {
+                if (d != NONE) load(d, saved)
+                ret(d)
+            }
+        }
+    }
+
+    /** Clears the operand stack around code that can catch, because a handler starts with an empty one. */
+    private inline fun isolated(to: String, block: () -> Unit) {
+        val first = held.indexOfFirst { it.slot < 0 }.let { if (it < 0) held.size else it }
+        val saved = ArrayList(held)
+        for (i in held.lastIndex downTo first) {
+            val slot = alloc(held[i].desc)
+            store(held[i].desc, slot)
+            held[i] = Held(held[i].desc, slot)
+        }
+        block()
+        if (first < held.size) {
+            var value = -1
+            if (to != NONE) { value = alloc(to); store(to, value) }
+            for (i in first until held.size) load(held[i].desc, held[i].slot)
+            if (to != NONE) load(to, value)
+        }
+        held.clear()
+        held.addAll(saved)
+    }
+
+    private fun tryCatch(e: Try, to: String) = isolated(to) {
+        val slot = if (to == NONE) -1 else alloc(to)
+        val done = Label()
+        val scope = TryScope(e.finally, env)
+        val start = Label()
+        val bodyEnd = Label()
+        tries.add(scope)
+        mv.visitLabel(start)
+        op(Opcodes.NOP)
+        scoped { gen(e.body, to) }
+        if (to != NONE) store(to, slot)
+        mv.visitLabel(bodyEnd)
+        val bodyGaps = scope.gaps.size
+        tries.removeLast()
+        fun finish() {
+            e.finally?.let { scoped { gen(it, NONE) } }
+            mv.visitJumpInsn(Opcodes.GOTO, done)
+        }
+        finish()
+        // The handlers of the catch clauses run under the same finally block.
+        val covered = ArrayList<Pair<Label, Label>>()
+        covered.addAll(ranges(start, bodyEnd, scope.gaps.subList(0, bodyGaps)))
+        val handlers = ArrayList<Pair<Label, Label>>()
+        for (c in e.catches) {
+            val handler = Label()
+            mv.visitLabel(handler)
+            val type = internalName(reference(c.local.type))
+            for ((a, b) in covered) mv.visitTryCatchBlock(a, b, handler, type)
+            val gaps = scope.gaps.size
+            tries.add(scope)
+            val outer = env
+            env = Env(env, env.self, env.types)
+            scoped {
+                define(c.local, "L$type;")
+                gen(c.body, to)
+                if (to != NONE) store(to, slot)
+            }
+            env = outer
+            tries.removeLast()
+            val end = Label()
+            mv.visitLabel(end)
+            handlers.addAll(ranges(handler, end, scope.gaps.subList(gaps, scope.gaps.size)))
+            finish()
+        }
+        if (e.finally != null) {
+            val handler = Label()
+            mv.visitLabel(handler)
+            for ((a, b) in covered + handlers) mv.visitTryCatchBlock(a, b, handler, null)
+            val ex = alloc(OBJECT)
+            store(OBJECT, ex)
+            scoped { gen(e.finally, NONE) }
+            load(OBJECT, ex)
+            op(Opcodes.ATHROW)
+        }
+        mv.visitLabel(done)
+        if (to != NONE) load(to, slot)
+    }
+
+    private fun ranges(start: Label, end: Label, gaps: List<Pair<Label, Label>>): List<Pair<Label, Label>> {
+        val result = ArrayList<Pair<Label, Label>>()
+        var at = start
+        for ((a, b) in gaps) {
+            if (a.offset < at.offset) { if (b.offset > at.offset) at = b; continue }
+            if (a.offset > at.offset) result.add(at to a)
+            at = b
+        }
+        if (end.offset > at.offset) result.add(at to end)
+        return result
+    }
+
+    // ---- lambdas ----
+
+    private val lambdaFactory = Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/LambdaMetafactory", "metafactory",
+        "(Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;", false)
+
+    /** What a functional interface asks of its implementation: the interface, the method name and its erased descriptor. */
+    private fun shape(t: ClassType): Triple<String, String, FunctionSymbol> {
+        val c = t.symbol
+        if (c is FunctionClass) return Triple(c.jvmName, "invoke", c.functions("invoke").single())
+        val m = single(c) ?: decline("functional interface")
+        return Triple(c.jvmName, m.symbol.binaryName(), m.symbol)
+    }
+
+    private fun lambda(e: LambdaExpr): String {
+        val target = e.sam ?: kotlin(e.type).classType!!
+        val (owner, method, symbol) = shape(target)
+        val erased = symbol.desc()
+        val f = e.frame
+        val params = listOfNotNull(f.receiver) + f.params
+        val result = settled(f.result!!)
+        val body = out.closures.of(e)
+        // A result the interface wants as an object comes back boxed by the runtime, but not Unit.
+        val back = if (erased.endsWith(")V")) NONE else if (isUnit(result)) UNIT else desc(result)
+        val own = params.joinToString("") { descOf(it.type, env.types) }
+        val captured = StringBuilder()
+        if (body.usesThis) captured.append(self(env.self!!.cls.let { body.cls ?: it }))
+        for (l in body.captures) { loadRaw(l); captured.append(travel(l)) }
+        val impl = "($captured$own)$back"
+        val name = cls.lambdaMethod(this.name, cls.around[this.name + this.desc] ?: (this.name to this.desc), impl, e, body, back, env)
+        val erasedParams = paramDescs(erased)
+        val instance = "(" + params.indices.joinToString("") { i -> if (isPrimitive(erasedParams[i])) erasedParams[i] else reference(params[i].type) } + ")" +
+            erased.substringAfter(')').let { r -> if (r == NONE || isPrimitive(r)) r else if (back == UNIT) UNIT else if (isPrimitive(back)) "L${boxOf(back)};" else back }
+        // An override with a narrower result needs the interface's own bridges.
+        mv.visitInvokeDynamicInsn(method, "($captured)L$owner;", lambdaFactory, AsmType.getType(erased),
+            Handle(Opcodes.H_INVOKESTATIC, cls.name, name, impl, cls.isInterface), AsmType.getType(instance))
+        return "L$owner;"
+    }
+
+    /** Wraps a function value in a functional interface. Null stays null. */
+    private fun samWrap(value: Expr, type: Type): String {
+        val t = kotlin(type).classType!!
+        val (owner, method, symbol) = shape(t)
+        val erased = symbol.desc()
+        val arity = paramDescs(erased).size
+        val function = "kotlin/jvm/functions/Function$arity"
+        gen(value, "L$function;")
+        if (admitsNull(settled(value.type))) decline("nullable functional interface argument")
+        // Two wrappers of one function are equal, which the runtime's own wrappers are not.
+        if (t.symbol.origin != Origin.JAVA) return "L${cls.samClass(t.symbol, function, method, arity, erased, this)};".also {
+            val wrapper = it.substring(1, it.length - 1)
+            type(Opcodes.NEW, wrapper)
+            op(Opcodes.DUP_X1)
+            op(Opcodes.SWAP)
+            special(wrapper, "<init>", "(L$function;)V")
+        }
+        val name = cls.samMethod(function, arity, erased)
+        val impl = "(L$function;" + erased.substring(1)
+        mv.visitInvokeDynamicInsn(method, "(L$function;)L$owner;", lambdaFactory, AsmType.getType(erased),
+            Handle(Opcodes.H_INVOKESTATIC, cls.name, name, impl, cls.isInterface), AsmType.getType(erased))
+        return "L$owner;"
+    }
+
+    private fun functionRef(e: FunctionRef): String {
+        if (e.fn.frame?.isLocalFunction == true) {
+            val b = out.closures.of(e.fn)
+            if (b.usesThis || b.captures.isNotEmpty()) decline("reference to a capturing local function")
+        }
+        val name = out.functionReference(e, cls, this)
+        type(Opcodes.NEW, name)
+        op(Opcodes.DUP)
+        if (e.bound != null) {
+            hold(OBJECT) { hold(OBJECT) { gen(e.bound, OBJECT) } }
+            special(name, "<init>", "($OBJECT)V")
+        } else special(name, "<init>", "()V")
+        return if (e.sam != null) "L${e.sam!!.symbol.jvmName};" else "L$name;"
+    }
+
+    private fun propertyRef(e: PropertyRef): String {
+        val name = out.propertyReference(e, cls, this)
+        if (name == null) return cls.delegatedProperty(e.prop, this)
+        type(Opcodes.NEW, name)
+        op(Opcodes.DUP)
+        if (e.bound != null) {
+            hold(OBJECT) { hold(OBJECT) { gen(e.bound, OBJECT) } }
+            special(name, "<init>", "($OBJECT)V")
+        } else special(name, "<init>", "()V")
+        return "L$name;"
+    }
+
+    // ---- expansion in place ----
+
+    /** Runs the body of a lambda where an inline function invokes it. */
+    private fun expandLambda(lambda: InlineLambda, e: Call): String {
+        val f = lambda.lambda.frame
+        val descs = (listOfNotNull(f.receiver) + f.params).map { descOf(it.type, lambda.env.types) }
+        val start = held.size
+        for (i in descs.indices) {
+            arg(e.args[i]!!, e.paramTypes.getOrNull(i) ?: e.fn.params[i].type, descs[i])
+            held.add(Held(descs[i]))
+        }
+        while (held.size > start) held.removeLast()
+        return expandInline(lambda, descs)
+    }
+
+    private fun lambdaBody(f: Frame, inner: Env): String {
+        val t = settled(f.result!!)
+        val d = if (isUnit(t)) NONE else descOf(t, inner.types)
+        val end = Label()
+        val slot = if (d == NONE) -1 else alloc(d)
+        inner.targets[f] = Target(end, slot, d, held.size, tries.size)
+        val body = f.body!!
+        gen(body, NONE)
+        if (d != NONE && !body.type.isClass("kotlin/Nothing")) { coerce(NONE, d); store(d, slot) }
+        lastLine = -1
+        mv.visitLabel(end)
+        if (d != NONE) load(d, slot)
+        return d
+    }
+
+    private fun expandSource(e: Call, plan: Plan): String {
+        val f = e.fn
+        val frame = f.frame!!
+        val saved = env
+        var self: Self? = null
+        if (e.dispatch != null) {
+            gen(e.dispatch, "L${f.owner!!.jvmName};")
+            val slot = alloc(OBJECT)
+            store(OBJECT, slot)
+            self = Self(f.owner!!, slot)
+        }
+        // Only reified arguments are substituted. The rest of the body is erased as in its own method.
+        val reified = f.typeParams.indices.filter { f.typeParams[it].reified }
+        val types = Subst.of(reified.map { f.typeParams[it] }, reified.map { kotlin(e.typeArgs[it]) })
+        val inner = Env(null, self, types)
+        fun place(l: Local, a: Expr, t: Type) {
+            val d = descOf(l.type, types)
+            arg(a, t, d)
+            val slot = alloc(d)
+            store(d, slot)
+            inner.slots[l] = Slot(slot, d, false)
+        }
+        frame.receiver?.let { place(it, e.receiver!!, e.receiverType ?: f.receiver!!) }
+        for (i in e.order?.toList() ?: f.params.indices.toList()) {
+            val a = e.args[i]?.real
+            val l = frame.params[i]
+            if (a == null) {
+                if (f.params[i].vararg != null && !f.params[i].default) {
+                    val d = descOf(l.type, types)
+                    int(0)
+                    newArray(d.substring(1))
+                    val slot = alloc(d)
+                    store(d, slot)
+                    inner.slots[l] = Slot(slot, d, false)
+                }
+                continue
+            }
+            if (plan.inlined[i]) {
+                if (a is LambdaExpr) { inner.lambdas[l] = InlineLambda(a, saved); continue }
+                env.lambda((a as GetLocal).local)?.let { inner.lambdas[l] = it; return@let } ?: place(l, a, e.paramTypes[i])
+                continue
+            }
+            place(l, a, e.paramTypes[i])
+        }
+        env = inner
+        for ((i, l) in frame.params.withIndex()) if (l !in inner.slots && l !in inner.lambdas) {
+            if (!f.params[i].default) decline("missing argument")
+            val d = desc(l.type)
+            arg(frame.defaults.getValue(l), l.type, d)
+            val slot = alloc(d)
+            store(d, slot)
+            inner.slots[l] = Slot(slot, d, false)
+        }
+        // A parameter that a closure shares and changes cannot occur, because parameters are values.
+        val d = lambdaBody(frame, inner)
+        env = saved
+        return d
+    }
+
+    private fun expandLibrary(e: Call, plan: Plan): String? {
+        val f = e.fn
+        val code = plan.code!!
+        val arguments = ArrayList<Expr?>()
+        val types = ArrayList<Type?>()
+        if (e.dispatch != null) { arguments.add(e.dispatch); types.add(null) }
+        if (e.receiver != null) { arguments.add(e.receiver); types.add(e.receiverType ?: f.receiver) }
+        val shift = arguments.size
+        for (i in f.params.indices) { arguments.add(e.args[i]); types.add(e.paramTypes.getOrNull(i) ?: f.params[i].type) }
+        val inlined = BooleanArray(arguments.size) { it >= shift && plan.inlined[it - shift] }
+        val defaults = f.params.indices.any { e.args[it] == null && f.params[it].default }
+        return expand(code, arguments, types, inlined, if (defaults) e else null, f.typeParams, e.typeArgs, e.order?.map { it + shift }, f.params)
+    }
+
+    /** Copies the bytecode of a library function here, with [inlined] arguments expanded where it invokes them. */
+    private fun expand(
+        code: InlineCode, arguments: List<Expr?>, types: List<Type?>, inlined: BooleanArray?, defaults: Call?, params: List<TypeParam>, typeArgs: List<Type>,
+        order: List<Int>? = null, symbols: List<Param> = emptyList(),
+    ): String {
+        val node = code.node
+        val static = node.access and Opcodes.ACC_STATIC != 0
+        val descs = (if (static) emptyList() else listOf("L${code.owner};")) + paramDescs(node.desc)
+        val base = next
+        next += node.maxLocals
+        val offsets = IntArray(descs.size)
+        var at = 0
+        for (i in descs.indices) { offsets[i] = at; at += sizeOf(descs[i]) }
+        val lambdas = HashMap<Int, InlineLambda>()
+        val shift = arguments.size - symbols.size
+        for (i in order ?: arguments.indices.toList()) {
+            val a = arguments[i]?.real
+            if (a == null) continue
+            if (inlined?.get(i) == true) {
+                val lambda = if (a is LambdaExpr) InlineLambda(a, env) else env.lambda((a as GetLocal).local)
+                if (lambda != null) { lambdas[offsets[i]] = lambda; continue }
+            }
+            val t = types[i]
+            if (t == null) gen(a, descs[i]) else arg(a, t, descs[i])
+            store(descs[i], base + offsets[i])
+        }
+        if (order != null) for (i in arguments.indices) if (i < shift && i !in order) {
+            val a = arguments[i]!!
+            val t = types[i]
+            if (t == null) gen(a, descs[i]) else arg(a, t, descs[i])
+            store(descs[i], base + offsets[i])
+        }
+        for (i in arguments.indices) if (arguments[i] == null) {
+            omitted(symbols[i - shift], null, types[i], descs[i])
+            store(descs[i], base + offsets[i])
+        }
+        if (defaults != null) {
+            for (word in 0 until (symbols.size + 31) / 32) {
+                var mask = 0
+                for (i in word * 32 until minOf(symbols.size, word * 32 + 32)) if (defaults.args[i] == null && symbols[i].default) mask = mask or (1 shl (i - word * 32))
+                int(mask)
+                store("I", base + offsets[arguments.size + word])
+            }
+            op(Opcodes.ACONST_NULL)
+            store(OBJECT, base + offsets.last())
+        }
+        val result = node.desc.substringAfter(')')
+        val reified = HashMap<String, Type>()
+        for ((i, p) in params.withIndex()) if (p.reified) reified[p.name] = kotlin(typeArgs[i])
+        if (code.catches) isolated(result) { copy(code, base, lambdas, reified, result) } else copy(code, base, lambdas, reified, result)
+        lastLine = -1
+        return result
+    }
+
+    private fun copy(code: InlineCode, base: Int, lambdas: Map<Int, InlineLambda>, reified: Map<String, Type>, result: String) {
+        val node = code.node
+        val labels = HashMap<LabelNode, Label>()
+        fun label(n: LabelNode) = labels.getOrPut(n) { Label() }
+        for (t in node.tryCatchBlocks) mv.visitTryCatchBlock(label(t.start), label(t.end), label(t.handler), t.type)
+        val end = Label()
+        val slot = if (result == NONE) -1 else alloc(result)
+        val outer = held.size
+        var pending: Type? = null
+        var kind = -1
+        var skip = 0
+        val count = node.instructions.size()
+        for (i in 0 until count) {
+            val insn = node.instructions[i]
+            if (insn is LabelNode) { mv.visitLabel(label(insn)); continue }
+            val frame = code.frames[i]
+            if (insn.opcode < 0 || frame == null) continue
+            if (skip > 0) { skip--; continue }
+            fun top(down: Int) = frame.getStack(frame.stackSize - 1 - down)
+            fun gone(v: Any?) = v is ParamValue && v.slot in lambdas
+            when (insn) {
+                is VarInsnNode -> {
+                    if (insn.opcode == Opcodes.ALOAD && gone(frame.getLocal(insn.`var`))) continue
+                    if (insn.opcode == Opcodes.ASTORE && gone(top(0))) continue
+                    mv.visitVarInsn(insn.opcode, base + insn.`var`)
+                }
+                is IincInsnNode -> mv.visitIincInsn(base + insn.`var`, insn.incr)
+                is InsnNode -> when (insn.opcode) {
+                    in Opcodes.IRETURN..Opcodes.RETURN -> {
+                        if (result != NONE) store(result, slot)
+                        for (k in 0 until frame.stackSize - (if (result == NONE) 0 else 1)) if (!gone(frame.getStack(k))) decline("inline body returns with a loaded stack")
+                        mv.visitJumpInsn(Opcodes.GOTO, end)
+                    }
+                    Opcodes.POP -> if (!gone(top(0))) op(Opcodes.POP)
+                    else -> op(insn.opcode)
+                }
+                is MethodInsnNode -> {
+                    if (isInlineMarker(insn)) {
+                        val args = AsmType.getArgumentTypes(insn.desc)
+                        for (k in args.indices) op(Opcodes.POP)
+                        continue
+                    }
+                    if (insn.owner == "kotlin/jvm/internal/Intrinsics") {
+                        if (insn.name == "reifiedOperationMarker") {
+                            val name = node.instructions[i - 1].constant as? String ?: decline("reified marker")
+                            kind = node.instructions[i - 2].constant as? Int ?: decline("reified marker")
+                            val t = reified[name.removeSuffix("?")] ?: decline("reified marker")
+                            pending = if (name.endsWith("?")) t.with(true) else t
+                            op(Opcodes.POP2)
+                            continue
+                        }
+                        if (insn.name == "checkNotNullParameter" && gone(top(1))) { op(Opcodes.POP); continue }
+                    }
+                    if (insn.name == "invoke" && insn.owner.startsWith("kotlin/jvm/functions/Function")) {
+                        val arity = AsmType.getArgumentCount(insn.desc)
+                        val callee = top(arity)
+                        if (gone(callee)) {
+                            for (k in 0 until frame.stackSize - arity - 1) if (!gone(frame.getStack(k))) held.add(Held(stackDesc(frame.getStack(k).type)))
+                            invokeExpanded(lambdas.getValue((callee as ParamValue).slot), arity)
+                            while (held.size > outer) held.removeLast()
+                            continue
+                        }
+                    }
+                    mv.visitMethodInsn(insn.opcode, insn.owner, insn.name, insn.desc, insn.itf)
+                }
+                is TypeInsnNode -> {
+                    if (insn.opcode == Opcodes.CHECKCAST && gone(top(0))) continue
+                    val t = pending
+                    if (t != null && insn.opcode != Opcodes.NEW) {
+                        pending = null
+                        reifiedOperation(kind, t, insn.opcode)
+                    } else mv.visitTypeInsn(insn.opcode, insn.desc)
+                }
+                is LdcInsnNode -> {
+                    val t = pending
+                    if (t != null && insn.cst is AsmType) {
+                        pending = null
+                        if (t is ParamType) decline("reified type parameter forwarded")
+                        mv.visitLdcInsn(AsmType.getType(if (isUnit(t)) UNIT else reference(t)))
+                    } else mv.visitLdcInsn(insn.cst)
+                }
+                is JumpInsnNode -> mv.visitJumpInsn(insn.opcode, label(insn.label))
+                is FieldInsnNode -> mv.visitFieldInsn(insn.opcode, insn.owner, insn.name, insn.desc)
+                is IntInsnNode -> mv.visitIntInsn(insn.opcode, insn.operand)
+                is InvokeDynamicInsnNode -> mv.visitInvokeDynamicInsn(insn.name, insn.desc, insn.bsm, *insn.bsmArgs)
+                is TableSwitchInsnNode -> mv.visitTableSwitchInsn(insn.min, insn.max, label(insn.dflt), *insn.labels.map { label(it) }.toTypedArray())
+                is LookupSwitchInsnNode -> mv.visitLookupSwitchInsn(label(insn.dflt), insn.keys.toIntArray(), insn.labels.map { label(it) }.toTypedArray())
+                is MultiANewArrayInsnNode -> mv.visitMultiANewArrayInsn(insn.desc, insn.dims)
+                else -> decline("instruction in an inline function")
+            }
+        }
+        if (pending != null) decline("reified marker")
+        mv.visitLabel(end)
+        if (result != NONE) load(result, slot)
+    }
+
+    private fun stackDesc(t: AsmType): String = if (t.sort == AsmType.OBJECT || t.sort == AsmType.ARRAY) OBJECT else t.descriptor
+
+    private fun reifiedOperation(kind: Int, t: Type, opcode: Int) {
+        if (t is ParamType && t.param.reified) {
+            marker(kind, t)
+            return type(opcode, internalName(reference(t)))
+        }
+        when (kind) {
+            0 -> newArray(reference(t))
+            1 -> {
+                if (!admitsNull(t)) {
+                    op(Opcodes.DUP)
+                    mv.visitLdcInsn("null cannot be cast to non-null type ${kotlinText(t)}")
+                    intrinsics("checkNotNull", "(${OBJECT}Ljava/lang/String;)V")
+                }
+                type(Opcodes.CHECKCAST, if (isUnit(t)) "kotlin/Unit" else internalName(reference(t)))
+            }
+            3 -> if (admitsNull(t)) {
+                val some = Label()
+                val end = Label()
+                op(Opcodes.DUP)
+                mv.visitJumpInsn(Opcodes.IFNONNULL, some)
+                op(Opcodes.POP)
+                int(1)
+                mv.visitJumpInsn(Opcodes.GOTO, end)
+                mv.visitLabel(some)
+                instanceOf(t.with(false))
+                mv.visitLabel(end)
+            } else instanceOf(t)
+            else -> decline("reified operation $kind")
+        }
+    }
+
+    /** The boxed arguments of `FunctionN.invoke` are on the stack. The caller expects a boxed result. */
+    private fun invokeExpanded(lambda: InlineLambda, arity: Int) {
+        val from = expandInline(lambda, List(arity) { OBJECT })
+        coerce(from, OBJECT)
+    }
+
+    /** Runs the body of a lambda on arguments that are on the stack. */
+    private fun expandInline(lambda: InlineLambda, given: List<String>): String {
+        val f = lambda.lambda.frame
+        val saved = env
+        val inner = Env(lambda.env, lambda.env.self, lambda.env.types)
+        val params = listOfNotNull(f.receiver) + f.params
+        if (params.size != given.size) decline("lambda arity")
+        env = inner
+        for (i in params.indices.reversed()) {
+            val d = descOf(params[i].type, inner.types)
+            coerce(given[i], d)
+            define(params[i], d)
+        }
+        val d = lambdaBody(f, inner)
+        env = saved
+        return d
+    }
+
+    // ---- intrinsics ----
+
+    private fun intrinsic(e: Call): String? {
+        val f = e.fn
+        val owner = f.owner
+        if (owner == null) {
+            val name = f.intrinsic ?: return null
+            return topLevel(e, name)
+        }
+        if (owner.origin != Origin.BUILTIN) return null
+        primitives[owner.id]?.let { return primitive(e, it) }
+        if (owner.id == "kotlin/Array" || owner.id in primitiveArrays) return array(e)
+        if (owner.id == "kotlin/String" && f.name == "plus") {
+            return concat(Concat(listOf(e.dispatch!!, e.args[0]!!)))
+        }
+        return null
+    }
+
+    private fun topLevel(e: Call, name: String): String {
+        when (name) {
+            "arrayOf", "intArrayOf", "longArrayOf", "shortArrayOf", "byteArrayOf", "charArrayOf", "booleanArrayOf", "floatArrayOf", "doubleArrayOf" -> {
+                val d = desc(e.type)
+                val a = e.args[0]
+                if (a == null) { int(0); newArrayOf(e.type, d) } else {
+                    a.type = e.type
+                    gen(a, d)
+                }
+                return d
+            }
+            "emptyArray" -> { int(0); val d = desc(e.type); newArrayOf(e.type, d); return d }
+            "arrayOfNulls" -> { gen(e.args[0]!!, "I"); val d = desc(e.type); newArrayOf(e.type, d); return d }
+            "toString" -> {
+                val d = desc(e.receiver!!.type)
+                val p = when (d) { "S", "B" -> "I"; "I", "J", "C", "Z", "F", "D" -> d; else -> OBJECT }
+                gen(e.receiver, if (isPrimitive(p)) d else OBJECT)
+                static("java/lang/String", "valueOf", "($p)Ljava/lang/String;")
+                return "Ljava/lang/String;"
+            }
+            "plus" -> return concat(Concat(listOf(e.receiver!!, e.args[0]!!)))
+            "enumValues" -> {
+                val t = kotlin(e.typeArgs[0]) as? ClassType ?: decline("enumValues of a type parameter")
+                val d = "[L${t.symbol.jvmName};"
+                static(t.symbol.jvmName, "values", "()$d")
+                return d
+            }
+            "enumValueOf" -> {
+                val t = kotlin(e.typeArgs[0]) as? ClassType ?: decline("enumValueOf of a type parameter")
+                gen(e.args[0]!!, "Ljava/lang/String;")
+                static(t.symbol.jvmName, "valueOf", "(Ljava/lang/String;)L${t.symbol.jvmName};")
+                return "L${t.symbol.jvmName};"
+            }
+            else -> decline("intrinsic $name")
+        }
+    }
+
+    private fun array(e: Call): String? {
+        val d = desc(e.dispatch!!.type)
+        val element = d.substring(1)
+        when (e.fn.name) {
+            "get" -> {
+                gen(e.dispatch, d)
+                hold(d) { gen(e.args[0]!!, "I") }
+                arrayLoad(element)
+                return element
+            }
+            "set" -> {
+                gen(e.dispatch, d)
+                hold(d) {
+                    gen(e.args[0]!!, "I")
+                    hold("I") { arg(e.args[1]!!, e.paramTypes.getOrNull(1) ?: e.fn.params[1].type, element) }
+                }
+                arrayStore(element)
+                return NONE
+            }
+            "iterator" -> {
+                gen(e.dispatch, d)
+                if (isPrimitive(element)) {
+                    val r = "Lkotlin/collections/${kotlinName(element)}Iterator;"
+                    static("kotlin/jvm/internal/ArrayIteratorsKt", "iterator", "($d)$r")
+                    return r
+                }
+                static("kotlin/jvm/internal/ArrayIteratorKt", "iterator", "([$OBJECT)Ljava/util/Iterator;")
+                return "Ljava/util/Iterator;"
+            }
+        }
+        return null
+    }
+
+    private fun primitive(e: Call, p: String): String {
+        val f = e.fn
+        val self = e.dispatch!!
+        val name = f.name
+        val r = returnDesc(f.result)
+        val calc = if (p in "SBC") "I" else p
+        if (f.params.isEmpty()) {
+            when (name) {
+                "toString" -> {
+                    gen(self, p)
+                    static("java/lang/String", "valueOf", "(${if (p in "SB") "I" else p})Ljava/lang/String;")
+                    return "Ljava/lang/String;"
+                }
+                "hashCode" -> { gen(self, p); static(boxOf(p), "hashCode", "($p)I"); return "I" }
+            }
+            gen(self, p)
+            when (name) {
+                "unaryPlus" -> { convert(p, r); return r }
+                "unaryMinus" -> { convert(p, r); op(when (r) { "J" -> Opcodes.LNEG; "F" -> Opcodes.FNEG; "D" -> Opcodes.DNEG; else -> Opcodes.INEG }); return r }
+                "inc", "dec" -> {
+                    when (calc) { "J" -> op(Opcodes.LCONST_1); "F" -> op(Opcodes.FCONST_1); "D" -> op(Opcodes.DCONST_1); else -> op(Opcodes.ICONST_1) }
+                    op(arithmetic(if (name == "inc") "plus" else "minus", calc))
+                    if (calc == "I") convert("I", p)
+                    return p
+                }
+                "inv" -> { if (p == "J") { mv.visitLdcInsn(-1L); op(Opcodes.LXOR) } else { int(-1); op(Opcodes.IXOR) }; return r }
+                "not" -> { int(1); op(Opcodes.IXOR); return "Z" }
+            }
+            if (name.startsWith("to")) { convert(p, r); return r }
+            decline("primitive member $name")
+        }
+        val a = e.args[0]!!
+        val q = descOf(f.params[0].type)
+        when (name) {
+            "plus", "minus", "times", "div", "rem" -> {
+                if (p == "C") { gen(self, "C"); hold("I") { gen(a, q) }; op(arithmetic(name, "I")); convert("I", r); return r }
+                numeric(self, p, r)
+                hold(r) { numeric(a, q, r) }
+                op(arithmetic(name, r))
+                return r
+            }
+            "and", "or", "xor" -> {
+                gen(self, p)
+                hold(p) { gen(a, q) }
+                op(when (name) { "and" -> Opcodes.IAND; "or" -> Opcodes.IOR; else -> Opcodes.IXOR } + if (p == "J") 1 else 0)
+                return r
+            }
+            "shl", "shr", "ushr" -> {
+                gen(self, p)
+                hold(p) { gen(a, "I") }
+                op(when (name) { "shl" -> Opcodes.ISHL; "shr" -> Opcodes.ISHR; else -> Opcodes.IUSHR } + if (p == "J") 1 else 0)
+                return r
+            }
+            "compareTo" -> {
+                val w = wider(p, q)
+                numeric(self, p, w)
+                hold(w) { numeric(a, q, w) }
+                when (w) { "F" -> static("java/lang/Float", "compare", "(FF)I"); "D" -> static("java/lang/Double", "compare", "(DD)I"); else -> intrinsics("compare", "($w$w)I") }
+                return "I"
+            }
+            "equals" -> {
+                gen(self, "L${boxOf(p)};")
+                hold(OBJECT) { gen(a, OBJECT) }
+                virtual("java/lang/Object", "equals", "($OBJECT)Z")
+                return "Z"
+            }
+            "rangeTo", "rangeUntil" -> {
+                val c = f.result.symbol!!.jvmName
+                val w = when (c.substringAfterLast('/')) { "IntRange" -> "I"; "LongRange" -> "J"; "CharRange" -> "C"; else -> decline("range type") }
+                if (name == "rangeUntil") {
+                    gen(self, p)
+                    hold(p) { gen(a, q) }
+                    static("kotlin/ranges/RangesKt", "until", "($p$q)L$c;")
+                    return "L$c;"
+                }
+                type(Opcodes.NEW, c)
+                op(Opcodes.DUP)
+                hold(OBJECT) { hold(OBJECT) { numeric(self, p, w); hold(w) { numeric(a, q, w) } } }
+                special(c, "<init>", "($w$w)V")
+                return "L$c;"
+            }
+        }
+        decline("primitive member $name")
+    }
+
+    private fun arithmetic(name: String, d: String): Int = when (name) {
+        "plus" -> Opcodes.IADD
+        "minus" -> Opcodes.ISUB
+        "times" -> Opcodes.IMUL
+        "div" -> Opcodes.IDIV
+        else -> Opcodes.IREM
+    } + when (d) { "J" -> 1; "F" -> 2; "D" -> 3; else -> 0 }
+}

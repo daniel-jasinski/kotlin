@@ -25,5 +25,9 @@ access=(--enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow
 vm=(java -XX:TieredStopAtLevel=1 -XX:ActiveProcessorCount=2 -Xmx2g "${access[@]}")
 compiler=("${vm[@]}" -cp "$KOTLIN_CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 25)
 "${compiler[@]}" -Werror -classpath "$KOTLIN_CP" "$root"/src/*.kt -d frontend.jar
-"${compiler[@]}" -Werror -classpath "$KOTLIN_CP:frontend.jar" "$root"/backend/*.kt -d backend.jar
+# The parts that need only the front end compile side by side.
+"${compiler[@]}" -Werror -classpath "$KOTLIN_CP:frontend.jar" "$root"/backend/*.kt -d backend.jar & backend=$!
+"${compiler[@]}" -Werror -classpath "$KOTLIN_CP:frontend.jar" "$root"/core/*.kt -d core.jar & core=$!
+wait $backend
+wait $core
 stockFlags=(-Xcompanion-blocks-and-extensions -Xcollection-literals -jvm-default=no-compatibility -Xlambdas=indy -Xno-param-assertions -Xno-receiver-assertions -Xno-call-assertions)

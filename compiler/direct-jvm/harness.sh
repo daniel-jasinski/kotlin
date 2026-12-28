@@ -23,9 +23,11 @@ if [[ -z ${BOX_CP:-} ]]; then
 fi
 library() { tr : '\n' <<< "$BOX_CP" | awk -v name="/$1-[0-9][^/]*[.]jar\$" '$0 ~ name {print; exit}'; }
 kotlinTest=${BOX_KOTLIN_TEST:-$(cached org.jetbrains.kotlin/kotlin-test/2.5.0)}
-"${compiler[@]}" -Werror -classpath "$KOTLIN_CP:frontend.jar:backend.jar" "$root/tests/box/DirectBridge.kt" -d bridge.jar
-"${compiler[@]}" -Werror -classpath "$BOX_CP" "$root"/tests/box/Direct{Harness,JvmFacade,BoxRunner}.kt "$root"/tests/soundness/*.kt -d harness.jar
-mkdir -p tmp "$build/box-cache"
+"${compiler[@]}" -Werror -classpath "$KOTLIN_CP:core.jar" "$root/tests/box/DirectBridge.kt" -d bridge.jar & bridge=$!
+"${compiler[@]}" -Werror -classpath "$BOX_CP" "$root"/tests/box/Direct{Harness,JvmFacade,BoxRunner}.kt "$root"/tests/soundness/*.kt -d harness.jar & harness=$!
+wait $bridge
+wait $harness
+mkdir -p tmp "$build/k2-verdicts"
 
 # Arguments: main class, report name, list of recorded tests, default test data path, then the caller's arguments.
 run_harness() {
@@ -38,9 +40,10 @@ run_harness() {
     # The framework resolves test data relative to the checkout.
     cd "$root/../.."
     java "${access[@]}" -Xmx3g -Djava.io.tmpdir="$out/tmp" -Didea.home.path="$out" -Didea.ignore.disabled.plugins=true \
-        -Ddirect.jvm.classpath="$out/bridge.jar:$out/backend.jar:$out/frontend.jar:$KOTLIN_CP" \
-        -Ddirect.jvm.cache="$build/box-cache" \
+        -Dkotlin.environment.keepalive=true \
+        -Ddirect.jvm.classpath="$out/bridge.jar:$out/core.jar:$out/frontend.jar:$KOTLIN_CP" \
         -Ddirect.jvm.annotations="$(library annotations)" \
+        -Ddirect.jvm.k2.verdicts="$build/k2-verdicts" \
         -Ddirect.jvm.k2.flags="-no-stdlib -no-reflect -jvm-target 25 ${stockFlags[*]}" \
         -Dorg.jetbrains.kotlin.test.kotlin-stdlib="$(library kotlin-stdlib)" \
         -Dorg.jetbrains.kotlin.test.kotlin-stdlib-jdk8="$(library kotlin-stdlib-jdk8)" \

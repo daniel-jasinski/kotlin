@@ -42,7 +42,7 @@ private enum class Verdict { UNSOUND, CRASH, ACCEPTED, DECLINED, SKIPPED }
 private class Finding(val verdict: Verdict, val detail: String = "")
 
 private fun judge(path: String): Finding {
-    SoundnessRun.reset()
+    val run = SoundnessRun.start()
     val test = DirectSoundnessTest()
     test.initTestInfo(testInfo("DirectSoundnessTest", path))
     val failure = try {
@@ -52,13 +52,13 @@ private fun judge(path: String): Finding {
         e
     }
     return when {
-        SoundnessRun.rejections.isNotEmpty() -> Finding(Verdict.UNSOUND, SoundnessRun.rejections.first())
+        run.rejections.isNotEmpty() -> Finding(Verdict.UNSOUND, run.rejections.first())
         failure != null && failure.unfold().any { it is TestAbortedException } -> Finding(Verdict.SKIPPED, "not a JVM test")
         // The test data can be newer than the framework, which then rejects a directive it does not know.
-        failure != null && !SoundnessRun.reachedFacade -> Finding(Verdict.SKIPPED, "framework: ${failure.summary()}")
+        failure != null && !run.reachedFacade -> Finding(Verdict.SKIPPED, "framework: ${failure.summary()}")
         failure != null -> Finding(Verdict.CRASH, failure.summary())
-        SoundnessRun.acceptedModules > 0 -> Finding(Verdict.ACCEPTED)
-        SoundnessRun.declines.isNotEmpty() -> Finding(Verdict.DECLINED, SoundnessRun.declines.first())
+        run.acceptedModules > 0 -> Finding(Verdict.ACCEPTED)
+        run.declines.isNotEmpty() -> Finding(Verdict.DECLINED, run.declines.first())
         else -> Finding(Verdict.SKIPPED, "no module reached the compiler")
     }
 }
@@ -72,10 +72,8 @@ private fun judge(path: String): Finding {
  */
 fun main(args: Array<String>) {
     val arguments = RunnerArguments(args)
-    val findings = LinkedHashMap<String, Finding>()
-    for (path in testFiles(arguments.roots, arguments.only)) {
-        val finding = judge(path)
-        findings[path] = finding
+    val findings = runTests(testFiles(arguments.roots, arguments.only), arguments.workers, ::judge)
+    for ((path, finding) in findings) {
         if (finding.verdict == Verdict.UNSOUND || finding.verdict == Verdict.CRASH) println("${finding.verdict} $path ${finding.detail}")
     }
     arguments.report?.writeText(findings.entries.joinToString("") { (path, finding) -> "${finding.verdict}\t$path\t${finding.detail}\n" })

@@ -1,0 +1,669 @@
+package org.jetbrains.kotlin.direct
+
+/**
+ * Rules of the language that resolving a program does not run into. A program
+ * that breaks one is declined, so that K2 can report it.
+ */
+class Checks(private val module: Module) {
+    private val infer = Infer()
+
+    // ---- modifiers ----
+
+    private val functionModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_OPERATOR, KW_INFIX, KW_INLINE, KW_TAILREC)
+    private val propertyModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_CONST, KW_LATEINIT)
+    private val classModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_SEALED, KW_DATA, KW_INNER, KW_ENUM, KW_FUN, KW_COMPANION)
+    private val visibilities = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC)
+    private val inheritance = setOf(KW_FINAL, KW_OPEN, KW_ABSTRACT, KW_SEALED)
+
+    private fun modifiers(ast: Ast, n: Int, allowed: Set<Int>): Set<Int> {
+        val seen = HashSet<Int>()
+        ast.each(ast.child(n, MODIFIER_LIST)) {
+            val kind = ast.kind(it)
+            if (kind == ANNOTATION_ENTRY) return@each
+            if (kind !in allowed || !seen.add(kind)) decline("modifier")
+        }
+        if (seen.count { it in visibilities } > 1 || seen.count { it in inheritance } > 1) decline("incompatible modifiers")
+        return seen
+    }
+
+    // ---- classes ----
+
+    fun header(c: SourceClass) {
+        val ast = c.file.ast
+        val m = if (c.kind == ClassKind.ENUM_ENTRY) emptySet() else modifiers(ast, c.node, classModifiers)
+        cycle(c)
+        c.ancestry
+        val outer = c.outer as SourceClass?
+        if (c.home != null && (c.isInterface || c.kind == ClassKind.ENUM || KW_SEALED in m)) decline("local class kind")
+        if (KW_PROTECTED in m && (outer == null || outer.isInterface)) decline("protected outside a class")
+        if (KW_INNER in m && (outer == null && c.home == null || outer != null && (outer.isInterface || outer.isObject) || c.isInterface || c.isObject || c.kind == ClassKind.ENUM || c.data && false)) decline("inner modifier")
+        if (KW_COMPANION in m && (outer == null || outer.isObject || outer.inner || outer.kind == ClassKind.ENUM_ENTRY || outer.home != null)) decline("companion object placement")
+        if (outer != null && outer.nestedList.count { it.companionObject } > 1) decline("several companions")
+        if (outer != null && (outer.inner || outer.kind == ClassKind.ENUM_ENTRY || outer.anonymous) && KW_INNER !in m && c.kind != ClassKind.ENUM_ENTRY) decline("nested class in an inner class")
+        if (c.kind == ClassKind.ENUM && (KW_OPEN in m || KW_ABSTRACT in m || KW_SEALED in m || KW_DATA in m || KW_FINAL in m)) decline("enum modifiers")
+        if (c.kind == ClassKind.OBJECT && (KW_OPEN in m || KW_ABSTRACT in m || KW_SEALED in m || KW_FINAL in m)) decline("object modifiers")
+        if (KW_DATA in m && (c.kind != ClassKind.CLASS || KW_INNER in m || KW_OPEN in m || KW_ABSTRACT in m || KW_SEALED in m)) decline("data modifiers")
+        if (c.isInterface && (KW_FINAL in m || KW_OPEN in m || KW_ABSTRACT in m)) decline("interface modifiers")
+        if (KW_FUN in m && (!c.isInterface || KW_SEALED in m)) decline("fun interface")
+        if (c.home != null && !c.anonymous && m.any { it in visibilities }) decline("local class visibility")
+        if (c.isInterface && (c.primaryNode >= 0 || ast.has(ast.child(c.node, CLASS_BODY), SECONDARY_CONSTRUCTOR))) decline("interface constructor")
+        if ((c.isObject || c.anonymous) && (c.primaryNode >= 0 || ast.has(ast.child(c.node, CLASS_BODY), SECONDARY_CONSTRUCTOR) || ast.has(c.node, TYPE_PARAMETER_LIST))) decline("object constructor")
+        if (c.kind == ClassKind.ENUM && ast.has(c.node, TYPE_PARAMETER_LIST)) decline("generic enum")
+        for (p in c.primaryParams) {
+            val pm = modifiers(ast, p, setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OVERRIDE, KW_OPEN, KW_FINAL, KW_VARARG))
+            if (!ast.has(p, KW_VAL) && !ast.has(p, KW_VAR) && pm.any { it != KW_VARARG }) decline("parameter modifier")
+            if (c.data && KW_VARARG in pm) decline("data class vararg")
+        }
+        for (t in c.supertypes) {
+            bounds(t)
+            if (c.kind == ClassKind.CLASS && t.symbol.ancestry.containsKey(Builtins.throwable.symbol) && generic(c)) decline("generic throwable")
+            if (c.visibility != Visibility.LOCAL) exposure(t, effective(c), "supertype", c)
+        }
+        for (p in c.params) {
+            for (b in p.bounds) { bounds(b); exposure(b, effective(c), "bound", c) }
+            checkBounds(p)
+            if (p.reified) decline("reified class parameter")
+        }
+        inconsistentSupertypes(c)
+        variance(c)
+        if (c.functional) single(c) ?: decline("functional interface without one method")
+        if (c.functional && (c.allProperties("functionDelegate").isNotEmpty() || c.allFunctions("getFunctionDelegate").isNotEmpty())) decline("functional interface member name")
+        val names = HashSet<String>()
+        for (k in c.nestedList) if (!names.add(k.name)) decline("redeclaration")
+        for (e in c.entries) if (!names.add(e.name)) decline("redeclaration")
+    }
+
+    /** A class cannot extend what is declared inside it, however long the way there is. */
+    private fun cycle(c: SourceClass) {
+        val seen = HashSet<ClassSymbol>()
+        fun reaches(s: ClassSymbol): Boolean {
+            if (s === c) return true
+            if (s !is SourceClass || !seen.add(s)) return false
+            return s.supertypes.any { reaches(it.symbol) } || s.outer?.let { reaches(it) } ?: false
+        }
+        if (c.kind != ClassKind.ENUM_ENTRY && c.supertypes.any { reaches(it.symbol) && !(it.symbol === c.outer) }) decline("cyclic hierarchy")
+    }
+
+    /** Whether the class sees a type parameter, its own or one of a declaration around it. */
+    private fun generic(c: SourceClass): Boolean {
+        if (c.params.isNotEmpty()) return true
+        if (c.home == null) return false
+        var s: Scope? = c.outside
+        while (s != null) {
+            if (s is ParamScope || s is ClassScope && !s.static && s.symbol.params.isNotEmpty()) return true
+            s = s.parent
+        }
+        return false
+    }
+
+    private fun checkBounds(p: TypeParam) {
+        if (p.bounds.count { it is ParamType } > 0 && p.bounds.size > 1) decline("bounds")
+        val classes = p.bounds.filterIsInstance<ClassType>()
+        if (classes.count { !it.symbol.isInterface && it.symbol !== Builtins.any.symbol } > 1) decline("several class bounds")
+        if (classes.mapTo(HashSet()) { it.symbol }.size != classes.size) decline("repeated bounds")
+        if (classes.any { it.symbol is FunctionClass && it.ext }) decline("bound on an extension function type")
+        consistent(classes)
+        for (t in classes) for ((i, a) in t.args.withIndex()) if (a.variance != Variance.INV && a.variance != Variance.STAR && mentions(a.type, p) && t.symbol.params[i].bounds.any { it is ClassType && it.args.isNotEmpty() }) decline("infinite bound")
+        var q = p.bounds.firstOrNull() as? ParamType
+        var steps = 0
+        while (q != null) { if (q.param === p || ++steps > 20) decline("cyclic bound"); q = q.param.bounds.firstOrNull() as? ParamType }
+    }
+
+    /** One interface through two paths must have the same arguments. */
+    private fun inconsistentSupertypes(c: SourceClass) {
+        consistent(c.supertypes)
+    }
+
+    private fun consistent(types: List<ClassType>) {
+        if (types.size < 2) return
+        val seen = HashMap<ClassSymbol, ClassType>()
+        for (parent in types) {
+            val s = substOf(parent)
+            for ((symbol, view) in parent.symbol.ancestry) {
+                val t = s(view) as ClassType
+                val known = seen.put(symbol, t)
+                if (known != null && known != t) decline("inconsistent supertypes")
+            }
+        }
+    }
+
+    /** A declared `in` or `out` parameter stands only in positions that allow it. */
+    private fun variance(c: SourceClass) {
+        if (c.params.all { it.variance == Variance.INV }) return
+        fun check(t: Type, position: Variance) {
+            when (t) {
+                is ParamType -> if (t.param in c.params && t.param.variance != Variance.INV && t.param.variance != position) decline("variance conflict")
+                is ClassType -> for ((i, a) in t.args.withIndex()) {
+                    if (a.variance == Variance.STAR) continue
+                    val use = if (a.variance == Variance.INV) t.symbol.params[i].variance else a.variance
+                    check(a.type, when (use) {
+                        Variance.OUT -> position
+                        Variance.IN -> if (position == Variance.OUT) Variance.IN else if (position == Variance.IN) Variance.OUT else Variance.INV
+                        else -> Variance.INV
+                    })
+                }
+                else -> Unit
+            }
+        }
+        for (t in c.supertypes) check(t, Variance.OUT)
+        for (f in c.allDeclaredFunctions.ifEmpty { c.memberNames; c.allDeclaredFunctions }) {
+            if (f.visibility == Visibility.PRIVATE) decline("private member of a variant class")
+            if (f.intrinsic != null) continue
+            f.receiver?.let { check(it, Variance.IN) }
+            for (p in f.params) check(p.type, Variance.IN)
+            check(f.result, Variance.OUT)
+        }
+        for (p in c.allDeclaredProperties) {
+            if (p.visibility == Visibility.PRIVATE && p.isVar) decline("private member of a variant class")
+            check(p.type, if (p.isVar && p.setterVisibility != Visibility.PRIVATE) Variance.INV else Variance.OUT)
+            p.receiver?.let { check(it, Variance.IN) }
+        }
+    }
+
+    // ---- overriding ----
+
+    fun members(c: SourceClass) {
+        val ast = c.file.ast
+        val inherited = LinkedHashSet<String>()
+        for (t in c.supertypes) names(t.symbol, inherited)
+        for (f in c.allDeclaredFunctions) functionOverrides(c, f)
+        for (p in c.allDeclaredProperties) propertyOverrides(c, p)
+        val concrete = c.modality != Modality.ABSTRACT && c.modality != Modality.SEALED && !(c.kind == ClassKind.ENUM && c.entries.isNotEmpty() && c.entries.all { it.name in c.entryClasses })
+        for (name in inherited) {
+            val functions = c.allFunctions(name)
+            for (m in functions) inheritedMember(c, m, functions, concrete)
+            val properties = c.allProperties(name)
+            for (m in properties) inheritedMember(c, m, properties, concrete)
+            if (functions.size > 1) clashes(functions)
+        }
+        signatures(c)
+        delegated(c, inherited)
+        for (f in c.allDeclaredFunctions) if (f.modality == Modality.ABSTRACT && c.modality == Modality.FINAL && !c.isInterface) decline("abstract member of a final class")
+        if (c.kind == ClassKind.ENUM) for (f in c.allDeclaredFunctions + emptyList()) {
+            if (f.name in setOf("values", "valueOf") && f.params.size == (if (f.name == "values") 0 else 1)) decline("enum member name")
+            if (f.modality == Modality.ABSTRACT && !concrete && c.entries.isEmpty()) decline("abstract member of an enum")
+            if (f.modality == Modality.ABSTRACT && concrete) decline("abstract member of an enum")
+        }
+        if (c.isInterface) for (f in c.allDeclaredFunctions) {
+            if (f.name == "equals" && f.params.size == 1 && f.params[0].type == Builtins.anyOrNull || (f.name == "hashCode" || f.name == "toString") && f.params.isEmpty()) if (f.modality != Modality.ABSTRACT) decline("interface implements a method of Any")
+        }
+        for (p in c.allDeclaredProperties) if (p.receiver == null && (c.nestedList.any { it.name == p.name } || c.entries.any { it.name == p.name })) decline("redeclaration")
+        for (k in c.nestedList) for (f in c.allDeclaredFunctions) if (f.name == k.name && f.receiver == null && sameAsConstructor(f, k)) decline("conflicting overloads")
+        if (c.kind == ClassKind.ENUM) for (f in c.allDeclaredFunctions) if (f.params.isEmpty() && (f.name == "getDeclaringClass" || f.name == "finalize")) decline("enum member name")
+        for ((i, f) in c.allDeclaredFunctions.withIndex()) for (j in 0 until i) if (sameCalls(f, c.allDeclaredFunctions[j])) decline("conflicting overloads")
+    }
+
+    private fun sameAsConstructor(f: FunctionSymbol, c: SourceClass): Boolean =
+        !c.isInterface && c.constructors.any { k -> k.params.size == f.params.size && k.params.indices.all { k.params[it].type == f.params[it].type } }
+
+    /** Two functions that take the same calls, so that none is ever more specific than the other. */
+    private fun sameCalls(f: FunctionSymbol, g: FunctionSymbol): Boolean =
+        f.name == g.name && f.params.size == g.params.size && (f.receiver == null) == (g.receiver == null) && (f.typeParams.isNotEmpty() || g.typeParams.isNotEmpty()) && covers(f, g) && covers(g, f)
+
+    /** Whether [g] accepts everything that [f] declares. */
+    private fun covers(f: FunctionSymbol, g: FunctionSymbol): Boolean {
+        val vars = g.typeParams.map { InferVar(it) }
+        val s = Subst.of(g.typeParams, vars.map { it.type })
+        return infer.check {
+            g.typeParams.indices.all { i -> g.typeParams[i].bounds.all { it == Builtins.anyOrNull || infer.sub(vars[i].type, s(it)) } } &&
+                (f.receiver == null || infer.sub(unprojected(f.receiver!!), s(g.receiver!!))) && f.params.indices.all { infer.sub(unprojected(f.params[it].type), s(g.params[it].type)) }
+        }
+    }
+
+    /** A projected argument stands for some type, and that type is a plain argument. */
+    private fun unprojected(t: Type): Type = if (t !is ClassType || t.args.none { it.variance == Variance.OUT || it.variance == Variance.IN }) t else ClassType(t.symbol, t.args.map { if (it.variance == Variance.STAR) it else Arg(Variance.INV, it.type) }, t.nullable, t.ext)
+
+    // ---- JVM signatures ----
+
+    /** A JVM method of a class and the member of the subclass it belongs to. */
+    private class Method(val family: CallableSymbol, val source: Boolean)
+
+    /** Members that do not override each other cannot share a JVM signature, not even through the bridges of one of them. */
+    private fun signatures(c: SourceClass) {
+        val methods = HashMap<String, Method>()
+        val sources = LinkedHashSet<String>()
+        fun put(name: String, desc: String, family: CallableSymbol, source: Boolean) {
+            val known = methods.put(name + desc, Method(family, source)) ?: return
+            if (known.family !== family && (known.source || source)) decline("clash of JVM signatures")
+        }
+        fun visit(a: ClassSymbol, view: Subst, name: String) {
+            val source = a.origin == Origin.SOURCE
+            for (f in a.functions(name)) {
+                if (f.isStatic || f.visibility == Visibility.PRIVATE && a !== c || f.origin == Origin.JAVA && !source && sources.isEmpty()) continue
+                val family = c.allFunctions(name).firstOrNull { it.symbol === f || overrides(it.symbol, substOf(it.owner), f, view) } ?: continue
+                put(f.binaryName(), f.desc(), family.symbol, source)
+                if (source && name !in objectMethods) sources.add(f.binaryName())
+            }
+            for (p in a.properties(name)) {
+                if (p.isStatic || p.visibility == Visibility.PRIVATE && a !== c || p.origin == Origin.JAVA) continue
+                val family = c.allProperties(name).firstOrNull { it.symbol === p || overridesProperty(it.symbol, substOf(it.owner), p, view) } ?: continue
+                p.getter?.let { put(it.name, getterDesc(p), family.symbol, source); if (source) sources.add(it.name) }
+                p.setter?.let { put(it.name, setterDesc(p), family.symbol, source); if (source) sources.add(it.name) }
+            }
+        }
+        for (p in c.allDeclaredProperties) if (p.hasField && (c.isObject && p.name == "INSTANCE" || p.name.substringAfterLast('$', "").toIntOrNull() != null)) decline("name of a JVM field")
+        val own = c.ancestry.entries.filter { it.key.origin == Origin.SOURCE }
+        if (own.size == 1 && c.allDeclaredFunctions.isEmpty() && c.allDeclaredProperties.isEmpty()) return
+        for ((a, t) in own) { val s = substOf(t); for (name in a.memberNames) visit(a, s, name) }
+        for (name in sources) if (name.endsWith("\$default")) decline("name of a JVM method")
+        if (own.size == c.ancestry.size || own.size + 1 == c.ancestry.size && c.ancestry.keys.any { it === Builtins.any.symbol }) return
+        for ((a, t) in c.ancestry) {
+            if (a.origin == Origin.SOURCE || a === Builtins.any.symbol) continue
+            val s = substOf(t)
+            for (name in ArrayList(sources)) for (n in property(name) + name) visit(a, s, n)
+        }
+    }
+
+    private val objectMethods = setOf("equals", "hashCode", "toString")
+
+    /** Names a property can have when [accessor] is one of its methods. */
+    private fun property(accessor: String): List<String> {
+        val rest = if (accessor.startsWith("get") || accessor.startsWith("set")) accessor.drop(3) else return if (accessor.startsWith("is")) listOf(accessor) else emptyList()
+        if (rest.isEmpty() || rest[0].isLowerCase()) return emptyList()
+        return listOf(rest.replaceFirstChar { it.lowercaseChar() }, rest, "is$rest")
+    }
+
+    /** What a delegate implements must fit every other supertype that has the member. */
+    private fun delegated(c: SourceClass, names: Set<String>) {
+        if (c.delegates.isEmpty()) return
+        for ((t, _) in c.delegates) {
+            val s = substOf(t)
+            for (other in c.supertypes) {
+                if (other.symbol === t.symbol) continue
+                val o = substOf(other)
+                for (name in names) {
+                    for (m in t.symbol.allFunctions(name)) for (k in other.symbol.allFunctions(name)) {
+                        val ms = substOf(s(m.owner) as ClassType)
+                        val ks = substOf(o(k.owner) as ClassType)
+                        if (k.symbol.visibility != Visibility.PRIVATE && overrides(m.symbol, ms, k.symbol, ks) && !c.declares(k.symbol)) result(m.symbol, ms, k.symbol, ks)
+                    }
+                    for (m in t.symbol.allProperties(name)) for (k in other.symbol.allProperties(name)) {
+                        val ms = substOf(s(m.owner) as ClassType)
+                        val ks = substOf(o(k.owner) as ClassType)
+                        if (k.symbol.visibility != Visibility.PRIVATE && overridesProperty(m.symbol, ms, k.symbol, ks) && !c.declares(k.symbol)) result(m.symbol, ms, k.symbol, ks)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun SourceClass.declares(s: CallableSymbol): Boolean = if (s is FunctionSymbol) functions(s.name).any { it.params.size == s.params.size } else properties(s.name).isNotEmpty()
+
+    /** How many declarations a parameter of [f] could take its default from. */
+    private fun defaults(c: SourceClass, f: FunctionSymbol, s: Subst) {
+        for (i in f.params.indices) {
+            val sources = HashSet<FunctionSymbol>()
+            for (t in c.supertypes) for (m in t.symbol.allFunctions(f.name)) {
+                val g = m.symbol
+                if (!overrides(f, s, g, substOf(substOf(t)(m.owner) as ClassType))) continue
+                if (g.params[i].default) sources.add(g) else collectDefaults(g, i, sources)
+            }
+            if (sources.size > 1) decline("several inherited defaults")
+        }
+    }
+
+    private fun collectDefaults(f: FunctionSymbol, i: Int, into: MutableSet<FunctionSymbol>) {
+        val c = f.owner as? SourceClass ?: run { f.defaultSource(i)?.let { into.add(it.symbol) }; return }
+        for (t in c.supertypes) for (m in t.symbol.allFunctions(f.name)) {
+            if (m.symbol === f || !overrides(f, Subst.NONE, m.symbol, substOf(substOf(t)(m.owner) as ClassType))) continue
+            if (m.symbol.params[i].default) into.add(m.symbol) else collectDefaults(m.symbol, i, into)
+        }
+    }
+
+    private fun names(c: ClassSymbol, into: MutableSet<String>) { for (a in c.ancestry.keys) into.addAll(a.memberNames) }
+
+    private fun clashes(list: List<Member<FunctionSymbol>>) {
+        for (i in list.indices) for (j in 0 until i) {
+            val a = list[i]
+            val b = list[j]
+            if (a.symbol.origin != Origin.SOURCE && b.symbol.origin != Origin.SOURCE) continue
+            if (overrides(a.symbol, substOf(a.owner), b.symbol, substOf(b.owner))) decline("conflicting inherited members")
+            if (a.symbol.typeParams.size != b.symbol.typeParams.size && a.symbol.params.size == b.symbol.params.size && (a.symbol.receiver == null) == (b.symbol.receiver == null) &&
+                a.symbol.params.indices.all { substOf(a.owner)(a.symbol.params[it].type) == substOf(b.owner)(b.symbol.params[it].type) }
+            ) decline("conflicting inherited members")
+        }
+    }
+
+    private fun <S : CallableSymbol> inheritedMember(c: SourceClass, m: Member<S>, all: List<Member<S>>, concrete: Boolean) {
+        val s = m.symbol
+        if (s.owner === c) return
+        if (s is FunctionSymbol && s.params.isNotEmpty() && c.supertypes.size > 1) defaults(c, s, substOf(m.owner))
+        if (s.modality == Modality.ABSTRACT) {
+            if (concrete && !implemented(c, s.owner!!)) decline("abstract member is not implemented")
+        }
+        // Two unrelated supertypes that both bring the member need an override that decides.
+        val others = c.supertypes.flatMap { t ->
+            val subst = substOf(t)
+            val list = if (s is FunctionSymbol) t.symbol.allFunctions(s.name) else t.symbol.allProperties(s.name)
+            list.map { Member<CallableSymbol>(it.symbol, subst(it.owner) as ClassType) }
+        }.filter { o ->
+            o.symbol !== s && o.symbol.visibility != Visibility.PRIVATE && (if (s is FunctionSymbol) overrides(s, substOf(m.owner), o.symbol as FunctionSymbol, substOf(o.owner)) else overridesProperty(s as PropertySymbol, substOf(m.owner), o.symbol as PropertySymbol, substOf(o.owner)))
+        }
+        for (o in others) {
+            if (s.owner!!.ancestry.containsKey(o.symbol.owner!!)) continue
+            if (o.symbol.owner!!.ancestry.containsKey(s.owner!!)) decline("inherited member hidden by another")
+            if (o.symbol.modality != Modality.ABSTRACT) decline("several inherited implementations")
+            if (s.modality != Modality.ABSTRACT && s.owner!!.isInterface) decline("several inherited implementations")
+            result(s, substOf(m.owner), o.symbol, substOf(o.owner))
+            if (rank(s.visibility) < rank(o.symbol.visibility)) decline("weaker visibility")
+        }
+        if (all.isEmpty()) return
+    }
+
+    /** Whether a delegate brings the members of [owner], or a superclass that is not abstract must have them. */
+    private fun implemented(c: SourceClass, owner: ClassSymbol): Boolean {
+        if (c.delegates.any { (t, _) -> t.symbol.ancestry.containsKey(owner) }) return true
+        val parent = c.superclass ?: return false
+        if (!parent.ancestry.containsKey(owner)) return false
+        return parent.modality == Modality.OPEN && parent.kind != ClassKind.ENUM || parent is SourceClass && implemented(parent, owner)
+    }
+
+    private fun result(s: CallableSymbol, ss: Subst, o: CallableSymbol, os: Subst) {
+        val generic = if (o.typeParams.isEmpty()) os else Subst.of(o.typeParams, s.typeParams.map { it.type }).then(os)
+        val a = ss(if (s is FunctionSymbol) s.result else (s as PropertySymbol).type)
+        val b = generic(if (o is FunctionSymbol) o.result else (o as PropertySymbol).type)
+        if (o is PropertySymbol && o.isVar) { if (!(s as PropertySymbol).isVar) decline("val overrides var"); if (!infer.check { infer.equal(a, b) }) decline("override type") }
+        if (!infer.check { infer.sub(a, b) }) decline("override type")
+        for (i in s.typeParams.indices) {
+            val x = s.typeParams[i].bounds.map { ss(it) }
+            val y = o.typeParams[i].bounds.map { generic(it) }
+            if (x.size != y.size || x.any { it !in y }) decline("override type parameter bounds")
+        }
+    }
+
+    private fun rank(v: Visibility) = when (v) { Visibility.PUBLIC -> 3; Visibility.PROTECTED -> 2; Visibility.INTERNAL -> 2; Visibility.PACKAGE -> 1; else -> 0 }
+
+    private fun overridden(c: SourceClass, s: CallableSymbol): List<Member<out CallableSymbol>> = c.supertypes.flatMap { t ->
+        val subst = substOf(t)
+        if (s is FunctionSymbol) t.symbol.allFunctions(s.name).map { Member(it.symbol, subst(it.owner) as ClassType) }.filter { overrides(s, Subst.NONE, it.symbol, substOf(it.owner)) }
+        else t.symbol.allProperties(s.name).map { Member(it.symbol, subst(it.owner) as ClassType) }.filter { overridesProperty(s as PropertySymbol, Subst.NONE, it.symbol, substOf(it.owner)) }
+    }
+
+    private fun functionOverrides(c: SourceClass, f: FunctionSymbol) {
+        val above = overridden(c, f)
+        common(c, f, above)
+        if (f.intrinsic != null) return
+        if (above.size > 1 || above.isNotEmpty() && c.supertypes.size == 1) defaults(c, f, Subst.NONE)
+        for (m in above) {
+            val g = m.symbol as FunctionSymbol
+            if (g.isSuspend) decline("suspend override")
+            if (g.hidden) decline("hidden member override")
+            for (i in f.params.indices) {
+                if ((f.params[i].vararg == null) != (g.params[i].vararg == null)) decline("vararg override")
+            }
+        }
+        if (f.isInline && f.isOverride) decline("inline override")
+    }
+
+    private fun propertyOverrides(c: SourceClass, p: PropertySymbol) {
+        val above = overridden(c, p)
+        common(c, p, above)
+        for (m in above) if (m.symbol.origin == Origin.JAVA) decline("override of a Java property")
+        // A property and a function of a Java supertype can share an accessor.
+        for (t in c.supertypes) for (accessor in listOfNotNull(p.getter?.name, p.setter?.name)) {
+            if (t.symbol.allFunctions(accessor).any { it.symbol.origin == Origin.JAVA && it.symbol.params.size <= 1 }) decline("accidental override")
+        }
+    }
+
+    private fun common(c: SourceClass, s: CallableSymbol, above: List<Member<out CallableSymbol>>) {
+        val visible = above.filter { it.symbol.visibility != Visibility.PRIVATE }
+        if (s.isOverride != visible.isNotEmpty()) decline(if (s.isOverride) "overrides nothing" else "missing override modifier")
+        for (m in visible) {
+            val o = m.symbol
+            if (o.modality == Modality.FINAL || o.isStatic) decline("final member overridden")
+            if (rank(s.visibility) < rank(o.visibility) || o.visibility == Visibility.INTERNAL && s.visibility == Visibility.PROTECTED) decline("weaker visibility")
+            if (o.visibility == Visibility.PACKAGE && o.owner!!.pack != c.pack) decline("package-private override")
+            if (s is PropertySymbol && s.isVar && (o as PropertySymbol).isVar && rank(s.setterVisibility) < rank(o.setterVisibility)) decline("weaker setter visibility")
+            result(s, Subst.NONE, o, substOf(m.owner))
+        }
+        if (s.visibility == Visibility.PROTECTED && c.isInterface) decline("protected interface member")
+    }
+
+    // ---- callables ----
+
+    fun file(file: SourceFile) {
+        val byName = HashMap<String, ArrayList<FunctionSymbol>>()
+        for (other in module.files) if (other.pack == file.pack) for (f in other.functions) byName.getOrPut(f.name) { ArrayList(1) }.add(f)
+        for (f in file.functions) for (g in byName.getValue(f.name)) {
+            if (f === g || f.visibility == Visibility.PRIVATE && g.file !== file || g.visibility == Visibility.PRIVATE && g.file !== file) continue
+            if (overrides(f, Subst.NONE, g, Subst.NONE) || sameCalls(f, g)) decline("conflicting overloads")
+        }
+        for (p in file.properties) for (other in module.files) if (other.pack == file.pack) for (q in other.properties) {
+            if (p === q || p.name != q.name || (p.visibility == Visibility.PRIVATE || q.visibility == Visibility.PRIVATE) && other !== file) continue
+            if (overridesProperty(p, Subst.NONE, q, Subst.NONE)) decline("redeclaration")
+        }
+        for (p in file.properties) if (p.receiver == null && module.files.any { o -> o.pack == file.pack && o.classes.any { it.name == p.name && it.isObject } }) decline("redeclaration")
+        for (f in file.functions) for (c in module.files.filter { it.pack == file.pack }.flatMap { it.classes }) if (c.name == f.name && f.receiver == null && !c.isInterface) {
+            if (c.constructors.any { k -> k.params.size == f.params.size && k.params.indices.all { k.params[it].type == f.params[it].type } }) decline("conflicting overloads")
+        }
+        for (import in file.imports) import(file, import)
+        var pack = file.pack
+        while (pack.isNotEmpty()) {
+            if (module.classifier(pack.substringBeforeLast('/', ""), pack.substringAfterLast('/')) is SourceClass) decline("package named like a class")
+            pack = pack.substringBeforeLast('/', "")
+        }
+        for (alias in module.aliasesOf(file)) {
+            bounds(alias.target)
+            if (alias.target.classType?.symbol?.kind == ClassKind.ANNOTATION) decline("alias of an annotation")
+        }
+    }
+
+    private fun import(file: SourceFile, i: Import) {
+        val home = i.path.substringBeforeLast('/', "")
+        val name = i.path.substringAfterLast('/')
+        if (i.star) {
+            if (i.path.isEmpty() || !module.hasPackage(i.path) && module.classifierByPath(i.path) !is ClassSymbol) decline("unresolved import")
+            if ((module.classifierByPath(i.path) as? ClassSymbol)?.isObject == true) decline("star import of an object")
+            return
+        }
+        var known = false
+        when (val c = module.classifierByPath(i.path)) {
+            is ClassSymbol -> { if (c.visibility == Visibility.PRIVATE && (c as? SourceClass)?.file !== file || c.visibility == Visibility.PROTECTED || c.origin != Origin.SOURCE && c.visibility == Visibility.INTERNAL || c.visibility == Visibility.PACKAGE) decline("invisible import"); known = true }
+            is AliasSymbol -> { if (c.visibility == Visibility.PRIVATE && c.file !== file) decline("invisible import"); known = true }
+        }
+        val callables = module.functions(home, name) + module.properties(home, name)
+        if (i.alias != null && callables.any { it is FunctionSymbol && it.isOperator }) decline("operator imported under another name")
+        if (callables.isNotEmpty()) { if (callables.none { file.sees(it) }) decline("invisible import"); known = true }
+        (module.classifierByPath(home) as? ClassSymbol)?.let { c ->
+            if (c.isObject) { val m = c.allFunctions(name).map { it.symbol } + c.allProperties(name).map { it.symbol }; if (m.isNotEmpty()) { if (m.any { it.visibility != Visibility.PUBLIC }) decline("invisible import"); known = true } }
+            else if (c.staticFunctions(name).isNotEmpty() || c.staticProperties(name).isNotEmpty()) { if ((c.staticFunctions(name) + c.staticProperties(name)).any { it.visibility != Visibility.PUBLIC }) decline("invisible import"); known = true }
+        }
+        if (!known) decline("unresolved import")
+        val alias = i.alias ?: name
+        if (file.imports.any { it !== i && !it.star && it.path == i.path && it.alias == i.alias }) decline("repeated import")
+        if (file.imports.any { it !== i && !it.star && (it.alias ?: it.path.substringAfterLast('/')) == alias && it.path != i.path && module.classifierByPath(it.path) != null && module.classifierByPath(i.path) != null }) decline("conflicting imports")
+    }
+
+    fun function(f: FunctionSymbol) {
+        val ast = f.file!!.ast
+        val c = f.owner as SourceClass?
+        val m = modifiers(ast, f.node, functionModifiers)
+        val hasBody = ast.has(f.node, BLOCK) || ast.has(f.node, EQ)
+        if (c == null && m.any { it in inheritance || it == KW_OVERRIDE || it == KW_PROTECTED }) decline("top-level modifier")
+        member(c, m, f, hasBody)
+        if (!hasBody && f.modality != Modality.ABSTRACT) decline("function without a body")
+        if (hasBody && KW_ABSTRACT in m) decline("abstract function with a body")
+        if (KW_OPERATOR in m) operator(f, c)
+        if (KW_INFIX in m && !(f.params.size == 1 && (c != null || f.receiver != null) && f.params[0].vararg == null && !f.params[0].default)) decline("infix modifier")
+        if (KW_TAILREC in m) decline("tailrec")
+        if (f.isInline) {
+            if (c != null && !f.closed) decline("open inline function")
+            if (ast.children(ast.child(f.node, VALUE_PARAMETER_LIST), VALUE_PARAMETER).any { ast.has(it, EQ) } && f.params.any { it.default && it.type.classType?.symbol is FunctionClass }) decline("inline default lambda")
+        }
+        for (n in ast.children(ast.child(f.node, VALUE_PARAMETER_LIST), VALUE_PARAMETER)) {
+            val pm = modifiers(ast, n, setOf(KW_VARARG, KW_NOINLINE, KW_CROSSINLINE))
+            if ((KW_NOINLINE in pm || KW_CROSSINLINE in pm) && !f.isInline) decline("parameter modifier")
+            if (ast.has(n, KW_VAL) || ast.has(n, KW_VAR)) decline("val on a function parameter")
+            if (KW_NOINLINE in pm && KW_CROSSINLINE in pm) decline("parameter modifier")
+        }
+        for (p in f.params) {
+            if ((p.noinline || p.crossinline) && p.type.classType?.symbol !is FunctionClass) decline("parameter modifier")
+            if (p.vararg != null && (p.vararg.classType?.symbol === Builtins.nothing.symbol || (p.vararg as? ParamType)?.param?.bounds?.any { it.classType?.symbol === Builtins.nothing.symbol } == true)) decline("vararg of Nothing")
+            if (f.isInline && !p.noinline && p.type.nullable && p.type.classType?.symbol is FunctionClass) decline("nullable inline parameter")
+            bounds(p.type)
+        }
+        if (f.typeParams.any { it.reified } && !f.isInline) decline("reified parameter of a function that is not inline")
+        for (p in f.typeParams) {
+            if (p.variance != Variance.INV) decline("variance on a function parameter")
+            checkBounds(p)
+            p.bounds.forEach { bounds(it) }
+        }
+        f.receiver?.let { bounds(it) }
+        bounds(f.result)
+        val level = effective(f)
+        for (p in f.params) exposure(p.type, level, "parameter", f.owner)
+        exposure(f.result, level, "result", f.owner)
+        f.receiver?.let { exposure(it, level, "receiver", f.owner) }
+        for (p in f.typeParams) for (b in p.bounds) exposure(b, level, "bound", f.owner)
+        if (c != null && f.receiver == null && f.typeParams.isEmpty() && hiddenAnyMember(f, c)) decline("member hides one of Any")
+    }
+
+    /** A local function has no place among the declarations that the other checks go through. */
+    fun local(f: FunctionSymbol) {
+        modifiers(f.file!!.ast, f.node, setOf(KW_OPERATOR, KW_INFIX))
+        if (f.typeParams.any { it.reified || it.variance != Variance.INV }) decline("type parameter of a local function")
+        f.typeParams.forEach { p -> checkBounds(p); p.bounds.forEach { bounds(it) } }
+        f.receiver?.let { bounds(it) }
+        for (p in f.params) {
+            if (p.noinline || p.crossinline || f.file!!.ast.has(p.node, KW_VAL) || f.file!!.ast.has(p.node, KW_VAR)) decline("parameter modifier")
+            if (p.vararg?.classType?.symbol === Builtins.nothing.symbol) decline("vararg of Nothing")
+            bounds(p.type)
+        }
+    }
+
+    private fun hiddenAnyMember(f: FunctionSymbol, c: SourceClass): Boolean = !f.isOverride && f.params.isEmpty() && f.name in setOf("getClass", "notify", "notifyAll", "wait") && c.name.isNotEmpty()
+
+    private fun member(c: SourceClass?, m: Set<Int>, s: CallableSymbol, hasBody: Boolean) {
+        if (c == null) return
+        if (KW_ABSTRACT in m && !c.isInterface && c.modality != Modality.ABSTRACT && c.modality != Modality.SEALED && c.kind != ClassKind.ENUM) decline("abstract member of a class that is not abstract")
+        if (KW_PRIVATE in m && (KW_OPEN in m || KW_ABSTRACT in m || KW_OVERRIDE in m)) decline("incompatible modifiers")
+        if (c.isInterface) {
+            if (KW_PROTECTED in m || KW_INTERNAL in m || KW_FINAL in m) decline("interface member modifier")
+            if (KW_PRIVATE in m && !hasBody) decline("private abstract member")
+            if (s.isInline && KW_PRIVATE !in m) decline("open inline function")
+        }
+        if (KW_OPEN in m && KW_OVERRIDE in m && c.modality == Modality.FINAL && c.kind == ClassKind.OBJECT) decline("open member of an object")
+        if (KW_PROTECTED in m && c.isObject && !c.companionObject && false) decline("protected member of an object")
+    }
+
+    private val operators = mapOf(
+        "unaryPlus" to 0, "unaryMinus" to 0, "not" to 0, "inc" to 0, "dec" to 0, "iterator" to 0, "hasNext" to 0, "next" to 0,
+        "plus" to 1, "minus" to 1, "times" to 1, "div" to 1, "rem" to 1, "rangeTo" to 1, "rangeUntil" to 1, "contains" to 1, "compareTo" to 1, "equals" to 1,
+        "plusAssign" to 1, "minusAssign" to 1, "timesAssign" to 1, "divAssign" to 1, "remAssign" to 1, "getValue" to 2, "setValue" to 3, "provideDelegate" to 2,
+    )
+
+    private fun operator(f: FunctionSymbol, c: SourceClass?) {
+        if (c == null && f.receiver == null) decline("operator without a receiver")
+        val n = f.params.size
+        val fine = when (f.name) {
+            "invoke" -> true
+            "get" -> n >= 1
+            "set" -> n >= 2 && !f.params.last().default && f.params.last().vararg == null
+            "equals" -> c != null && f.isOverride && n == 1
+            else -> if (f.name.startsWith("component") && f.name.drop(9).toIntOrNull() != null) n == 0 else operators[f.name] == n && (f.name == "getValue" || f.params.none { it.vararg != null || it.default })
+        }
+        if (!fine) decline("operator modifier")
+        val result = f.result
+        val typed = when (f.name) {
+            "contains", "hasNext", "equals" -> result == Builtins.boolean
+            "compareTo" -> result == Builtins.int
+            "plusAssign", "minusAssign", "timesAssign", "divAssign", "remAssign" -> result == Builtins.unit
+            "inc", "dec" -> f.receiver?.let { infer.check { infer.sub(result, it) } } ?: infer.check { infer.sub(result, c!!.self) }
+            "getValue", "setValue", "provideDelegate" -> f.params[1].type.classType?.symbol?.id.let { it == "kotlin/Any" || it != null && it.startsWith("kotlin/reflect/K") && "Property" in it || it == "kotlin/reflect/KCallable" }
+            else -> true
+        }
+        if (!typed) decline("operator signature")
+    }
+
+    fun property(p: PropertySymbol) {
+        val ast = p.file!!.ast
+        val c = p.owner as SourceClass?
+        bounds(p.type)
+        val level = effective(p)
+        exposure(p.type, level, "property", c)
+        p.receiver?.let { bounds(it); exposure(it, level, "receiver", c) }
+        if (p.param != null) return
+        val m = modifiers(ast, p.node, propertyModifiers)
+        if (c == null && m.any { it in inheritance || it == KW_OVERRIDE || it == KW_PROTECTED }) decline("top-level modifier")
+        val initialized = ast.has(p.node, EQ)
+        member(c, m, p, p.customGetter)
+        if (c?.isInterface == true && (initialized || p.delegated)) decline("interface property initializer")
+        if (p.modality == Modality.ABSTRACT) {
+            if (initialized || p.customGetter || p.delegated || p.isLateinit) decline("abstract property with a value")
+            if (p.setterNode >= 0 && ast.has(p.setterNode, BLOCK)) decline("abstract property with a setter")
+        }
+        if (c?.isInterface == true && p.modality != Modality.ABSTRACT && p.isVar && p.setterFrame == null) decline("interface property without a setter")
+        if (p.receiver != null && (initialized || p.hasField)) decline("extension property with a field")
+        if (initialized && !p.hasField) decline("initializer without a field")
+        if (p.delegated && (p.customGetter || p.setterNode >= 0 && ast.has(p.setterNode, BLOCK))) decline("delegated property with accessors")
+        if (p.isConst) {
+            if (p.isVar || p.customGetter || p.getterNode >= 0 || !initialized || p.delegated || c != null && !c.isObject || p.isOverride) decline("const property")
+            if (p.type !is ClassType || p.type.nullable || (p.type as ClassType).symbol.id.let { it !in primitives && it != "kotlin/String" }) decline("const type")
+        }
+        if (p.isLateinit) {
+            if (!p.isVar || initialized || p.customGetter || p.setterNode >= 0 && p.setterFrame != null || p.delegated || p.receiver != null || admitsNull(p.type) || p.type.classType?.symbol?.id in primitives) decline("lateinit property")
+        }
+        if (p.jvmField && (p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true)) decline("JvmField")
+        if (p.isVar && rank(p.setterVisibility) > rank(p.visibility)) decline("setter visibility")
+        if (p.setterVisibility == Visibility.PRIVATE && p.visibility != Visibility.PRIVATE && !p.closed) decline("private setter of an open property")
+        for (q in p.typeParams) { checkBounds(q); if (p.receiver == null || !mentions(p.receiver!!, q)) decline("type parameter of a property"); if (q.reified || q.variance != Variance.INV) decline("type parameter of a property") }
+        if (p.isVar && !p.closed && c != null && p.hasField && !initialized) decline("open property without an initializer")
+        if (!initialized && p.hasField && !p.closed && c != null) decline("open property without an initializer")
+        if (!initialized && p.hasField && !p.isLateinit && (p.customGetter || p.setterFrame != null) && c != null) decline("property with an accessor and no initializer")
+    }
+
+    private fun mentions(t: Type, p: TypeParam): Boolean = when (t) {
+        is ParamType -> t.param === p
+        is ClassType -> t.args.any { it.variance != Variance.STAR && mentions(it.type, p) }
+        else -> false
+    }
+
+    // ---- types ----
+
+    /** Written type arguments must satisfy the bounds of their parameters. */
+    fun bounds(t: Type) {
+        when (t) {
+            is ClassType -> {
+                if (t.args.isEmpty()) return
+                val s = Subst.of(t.symbol.params, t.args.map { if (it.variance == Variance.STAR) Builtins.nothing else it.type })
+                for ((i, a) in t.args.withIndex()) {
+                    if (a.variance == Variance.STAR) continue
+                    bounds(a.type)
+                    for (b in t.symbol.params[i].bounds) if (b != Builtins.anyOrNull && !infer.check { infer.sub(a.type, s(b)) }) decline("type argument out of bounds")
+                }
+            }
+            is InterType -> t.parts.forEach { bounds(it) }
+            else -> Unit
+        }
+    }
+
+    private fun effective(c: ClassSymbol): Int {
+        val own = when (c.visibility) { Visibility.PUBLIC -> 3; Visibility.PROTECTED -> 2; Visibility.INTERNAL -> 1; else -> 0 }
+        return minOf(own, c.outer?.let { effective(it) } ?: 3)
+    }
+
+    private fun effective(s: CallableSymbol): Int {
+        val own = when (s.visibility) { Visibility.PUBLIC -> 3; Visibility.PROTECTED -> 2; Visibility.INTERNAL -> 1; else -> 0 }
+        return minOf(own, s.owner?.let { effective(it) } ?: 3)
+    }
+
+    /** A declaration cannot show a type to code that cannot see the type itself. */
+    private fun exposure(t: Type, level: Int, what: String, inside: ClassSymbol?) {
+        when (t) {
+            is ClassType -> {
+                if (t.symbol is SourceClass) {
+                    val seen = effective(t.symbol)
+                    // Private declarations of one place may show each other.
+                    if (seen < level) decline("exposed $what type")
+                    if (level == 0 && t.symbol.visibility == Visibility.PRIVATE && t.symbol.outer != null && inside != null && !within(inside, t.symbol.outer)) decline("exposed $what type")
+                    if (t.symbol.home != null && !t.symbol.anonymous && level > 0) decline("exposed local type")
+                }
+                for (a in t.args) if (a.variance != Variance.STAR) exposure(a.type, level, what, inside)
+            }
+            is InterType -> t.parts.forEach { exposure(it, level, what, inside) }
+            else -> Unit
+        }
+    }
+
+    private fun within(c: ClassSymbol, outer: ClassSymbol): Boolean = c === outer || c.outer?.let { within(it, outer) } ?: false
+}
