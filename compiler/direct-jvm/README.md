@@ -12,6 +12,13 @@ atomic move. The output path must be unused and exclusively owned.
 The experiment reuses Kotlin's parser, metadata utilities and shaded ASM.
 It does not run FIR or load reference output during direct compilation.
 
+## Role
+
+The compiler is a fast path beside K2, not a replacement. It refuses any
+program it is not sure about. K2 then compiles that program, and K2
+reports every diagnostic. The compiler does not meet this yet: it can
+still accept a program that K2 rejects.
+
 ## Local check
 
 From this directory with JDK 25 on PATH run `bash check.sh`. The script
@@ -122,6 +129,43 @@ before the facade runs is skipped: the test data can be newer than the
 2.5.0 framework. On a failure `JvmBoxRunner` tries to print the bytecode
 as text, which finished class files do not support, so it prints that
 exception in place of the listing.
+
+## Upstream soundness check
+
+Run `bash soundness.sh` from this directory to test the rule in "Role":
+the compiler must refuse every program that K2 rejects. The script gives
+each upstream diagnostics test to the compiler. When the compiler accepts
+a module, the stock K2 compiler gets the same sources and classpath
+under the flags of the local check. The script needs the same libraries
+as `box.sh`, and both scripts share `harness.sh`.
+
+```bash
+bash soundness.sh compiler/testData/diagnostics/tests/overload
+```
+
+Without a path the script runs `compiler/testData/diagnostics/tests` and
+`testsWithStdLib`. Each test ends in one of five states.
+
+* `UNSOUND`: the compiler accepted a module that K2 rejects.
+* `CRASH`: the compiler failed with an exception that is not a refusal.
+* `ACCEPTED`: the compiler accepted a module and K2 compiles it too.
+* `DECLINED`: the compiler or the facade refused every module.
+* `SKIPPED`: the test is not for the JVM, or it fails the framework
+  before the facade runs.
+
+`tests/soundness/known-defects.txt` lists the tests known to be `UNSOUND`
+or `CRASH`. The run fails on an unlisted one and on a listed test that
+is no longer a defect. `--update` removes those repaired tests. A line
+is added only by hand.
+
+K2 is the judge, not the markers in the test data. A marker can stand
+for a warning, and the test data can expect a language version that the
+2.5.0 compiler does not have. Files such as `name.ll.kt` and
+`name.reversed.kt` hold other expectations for `name.kt` and are left
+out. A module that depends on another test module is declined, because
+the upstream diagnostics tests resolve such a dependency from source.
+The check says nothing about a module the compiler declines, so its
+weight grows with the number of `ACCEPTED` tests.
 
 ## Upstream comparison
 

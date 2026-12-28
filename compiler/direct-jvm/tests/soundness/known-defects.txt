@@ -1,0 +1,7 @@
+# Upstream diagnostics tests in which the direct compiler accepts a module that K2 rejects,
+# or fails with an exception that is not a refusal. soundness.sh fails on any other such test.
+# Add a line only by hand. "--update" removes the tests that are no longer defects.
+compiler/testData/diagnostics/tests/cyclicHierarchy/cyclicHierarchy.kt
+compiler/testData/diagnostics/tests/delegation/delegationToItself.kt
+compiler/testData/diagnostics/tests/exhaustiveness/negative/inheritorNameClashesWithBase.kt
+compiler/testData/diagnostics/tests/expresssions/operators/binaryOpStackOverflow.kt

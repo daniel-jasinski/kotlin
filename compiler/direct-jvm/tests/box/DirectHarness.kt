@@ -1,0 +1,166 @@
+import java.io.File
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
+import java.net.URLClassLoader
+import org.jetbrains.kotlin.cli.jvm.config.jvmClasspathRoots
+import org.jetbrains.kotlin.cli.jvm.config.jvmModularRoots
+import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.JDK_KIND
+import org.jetbrains.kotlin.test.directives.LanguageSettingsDirectives
+import org.jetbrains.kotlin.test.model.TestFile
+import org.jetbrains.kotlin.test.model.TestModule
+import org.jetbrains.kotlin.test.services.CompilationStage
+import org.jetbrains.kotlin.test.services.EnvironmentBasedStandardLibrariesPathProvider
+import org.jetbrains.kotlin.test.services.KotlinStandardLibrariesPathProvider
+import org.jetbrains.kotlin.test.services.KotlinTestInfo
+import org.jetbrains.kotlin.test.services.TestServices
+import org.jetbrains.kotlin.test.services.compilerConfigurationProvider
+import org.jetbrains.kotlin.test.services.isKtFile
+import org.jetbrains.kotlin.test.services.isKtsFile
+import org.jetbrains.kotlin.test.services.javaFiles
+import org.jetbrains.kotlin.test.services.sourceFileProvider
+import org.opentest4j.MultipleFailuresError
+
+/** The direct compiler, or this harness, refused the module. [stage] groups refusals in the report. */
+class DirectDeclined(val stage: String, reason: String) : RuntimeException("$stage: $reason")
+
+/**
+ * Loads the direct compiler in a class loader that shares only the JDK with
+ * the test framework. `direct.jvm.classpath` names the bridge, the compiler
+ * and its libraries. `direct.jvm.cache` is where it keeps classpath indexes.
+ */
+internal object DirectCompiler {
+    private const val DECLINED = "direct-jvm declined: "
+
+    private val bridge: Any by lazy {
+        val urls = System.getProperty("direct.jvm.classpath").split(File.pathSeparator).map { File(it).toURI().toURL() }
+        val loader = URLClassLoader(urls.toTypedArray(), ClassLoader.getPlatformClassLoader())
+        loader.loadClass("DirectBridge").getConstructor(String::class.java).newInstance(System.getProperty("direct.jvm.cache"))
+    }
+    private val entry: Method by lazy { bridge.javaClass.getMethod("compile", Array<String>::class.java) }
+
+    fun compile(input: DirectInput): Map<String, ByteArray> {
+        val request = listOf(input.classpath.joinToString(File.pathSeparator) { it.absolutePath }, input.module.name) +
+            input.sources.map { it.absolutePath }
+        val result = try {
+            entry.invoke(bridge, request.toTypedArray())
+        } catch (e: InvocationTargetException) {
+            val cause = e.targetException
+            val message = cause.message
+            if (cause !is UnsupportedOperationException || message == null || !message.startsWith(DECLINED)) throw cause
+            val detail = message.removePrefix(DECLINED)
+            throw DirectDeclined(detail.substringBefore(": "), detail.substringAfter(": "))
+        }
+        return (result as Map<*, *>).entries.associate { (path, bytes) -> path as String to bytes as ByteArray }
+    }
+}
+
+/** What the direct compiler is given for one test module: the same sources and classpath K2 would get. */
+internal class DirectInput(
+    val module: TestModule,
+    val kotlinFiles: List<TestFile>,
+    val sources: List<File>,
+    val classpath: List<File>,
+    val configuration: CompilerConfiguration,
+)
+
+/**
+ * The direct compiler has no language flags, reads no Java sources and always
+ * compiles against the running JDK. A module that needs any of those is
+ * declined here, before the compiler sees it.
+ */
+internal fun directInput(testServices: TestServices, module: TestModule): DirectInput {
+    val directives = module.directives
+    if (module.javaFiles.isNotEmpty()) throw DirectDeclined("setup", "Java sources")
+    if (module.files.any { it.isKtsFile }) throw DirectDeclined("setup", "script")
+    if (module.dependsOnDependencies.isNotEmpty()) throw DirectDeclined("setup", "multiplatform module")
+    if (directives[JDK_KIND].isNotEmpty()) throw DirectDeclined("setup", "specific JDK")
+    val flags = directives[LanguageSettingsDirectives.LANGUAGE].isNotEmpty() ||
+        directives[LanguageSettingsDirectives.API_VERSION].isNotEmpty() ||
+        directives[LanguageSettingsDirectives.LANGUAGE_VERSION].isNotEmpty()
+    if (flags) throw DirectDeclined("setup", "language flags")
+    val configuration = try {
+        testServices.compilerConfigurationProvider.getCompilerConfiguration(module, CompilationStage.FIRST)
+    } catch (e: Exception) {
+        throw DirectDeclined("harness", "${e.javaClass.simpleName}: ${e.message.orEmpty().lineSequence().firstOrNull().orEmpty()}")
+    }
+    val kotlin = module.files.filter { it.isKtFile }
+    if (kotlin.isEmpty()) throw DirectDeclined("setup", "no Kotlin sources")
+    val sources = kotlin.map { testServices.sourceFileProvider.getOrCreateRealFileForSourceFile(it) }
+    // With a modular JDK the framework registers the standard library as a module root, not a classpath root.
+    val classpath = (configuration.jvmModularRoots + configuration.jvmClasspathRoots).distinct().filter { it.exists() }
+    return DirectInput(module, kotlin, sources, classpath, configuration)
+}
+
+/**
+ * Library jars come from system properties. As in the Kotlin build, the
+ * annotations jar every JVM test compiles against is JetBrains annotations.
+ */
+internal object DirectStandardLibraries : KotlinStandardLibrariesPathProvider by EnvironmentBasedStandardLibrariesPathProvider {
+    override fun getAnnotationsJar(): File = File(System.getProperty("direct.jvm.annotations"))
+}
+
+/** The framework names the test's temporary directory after the method name. */
+internal fun testInfo(owner: String, path: String) =
+    KotlinTestInfo(owner, "test" + File(path).nameWithoutExtension.replace(Regex("[^A-Za-z0-9]"), "_"), emptySet())
+
+// Files such as `name.ll.kt` hold other expectations for `name.kt` and are not tests of their own.
+private val variant = Regex("""\.(ll|disabled|latestLV|reversed|partialBody|noAliasExpansion|fir)\.kt$""")
+
+internal fun testFiles(roots: List<String>, only: String?): List<String> =
+    roots.flatMap { root -> File(root).walkTopDown().filter { it.isFile && it.extension == "kt" }.map { it.invariantSeparatorsPath } }
+        .filter { !variant.containsMatchIn(it) && (only == null || only in it) }.sorted()
+
+internal fun Throwable.unfold(): Sequence<Throwable> = sequence {
+    yield(this@unfold)
+    if (this@unfold is MultipleFailuresError) for (failure in failures) yieldAll(failure.unfold())
+    cause?.takeIf { it !== this@unfold }?.let { yieldAll(it.unfold()) }
+    for (other in suppressed) yieldAll(other.unfold())
+}
+
+internal fun Throwable.summary(): String {
+    val root = generateSequence(this) { it.cause?.takeIf { cause -> cause !== it } }.last()
+    val at = root.stackTrace.firstOrNull()?.let { " at ${it.className}.${it.methodName}:${it.lineNumber}" }.orEmpty()
+    return "${root.javaClass.simpleName}: ${root.message.orEmpty().lineSequence().firstOrNull().orEmpty().take(200)}$at"
+}
+
+/** A list of recorded tests: one checkout-relative path a line, with `#` comments. */
+internal class TestList(private val file: File) {
+    val tests: Set<String> =
+        if (!file.exists()) emptySet()
+        else file.readLines().map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() }.toSet()
+
+    fun write(updated: Set<String>) {
+        val header = if (file.exists()) file.readLines().takeWhile { it.startsWith("#") } else emptyList()
+        file.writeText((header + updated.sorted()).joinToString("\n", postfix = "\n"))
+    }
+}
+
+/** The options both runners take. [roots] are test data paths relative to the checkout. */
+internal class RunnerArguments(args: Array<String>) {
+    lateinit var list: TestList
+        private set
+    var report: File? = null
+        private set
+    var update = false
+        private set
+    var only: String? = null
+        private set
+    val roots = ArrayList<String>()
+
+    init {
+        val rest = args.iterator()
+        while (rest.hasNext()) {
+            when (val arg = rest.next()) {
+                "--list" -> list = TestList(File(rest.next()))
+                "--report" -> report = File(rest.next())
+                "--update" -> update = true
+                "--only" -> only = rest.next()
+                else -> roots.add(arg)
+            }
+        }
+        require(::list.isInitialized && roots.isNotEmpty()) {
+            "Usage: --list <file> [--report <file>] [--update] [--only <substring>] <test data directory or file>..."
+        }
+    }
+}
