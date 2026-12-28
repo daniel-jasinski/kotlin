@@ -29,7 +29,7 @@ fun Session.records():String = buildString {
             s.dispatch ?: "-",s.extension ?: "-",d.tree?.file ?: "-",d.start,d.finish,s.names.joinToString("|"),
             s.inputs.indices.joinToString("|") { parameterType(d.params.first { p -> p.name==s.names[it] },s.inputs[it]) },
             s.formals.indices.joinToString("|") { parameterType(d.params[it],s.formals[it]) },d.params.joinToString("|") { it.name },
-            d.params.joinToString("|") { (if(it.many) 2 else 0).plus(if(it.optional) 1 else 0).toString() },d.origin,d.ext ?: "-").joinToString("\t"))
+            d.params.joinToString("|") { (if(it.many) 2 else 0).plus(if(it.optional) 1 else 0).toString() },d.origin,s.extensionSignature(index) ?: "-").joinToString("\t"))
         append('\n')
     }
     for (f in module.files) for ((n,ty) in f.t.inferred.withIndex()) if (ty!=null) {

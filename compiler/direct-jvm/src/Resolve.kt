@@ -1,7 +1,17 @@
 data class Site(
     val t:Tree, val at:Int, val def:Def, val type:Ty, val dispatch:Ty?, val extension:Ty?,
     val names:List<String>, val inputs:List<Ty>, val formals:List<Ty>
-)
+) {
+    // Substitute the dispatch owner only. Method variables remain part of
+    // the declaration signature even after this call fixes their values.
+    fun extensionSignature(index: Index): Ty? {
+        val formal = def.ext ?: return null
+        val owner = dispatch ?: return formal
+        if (!formal.open || owner.key != def.home || owner.args.isEmpty()) return formal
+        val bindings = index.get(owner.key)?.substitutions(owner) ?: return formal
+        return formal.sub(if (def.vars.isEmpty()) bindings else bindings - def.vars.keys)
+    }
+}
 class Reference(val tree:Tree,val node:Int,val id:String,val type:Ty,val function:Ty)
 data class Body(val d:Def,val result:Ty,val checked:Boolean)
 class Session(val module:Module) {
@@ -321,7 +331,7 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
         session.references.add(ref)
         return ref
     }
-    private fun lambda(scope:Scope,n:Int,ty:Ty,hint:Ty=unknown):Ty {
+    internal fun lambda(scope:Scope,n:Int,ty:Ty,hint:Ty=unknown):Ty {
         val fn=t.child(n,"FUNCTION_LITERAL")
         val target=if (ty.receiverFunction) ty.args.first() else null
         val nested=scope.nest(if (!ty.lambda) unknown else target)
@@ -354,9 +364,9 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
             }, ty.suspending).copy(receiverFunction=target!=null)
     }
     // A star in a nested type argument prevents exact specialization, but a
-    // different outer classifier can still rule that constructor out.
-    private fun disjointConstructor(d: Def, args: List<Arg>): Boolean {
-        if (d.kind != "C" || d.shape.spread) return false
+    // different outer classifier can still rule that overload out.
+    private fun disjointOverload(d: Def, args: List<Arg>): Boolean {
+        if (d.shape.spread) return false
         for ((i, arg) in args.withIndex()) {
             val p = if (arg.label.isEmpty()) d.params.getOrNull(i) else d.params.find { it.name == arg.label }
             val formal = p?.type ?: continue
@@ -370,8 +380,9 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
     }
 
     private fun bind(scope:Scope,n:Int,choices:List<Candidate>,args:List<Arg>,expected:Ty,types:List<Ty>):Ty {
-        val choicesSafe = if (choices.size > 1 && choices.any { it.d.shape.invalidType && !disjointConstructor(it.d, args) }) emptyList() else choices
-        val sol=inf.solve(choicesSafe,args,expected,types)
+        val choicesSafe = if (choices.size > 1 && choices.any { it.d.shape.invalidType && !disjointOverload(it.d, args) }) emptyList() else choices
+        val sol = inf.solve(choicesSafe,args,expected,types)
+            ?: resolveLambdaOverload(scope, choicesSafe, args, expected, types)
         if (sol==null) {
             if (choicesSafe.isNotEmpty() && choicesSafe.all { it.d.kind == "C" && !it.d.shape.invalidType } &&
                 args.none { it.ty.invalid } && t.kind[n] == "REFERENCE_EXPRESSION") {
@@ -382,7 +393,8 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
                     return bind(scope, n, invokes, args, expected, types)
                 }
             }
-            for (arg in args) if (arg.lambda && t.kind[arg.node]=="LAMBDA_EXPRESSION") lambda(scope,arg.node,unknown)
+            for (arg in args) if (arg.lambda && t.inferred[arg.node] == null && t.kind[arg.node]=="LAMBDA_EXPRESSION")
+                lambda(scope,arg.node,unknown)
             return miss(if (choices.isEmpty()) "lookup" else "applicability")
         }
         val d=sol.target
@@ -407,7 +419,7 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
                 val reference=t.kind[arg.node]=="CALLABLE_REFERENCE_EXPRESSION"
                 val ref=if (reference) callable(scope,arg.node,expectedArg) ?: return miss("reference") else null
                 val hint=if (d.type.variable && d.type==expectedArg.args.lastOrNull()) expected else unknown
-                arg.ty=ref?.type ?: lambda(scope,arg.node,expectedArg,hint)
+                if (arg.ty == unknown) arg.ty=ref?.type ?: lambda(scope,arg.node,expectedArg,hint)
                 if (arg.ty.invalid || !inf.constrain(p.type,ref?.function ?: arg.ty,sol)) return miss("lambda")
             }
             if (arg.lambda) t.inferred[arg.node]=arg.ty
@@ -420,13 +432,18 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
             }
         }
         if (!inf.complete(sol)) return miss("inference")
-        // A throwing lambda may be typed before the other lambda fixes the result.
+        // Finish a postponed lambda only after all arguments have fixed the
+        // result. Preserve the actual block type under the functional type.
         for (i in args.indices) {
             val a = args[i]
-            if (!a.lambda || !a.ty.lambda || a.ty.args.last() != bottom) continue
-            val wanted = d.params[sol.slots[i]].type.sub(sol.vars)
-            if (!wanted.lambda || wanted.args.last() == bottom) continue
-            a.ty = a.ty.copy(args = a.ty.args.dropLast(1) + wanted.args.last())
+            if (!a.lambda || !a.ty.lambda) continue
+            val formal = d.params[sol.slots[i]].type
+            val value = a.ty.args.last()
+            val output = formal.args.last()
+            if (value != bottom && (!output.open || output.variable)) continue
+            val wanted = output.sub(sol.vars)
+            if (wanted == value || wanted.invalid || !inf.assign(value, wanted)) continue
+            a.ty = a.ty.copy(args = a.ty.args.dropLast(1) + wanted)
             t.inferred[a.node] = a.ty
             actual!![i] = a.ty
         }

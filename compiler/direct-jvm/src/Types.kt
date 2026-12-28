@@ -205,13 +205,23 @@ class Index(val parent: Index? = null) {
         if (a.invalid || b.invalid || a.open || b.open) return null
         val shared=LinkedHashSet<Ty>()
         val seen=HashSet<Ty>()
+        var needsProjection = false
         val path = SupertypePath()
         fun walk(type:Ty) {
             if(!seen.add(type)) return
-            if (asParent(b,type.key)?.optional(false)==type.optional(false)) shared.add(type.optional(a.nullable || b.nullable))
-            else path.visit(type) { for (base in parents(type)) walk(base) }
+            val other = asParent(b, type.key)
+            if (other == null) {
+                path.visit(type) { for (base in parents(type)) walk(base) }
+            } else if (other.optional(false) == type.optional(false)) {
+                shared.add(type.optional(a.nullable || b.nullable))
+            } else {
+                // Invariant arguments may require a projected common type.
+                // Walking past this classifier silently loses that constraint.
+                needsProjection = true
+            }
         }
         walk(a)
+        if (needsProjection) return null
         return shared.singleOrNull { candidate -> shared.all { ancestor -> asParent(candidate,ancestor.key)!=null } }
     }
     private val projection = SupertypePath()

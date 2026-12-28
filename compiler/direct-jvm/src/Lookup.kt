@@ -178,6 +178,31 @@ class Lookup(private val index:Index) {
         }
     }
 
+    /** Member extensions have two receivers. The explicit operand satisfies the
+     * extension type. The nearest enclosing instance supplies the dispatch
+     * receiver and its class type arguments. Never pool competing levels. */
+    private fun memberExtensions(scope: Scope, receiver: Ty, name: String, fn: Boolean): List<Candidate> {
+        var current: Scope? = scope
+        while (current != null) {
+            val owner = current.receiver
+            if (owner != null && !owner.invalid && !owner.nullable) {
+                var candidates: ArrayList<Candidate>? = null
+                for (d in index.group(owner.key, name)) {
+                    val ext = d.ext ?: continue
+                    if (d.called != fn || d.restricted && scope.home != d.home) continue
+                    if (receiver.nullable && !ext.nullable && !ext.variable) continue
+                    if (!ext.variable && index.asParent(receiver, ext.key) == null) continue
+                    if (candidates == null) candidates = ArrayList(1)
+                    candidates.add(Candidate(d, dispatch = owner, extension = receiver, viewed = owner))
+                }
+                if (candidates != null) return candidates
+            }
+            if (current.hidesReceiver) break
+            current = current.parent
+        }
+        return emptyList()
+    }
+
     /** Classifier syntax can also name a local function or a member.
      * Each nearer scope must supply an applicable overload to hide it. */
     fun nearerCall(scope: Scope, name: String, applicable: (List<Candidate>) -> Boolean): List<Candidate>? {
@@ -242,6 +267,8 @@ class Lookup(private val index:Index) {
                 val group=members(scope, receiver, name, fn)
                 if (group.isNotEmpty()) return group
             }
+            val extensions = memberExtensions(scope, receiver, name, fn)
+            if (extensions.isNotEmpty()) return extensions
             return imported(scope,name,fn,receiver)
         }
         var cursor:Scope?=scope

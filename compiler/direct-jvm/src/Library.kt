@@ -30,6 +30,23 @@ private fun hiddenSignatures(cls: ClassNode): Set<String> {
  * when needed, with the same classpath precedence as the signature reader. */
 class LibraryBinaries(private val paths: List<String>) {
     private val cache = LinkedHashMap<String,ByteArray>(8,0.75f,true)
+    private val returnOverloads = HashMap<String, Set<String>>()
+
+    // Consult the declaring binary only for ambiguous function-typed calls.
+    // The facade name may differ from the class containing an inline body.
+    fun byLambdaReturn(method: LibraryMethod): Boolean {
+        val owner = method.inlineOwner ?: method.owner
+        val signatures = returnOverloads.getOrPut(owner) {
+            val bytes = read(owner) ?: return false
+            val node = ClassNode()
+            ClassReader(bytes).accept(node, ClassReader.SKIP_DEBUG or ClassReader.SKIP_CODE or ClassReader.SKIP_FRAMES)
+            val annotation = "Lkotlin/OverloadResolutionByLambdaReturnType;"
+            node.methods.filter { m -> m.invisibleAnnotations?.any { it.desc == annotation } == true }
+                .mapTo(HashSet()) { it.name + it.desc }
+        }
+        return method.name + method.descriptor in signatures
+    }
+
     fun read(owner: String): ByteArray? {
         cache[owner]?.let { return it }
         require(owner.split('/').none { it == ".." || it.isEmpty() })
