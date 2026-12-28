@@ -55,7 +55,10 @@ internal fun checkDeclarations(file: FileInfo) {
         val vars = tree.vars(d.node)
         admit(vars.size == d.vars.size && vars.distinctBy { tree.name(it) }.size == vars.size)
         for (variable in vars) {
-            admit(identifiers.matches(tree.name(variable)) && !tree.has(variable, "COLON") && tree.mod(variable).isEmpty()) { "Unsupported type parameter" }
+            val scoped = file.index.sources[d.home]
+            val bound = scoped != null && (scoped.info.params.isNotEmpty() || scoped.info.flavor == "COMPANION_OBJECT") &&
+                tree.raw(tree.child(variable,"TYPE_REFERENCE")) == "Any"
+            admit(identifiers.matches(tree.name(variable)) && (!tree.has(variable, "COLON") || bound) && tree.mod(variable).isEmpty()) { "Unsupported type parameter" }
         }
         for (p in d.params) {
             admit(identifiers.matches(p.name) && !p.type.invalid && tree.has(p.node,"TYPE_REFERENCE"))

@@ -45,10 +45,26 @@ grep -q UnsupportedKotlin negative.log
 test ! -e partial
 echo "PASS rejected input published nothing"
 scoped="$root/testData/scoped"
-"${stock[@]}" -classpath "$stdlib" -d k2-scoped "$scoped/Parameters.kt"
+"${stock[@]}" -classpath "$stdlib" -d k2-scoped "$scoped/Parameters.kt" "$scoped/Generic.kt"
 for invalid in "$scoped"/Invalid*.kt; do
     if "${stock[@]}" -classpath "$stdlib" -d invalid "$invalid" >invalid.log 2>&1; then exit 1; fi
     grep -q 'error:' invalid.log
 done
 "${compiler[@]}" -Werror -classpath "$KOTLIN_CP:frontend.jar" "$root/tests/ResolverCheck.kt" -d resolver-check.jar
-"${vm[@]}" -cp "resolver-check.jar:frontend.jar:$KOTLIN_CP" ResolverCheckKt sources.cp "$scoped/Parameters.kt" "$scoped"/Invalid*.kt
+"${vm[@]}" -cp "resolver-check.jar:frontend.jar:$KOTLIN_CP" ResolverCheckKt sources.cp "$scoped/Parameters.kt" "$scoped/Generic.kt" "$scoped"/Invalid*.kt
+compare generic "$scoped/Generic.kt"
+binary="$data/binary"
+"${stock[@]}" -classpath "$stdlib" -d dependency "$binary/DefaultLibrary.kt"
+printf '%s:%s' "$out/dependency" "$stdlib" > sources.cp
+compare window "$binary/Window.kt"
+compare defaults "$binary/Defaults.kt"
+classpath() {
+    printf '%s' "$1-generic:$1-window:$1-defaults:dependency:$stdlib"
+}
+for producer in k2 direct; do
+    "${stock[@]}" -classpath "$(classpath "$producer")" -d "consumer-$producer" "$root/tests/Consumer.kt"
+    for runtime in k2 direct; do
+        "${vm[@]}" -Xverify:all -cp "consumer-$producer:$(classpath "$runtime")" ConsumerKt
+    done
+done
+diff -qr consumer-k2 consumer-direct

@@ -27,7 +27,7 @@ internal class FileMetadata {
         return result.build()
     }
 
-    fun add(d: Def, descriptor: String) {
+    fun add(d: Def, descriptor: String, binary: String) {
         val variables = d.vars.keys.toList()
         val function = ProtoBuf.Function.newBuilder()
         function.name = strings.getStringIndex(d.name)
@@ -47,7 +47,11 @@ internal class FileMetadata {
             v.type = type(p.type, variables)
             function.addValueParameter(v)
         }
-        if (d.type.variable || d.params.any { it.type.variable }) {
+        if (binary != d.name) {
+            val signature = JvmProtoBuf.JvmMethodSignature.newBuilder().setName(strings.getStringIndex(binary))
+                .setDesc(strings.getStringIndex(descriptor)).build()
+            function.setExtension(JvmProtoBuf.methodSignature,signature)
+        } else if (d.type.variable || d.params.any { it.type.variable }) {
             val signature = JvmProtoBuf.JvmMethodSignature.newBuilder().setDesc(strings.getStringIndex(descriptor))
             function.setExtension(JvmProtoBuf.methodSignature, signature.build())
         }

@@ -9,7 +9,8 @@ fun main(args: Array<String>) {
         return Session(Module(listOf(tree), library)).apply { analyze() }
     }
 
-    val valid = analyze(args[1])
+    val valid = Session(Module(listOf(readTree(args[1], parser), readTree(args[2], parser)), library))
+    valid.analyze()
     check(valid.issues.isEmpty()) { valid.issues }
     check(valid.bodies.size == 7 && valid.bodies.all { it.checked })
     check(valid.bodies.single { it.d.name == "shadow" }.result == intType)
@@ -17,7 +18,7 @@ fun main(args: Array<String>) {
     val put = valid.bodies.single { it.d.name == "put" }.d
     val nested = valid.sites.single { it.def.kind == "C" && it.def.name == "Row" && it.t.begin[it.at] in put.start until put.finish }
     check(nested.type.args == put.vars.keys.toList())
-    for (invalid in args.drop(2)) {
+    for (invalid in args.drop(3)) {
         val rejected = analyze(invalid)
         check(rejected.issues.isNotEmpty() || rejected.bodies.any { !it.checked }) { invalid }
     }

@@ -5,7 +5,7 @@ import org.jetbrains.org.objectweb.asm.Opcodes.*
 
 private val literalParts = setOf("OPEN_QUOTE","CLOSING_QUOTE","LITERAL_STRING_TEMPLATE_ENTRY")
 private val classTokens = setOf("MODIFIER_LIST","class","object","IDENTIFIER","CLASS_BODY")
-private val reservedNames = setOf("equals","hashCode","wait","notify","notifyAll","getClass","clone","finalize")
+internal val reservedNames = setOf("equals","hashCode","wait","notify","notifyAll","getClass","clone","finalize")
 
 /** Final singletons and String-backed value classes. Each source declaration
  * drives both the class writer and the Kotlin metadata in the same order. */
