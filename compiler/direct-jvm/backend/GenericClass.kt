@@ -9,15 +9,6 @@ import org.jetbrains.org.objectweb.asm.Opcodes.*
 internal const val NULLABLE = "Lorg/jetbrains/annotations/Nullable;"
 internal fun Ty.nullability() = if (nullable) NULLABLE else NOT_NULL
 
-internal fun genericSignature(type: Ty): String {
-    if (type.variable) return "T${type.key};"
-    if (type.args.isEmpty()) return jvmType(type)
-    return type.args.joinToString("", "L${type.key.binary()}<",">;",transform=::genericSignature)
-}
-
-private fun List<Ty>.signaturePrefix(): String =
-    if (isEmpty()) "" else joinToString("", "<", ">") { "${it.key}:$OBJECT" }
-
 /** Immutable generic classes with explicit non-null upper bounds.
  * The fields and methods share the same type slots as constructor inference. */
 internal class GenericClass(

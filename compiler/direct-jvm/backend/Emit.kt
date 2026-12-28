@@ -1,5 +1,4 @@
 import java.io.File
-import org.jetbrains.kotlin.codegen.state.md5base64
 import org.jetbrains.kotlin.load.java.JvmAbi
 import org.jetbrains.org.objectweb.asm.ClassWriter
 import org.jetbrains.org.objectweb.asm.Label
@@ -7,59 +6,6 @@ import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes.*
 
 internal val identifiers = Regex("(?!_+$)[A-Za-z_][A-Za-z0-9_]*")
-
-private fun internalName(t: Ty): String {
-    admit(!t.invalid && !t.variable && !t.platform && !t.enhanced)
-    admit(!t.key.startsWith("kotlin/") && '/' in t.key)
-    return t.key.replace('.', '$')
-}
-internal fun jvmType(t: Ty): String = when {
-    t.variable || t.key == anyType.key -> OBJECT
-    t == longType -> "J"
-    t.key == "kotlin/String" -> "Ljava/lang/String;"
-    t == intType -> "I"
-    t == bool -> "Z"
-    t.key == "kotlin/Char" && !t.nullable -> "C"
-    else -> "L${internalName(t)};"
-}
-private val longType = Ty("kotlin/Long")
-private fun Index.unboxes(t: Ty): Boolean {
-    val field = get(t.key)?.underlying ?: return false
-    admit(field == stringType && t.args.isEmpty())
-    return true
-}
-
-private fun Index.storage(t: Ty) = if (unboxes(t)) STRING else jvmType(t)
-
-internal fun Def.descriptor(index: Index? = null): String {
-    fun desc(t: Ty) = index?.storage(t) ?: jvmType(t)
-    return params.joinToString("", "("+ext?.let(::desc).orEmpty(), ")") { desc(it.type) } + desc(type)
-}
-
-private class MethodEntry(val name: String, val descriptor: String)
-
-private fun Def.entry(index: Index): MethodEntry {
-    val desc = descriptor(index)
-    return MethodEntry(binaryName(index),desc)
-}
-
-private fun Def.binaryName(index: Index): String {
-    if (params.none { index.unboxes(it.type) }) return name
-    admit(ext == null && vars.isEmpty() && params.none { index.unboxes(it.type) && it.type.nullable })
-    val input = params.joinToString("") {
-        if (index.unboxes(it.type)) "L"+it.type.key.replace('/','.')+";" else "_"
-    }
-    return name+"-"+md5base64(input)
-}
-private fun Def.signature(): String? {
-    if (vars.isEmpty() && type.args.isEmpty() && params.all { it.type.args.isEmpty() }) return null
-    admit(ext == null)
-    admit(vars.all { it.value == anyType.optional() && identifiers.matches(it.key.key) })
-    fun signature(t: Ty) = if (t.variable) "T${t.key};" else classSignature(t)
-    val prefix = if (vars.isEmpty()) "" else vars.keys.joinToString("", "<", ">") { "$it:Ljava/lang/Object;" }
-    return prefix +
-        params.joinToString("", "(", ")") { signature(it.type) } + signature(type)
-}
 
 private fun literal(t: Tree,node: Int): String {
     admit(t.kind[node]=="STRING_TEMPLATE")

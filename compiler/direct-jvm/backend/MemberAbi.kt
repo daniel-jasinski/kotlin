@@ -1,5 +1,3 @@
-import org.jetbrains.kotlin.codegen.state.md5base64
-import org.jetbrains.kotlin.load.java.JvmAbi
 import org.jetbrains.org.objectweb.asm.*
 import org.jetbrains.org.objectweb.asm.Opcodes.*
 
@@ -83,15 +81,6 @@ internal class MemberAbi(private val index: Index) {
     }
     fun box(m: MethodVisitor, t: Ty) {
         if (value(t)) m.visitMethodInsn(INVOKESTATIC,owner(t),"box-impl","($STRING)L${owner(t)};",false)
-    }
-    fun member(d: Def): String {
-        val base = if (d.kind == "V") JvmAbi.getterName(d.name) else d.name
-        if (value(Ty(d.home))) return "$base-impl"
-        if (!value(d.type)) return base
-        // New Kotlin mangling uses a placeholder for every non-value argument.
-        admit(d.ext == null && d.params.all { it.type == stringType })
-        val signature = "_".repeat(d.params.size) + ":L" + d.type.key.replace('/','.') + ";"
-        return base + "-" + md5base64(signature)
     }
 }
 
