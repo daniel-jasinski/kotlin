@@ -77,3 +77,18 @@ and `output_` fields per sample before computing the median. Keep
 thread. Startup, classpath preparation, comparison and storage durability
 are outside the measurement. Set `DIRECT_BUILD_DIR` to an absolute path
 with room for 576 published copies. Each run uses a new subdirectory.
+
+## Upstream comparison
+
+Run `bash audit.sh` from this directory to check the current checkout's
+single-file JVM box sources against K2 using the standard library only.
+The audit excludes files without a box entry point and those with module,
+file, language, API version, backend selection or JVM target directives.
+It reports exact outputs, mismatches and declines at each stage. It never
+runs the test programs. The upstream test runner remains necessary for
+runtime behavior and directives.
+
+A failure to compile an accepted file with K2, a changed file set, or any
+byte difference fails the audit. An empty set of matches also fails.
+Compare the number of declines between runs. A green audit only verifies
+the admitted subset and cannot by itself qualify the compiler for builds.

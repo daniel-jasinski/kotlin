@@ -2,7 +2,7 @@
 set -euo pipefail
 source "$(dirname "$0")/build.sh"
 printf '%s' "$stdlib" > sources.cp
-stock=("${compiler[@]}" -Xcompanion-blocks-and-extensions -Xcollection-literals -jvm-default=no-compatibility -Xlambdas=indy -Xno-param-assertions -Xno-receiver-assertions -Xno-call-assertions)
+stock=("${compiler[@]}" "${stockFlags[@]}")
 direct=("${vm[@]}" -cp "backend.jar:frontend.jar:$KOTLIN_CP" CompilerKt)
 compare() {
     local module=$1
