@@ -33,8 +33,9 @@ internal class MethodBody(
 ) {
     private val t = file.t
     private val index = file.index
-    private val base = if (def.ext == null && instance == null) 0 else 1
-    private val frame = JvmFrame(def.params, base, index, sites)
+    private val receiver = def.ext?.let(index::kind)
+    private val firstSlot = receiver?.width ?: if (instance == null) 0 else 1
+    private val frame = JvmFrame(def.params, firstSlot, index, sites)
     private class Local(val slot: Int, val name: String, val type: Ty, val start: Label)
     private val locals = LinkedHashMap<Int, Local>()
 
@@ -54,11 +55,11 @@ internal class MethodBody(
         }
         annotation(def.type)?.let { method.visitAnnotation(it,false).visitEnd() }
         def.ext?.let {
-            admit(!it.open && def.vars.isEmpty() && jvmType(it).startsWith("L"))
+            admit(instance == null && !it.open && def.vars.isEmpty())
             annotation(it)?.let { a -> method.visitParameterAnnotation(0,a,false).visitEnd() }
         }
         def.params.forEachIndexed { i,p ->
-            annotation(p.type)?.let { method.visitParameterAnnotation(if (instance == null) base+i else i,it,false).visitEnd() }
+            annotation(p.type)?.let { method.visitParameterAnnotation(if (receiver == null) i else i + 1,it,false).visitEnd() }
         }
         method.visitCode()
         val start = if (t.kind[def.body]=="BLOCK") Label().also(method::visitLabel) else position(def.body)
@@ -325,7 +326,7 @@ internal class MethodBody(
             "WHEN" -> stringWhen(n)
             "THIS_EXPRESSION" -> {
                 admit(t.raw(n)=="this" && def.ext==type)
-                method.visitVarInsn(ALOAD,0)
+                method.visitVarInsn(admitNotNull(receiver).load,0)
                 type
             }
             "IS_EXPRESSION" -> {
@@ -529,15 +530,16 @@ internal class MethodBody(
         admit(site.dispatch == null && site.extension == receiver)
         val origin = target.tree
         if (origin != null) {
-            admit(receiver == null && target.params.size == args.size)
+            admit(receiver == target.ext && target.params.size == args.size)
             val call = if (target.kind == "C") {
                 admit(site.type.key==target.home && origin.kind[target.node]=="PRIMARY_CONSTRUCTOR")
                 val marker = target.restricted && def.home != target.home
                 if (marker) admit(def.home == target.home+".Companion")
                 JvmCall.plan(site,args,INVOKESPECIAL,internalName(site.type),"<init>",constructorDescriptor(target.params),marker)
             } else {
+                admit(target.kind == "F" && target.home.endsWith('/'))
                 val entry = target.entry(index)
-                JvmCall.plan(site,args,INVOKESTATIC,owners.getValue(origin),entry.name,entry.descriptor)
+                JvmCall.plan(site,args,INVOKESTATIC,admitNotNull(owners[origin]),entry.name,entry.descriptor)
             }
             call.emit(method, frame) { node, formal ->
                 val actual = emit(node)

@@ -35,7 +35,7 @@ binary="$data/binary"
 printf '%s:%s' "$out/dependency" "$stdlib" > sources.cp
 compare window "$binary/Window.kt"
 compare defaults "$binary/Defaults.kt"
-compare order "$data/Ordered.kt" "$binary/Evaluation.kt"
+compare order "$data/Ordered.kt" "$data/Extensions.kt" "$binary/Evaluation.kt"
 classpath() {
     printf '%s' "$1-generic:$1-order:$1-casts:$1-window:$1-defaults:dependency:$stdlib"
 }

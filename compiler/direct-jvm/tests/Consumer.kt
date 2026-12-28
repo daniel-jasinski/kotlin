@@ -8,6 +8,9 @@ fun main() {
     check(effects(1, 2) == 12 && traceAndClear() == "21")
     check(nested(1, 2, 3) == 123 && traceAndClear() == "321")
     val large = 1L shl 43
+    check(large.receiver() == large && 27.integerReceiver() == 27)
+    check(large.afterReceiverText("next") == "next" && stringExtension("s") == "s")
+    check(extensions(3L, large, "next") == large && 3L.reverseArguments(large, 2L) == large)
     check(reversed(large, 2L) == large && reversedInt(7, 42) == 7)
     check(reads(large, 2L) == large && mixed(large, 2L) == large && swap(large, 2L) == large)
     check(three(1L, 2L, large) == large && reverseThree(1L, 2L, large) == large)
