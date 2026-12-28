@@ -692,6 +692,14 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
                 val ty=eval(scope,t.last(n),expected,if (safe) obj.optional(false) else obj)
                 if (safe && obj.nullable) ty.optional() else ty
             }
+            "BINARY_WITH_TYPE" -> {
+                val value = eval(scope,n+1)
+                val target = file.type(t.last(n),root.home,variables)
+                val op = t.raw(t.child(n,"OPERATION_REFERENCE"))
+                if (value.invalid || target.invalid || target.open || target.args.isNotEmpty() ||
+                    target.platform || target.enhanced || op !in setOf("as","as?")) return miss("unsupported cast")
+                if (op == "as?") target.optional() else target
+            }
             "BINARY_EXPRESSION","IS_EXPRESSION" -> binary(scope,n,expected)
             "PREFIX_EXPRESSION" -> {
                 val op=t.child(n,"OPERATION_REFERENCE")

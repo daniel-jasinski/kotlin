@@ -1,8 +1,15 @@
+import sample.cast.*
 import sample.client.*
 import sample.dependency.*
 import sample.scoped.*
 
 fun main() {
+    val ready = Packet(2)
+    check(packet(ready) === ready && packet("x") == null && packet(null) == null)
+    check(label(ready) == null && label("x") == "x")
+    check(forcePacket(ready) === ready && assertPacket(ready) === ready && nullablePacket(null) == null)
+    check(runCatching { force(null) }.exceptionOrNull() is NullPointerException)
+    check(runCatching { forcePacket("x") }.exceptionOrNull() is ClassCastException)
     val key = Key("k")
     val original = Bucket(key)
     val second = original.increment()

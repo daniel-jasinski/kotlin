@@ -53,13 +53,14 @@ done
 "${compiler[@]}" -Werror -classpath "$KOTLIN_CP:frontend.jar" "$root/tests/ResolverCheck.kt" -d resolver-check.jar
 "${vm[@]}" -cp "resolver-check.jar:frontend.jar:$KOTLIN_CP" ResolverCheckKt sources.cp "$scoped/Parameters.kt" "$scoped/Generic.kt" "$scoped"/Invalid*.kt
 compare generic "$scoped/Generic.kt"
+compare casts "$data/Casts.kt"
 binary="$data/binary"
 "${stock[@]}" -classpath "$stdlib" -d dependency "$binary/DefaultLibrary.kt"
 printf '%s:%s' "$out/dependency" "$stdlib" > sources.cp
 compare window "$binary/Window.kt"
 compare defaults "$binary/Defaults.kt"
 classpath() {
-    printf '%s' "$1-generic:$1-window:$1-defaults:dependency:$stdlib"
+    printf '%s' "$1-generic:$1-casts:$1-window:$1-defaults:dependency:$stdlib"
 }
 for producer in k2 direct; do
     "${stock[@]}" -classpath "$(classpath "$producer")" -d "consumer-$producer" "$root/tests/Consumer.kt"

@@ -386,6 +386,7 @@ internal class MethodBody(
                 type
             }
             "NULL" -> { method.visitInsn(ACONST_NULL); bottom.optional() }
+            "BINARY_WITH_TYPE" -> cast(n,type)
             "WHEN" -> stringWhen(n)
             "THIS_EXPRESSION" -> {
                 admit(t.raw(n)=="this" && def.ext==type)
@@ -526,6 +527,45 @@ internal class MethodBody(
         }
         admit(value == type) { "Type mismatch at ${t.begin[n]} $value != $type" }
         return value
+    }
+
+    private fun cast(n: Int, result: Ty): Ty {
+        val operand = n+1
+        val safe = t.raw(t.child(n,"OPERATION_REFERENCE")) == "as?"
+        val target = file.type(t.last(n),def.home,def.vars.keys)
+        admit(target.args.isEmpty() && !target.invalid && !target.open && !index.unboxes(target))
+        admit(result == if (safe) target.optional() else target)
+        // K2 reloads a stable local after the test. An expression with effects
+        // requires its own temporary, even if the two reads have equal types.
+        admit(t.kind[operand] == "REFERENCE_EXPRESSION" && binding(operand).def.local)
+        val input = emit(operand)
+        admit(input.key == anyType.key && input.args.isEmpty())
+        val owner = if (target.key == stringType.key) "java/lang/String" else {
+            admit(index.sources[target.key]?.info?.flavor == "CLASS")
+            internalName(target)
+        }
+        if (safe) {
+            admit(!target.nullable)
+            val failed = Label()
+            val done = Label()
+            method.visitTypeInsn(INSTANCEOF,owner)
+            method.visitJumpInsn(IFEQ,failed)
+            emit(operand)
+            method.visitTypeInsn(CHECKCAST,owner)
+            method.visitJumpInsn(GOTO,done)
+            method.visitLabel(failed)
+            method.visitInsn(ACONST_NULL)
+            method.visitLabel(done)
+        } else {
+            if (!target.nullable) {
+                val name = target.key.replace('/','.')
+                method.visitLdcInsn("null cannot be cast to non-null type $name")
+                method.visitMethodInsn(INVOKESTATIC,"kotlin/jvm/internal/Intrinsics","checkNotNull","($OBJECT$STRING)V",false)
+                emit(operand)
+            }
+            method.visitTypeInsn(CHECKCAST,owner)
+        }
+        return result
     }
 
     private fun property(receiver: Ty, site: Site) {
