@@ -169,6 +169,9 @@ class Lookup(private val index:Index) {
         return index.get(obj.key.drop(1)+"."+name)
     }
     private fun members(scope: Scope, type: Ty, name: String, fn: Boolean): List<Candidate> {
+        if (fn && (name == "inc" || name == "dec") && (type == intType || type == Ty("kotlin/Long"))) {
+            return listOf(Candidate(Def(type.key, name, "F", type), type, viewed = type))
+        }
         val group = direct(type, name, fn)
         if (group.none { it.d.restricted }) return group
         return group.filter { c ->

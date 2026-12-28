@@ -528,6 +528,21 @@ internal class MethodBody(
         val site = binding(n+1)
         val target = site.def
         val args = t.nodes(t.child(n,"VALUE_ARGUMENT_LIST"), "VALUE_ARGUMENT")
+        if (site.dispatch != null && (receiver == intType || receiver == longType) &&
+            (target.name == "inc" || target.name == "dec")) {
+            admit(site.dispatch == receiver && target.home == receiver.key && target.tree == null)
+            admit(site.type == receiver && site.extension == null && args.isEmpty() && target.params.isEmpty())
+            emit(admitNotNull(receiverNode))
+            val increment = target.name == "inc"
+            if (receiver == longType) {
+                if (increment) method.visitInsn(LCONST_1) else method.visitLdcInsn(-1L)
+                method.visitInsn(LADD)
+            } else {
+                method.visitInsn(if (increment) ICONST_1 else ICONST_M1)
+                method.visitInsn(IADD)
+            }
+            return site.type
+        }
         admit(site.dispatch == null && site.extension == receiver)
         val origin = target.tree
         if (origin != null) {

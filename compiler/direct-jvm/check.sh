@@ -36,8 +36,14 @@ printf '%s:%s' "$out/dependency" "$stdlib" > sources.cp
 compare window "$binary/Window.kt"
 compare defaults "$binary/Defaults.kt"
 compare order "$data/Ordered.kt" "$data/Extensions.kt" "$binary/Evaluation.kt"
+compare builtins "$data/Builtins.kt"
+"${stock[@]}" -classpath "$(cat sources.cp)" -d k2-shadowed "$data/Shadowed.kt"
+if "${direct[@]}" sources.cp shadowed direct-shadowed "$data/Shadowed.kt" >shadowed.log 2>&1; then exit 1; fi
+grep -q 'competing built-in member' shadowed.log
+test ! -e direct-shadowed
+echo "PASS declined an unresolved built-in before selecting a shadowed extension"
 classpath() {
-    printf '%s' "$1-generic:$1-order:$1-casts:$1-window:$1-defaults:dependency:$stdlib"
+    printf '%s' "$1-generic:$1-order:$1-builtins:$1-casts:$1-window:$1-defaults:dependency:$stdlib"
 }
 for producer in k2 direct; do
     "${stock[@]}" -classpath "$(classpath "$producer")" -d "consumer-$producer" "$root/tests/Consumer.kt"

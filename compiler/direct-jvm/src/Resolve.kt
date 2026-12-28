@@ -398,6 +398,9 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
             return miss(if (choices.isEmpty()) "lookup" else "applicability")
         }
         val d=sol.target
+        val extension = sol.choice.extension
+        if (extension != null && extension.key.startsWith(ROOT) && d.kind == "F" &&
+            BuiltinMembers.competes(extension, d.name, args.size)) return miss("competing built-in member")
         if (sol.choice.extension?.key?.startsWith("java/")==true) return miss("unindexed Java members")
         if (d===root && sol.choice.extension!=null && sol.choice.extension.key!=d.ext?.key) return miss("narrowed recursive extension")
         if (d.kind=="V" && d.home.endsWith('/') && d.ext==null && !root.home.endsWith('/') && index.get(root.home)?.parents?.isNotEmpty()==true) return miss("incomplete inherited property scope")

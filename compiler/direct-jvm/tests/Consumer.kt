@@ -11,6 +11,8 @@ fun main() {
     check(stableReceiver(1, 2, 3) == 123 && traceAndClear() == "32")
     check(onlyReceiver(1, 2, 3) == 123 && traceAndClear() == "1")
     val large = 1L shl 43
+    check(increment(1L) == 2L && decrement(5) == 4)
+    check(increment(Long.MAX_VALUE) == Long.MIN_VALUE && decrement(Int.MIN_VALUE) == Int.MAX_VALUE)
     check(large.receiver() == large && 27.integerReceiver() == 27)
     check(large.afterReceiverText("next") == "next" && stringExtension("s") == "s")
     check(extensions(3L, large, "next") == large && 3L.reverseArguments(large, 2L) == large)
