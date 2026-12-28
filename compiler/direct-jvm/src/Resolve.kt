@@ -507,13 +507,13 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
         if (key=="&&" || key=="||") {
             val right=narrow(scope,lhs,key=="&&")
             branch(right,lhs,key=="&&")
-            eval(right,rhs,bool)
+            val other = eval(right,rhs,bool)
+            if (left != bool || other != bool && other != bottom) invalidate()
             return bool
         }
         val arg=argument(scope,rhs)
         if (key in listOf("==","!=","===","!==")) return bool
-        if (key=="?:" && left.open) return miss("intersection refinement")
-        if (key=="?:") return if (!left.invalid && (arg.ty==bottom || arg.ty==left.optional(false))) left.optional(false) else miss("elvis")
+        if (key=="?:") return elvis(scope,lhs,left,arg.ty,expected)
         if (key == "<" || key == ">" || key == "<=" || key == ">=") {
             val candidates = lookup.candidates(scope,"compareTo",true,left).filter {
                 it.d.type == intType && (it.d.operator || it.d.home in primitiveKeys)

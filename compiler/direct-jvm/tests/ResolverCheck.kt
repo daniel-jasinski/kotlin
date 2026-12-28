@@ -18,7 +18,13 @@ fun main(args: Array<String>) {
     val put = valid.bodies.single { it.d.name == "put" }.d
     val nested = valid.sites.single { it.def.kind == "C" && it.def.name == "Row" && it.t.begin[it.at] in put.start until put.finish }
     check(nested.type.args == put.vars.keys.toList())
-    for (invalid in args.drop(3)) {
+    val flow = analyze(args[3])
+    check(flow.issues.isEmpty() && flow.bodies.all { it.checked }) { flow.issues }
+    check(flow.bodies.associate { it.d.name to it.result } == mapOf(
+        "reverseGuard" to intType, "elvisExit" to intType, "grouped" to intType,
+        "optional" to stringType.optional(), "choose" to stringType.optional(), "fallback" to stringType.optional(),
+    ))
+    for (invalid in args.drop(4)) {
         val rejected = analyze(invalid)
         check(rejected.issues.isNotEmpty() || rejected.bodies.any { !it.checked }) { invalid }
     }

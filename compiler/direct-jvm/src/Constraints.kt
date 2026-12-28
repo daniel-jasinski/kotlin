@@ -78,7 +78,8 @@ class Inference(private val index: Index, private val callerBounds: Map<Ty, Ty> 
         return index.get(formal.key)?.direction(i) ?: Variance.INVARIANT
     }
 
-    private fun join(a: Ty, b: Ty): Ty? {
+    internal fun join(a: Ty, b: Ty): Ty? {
+        if (a.invalid || b.invalid) return null
         if (a == b) return a
         if (a.key == bottom.key) return b.optional(a.nullable || b.nullable)
         if (b.key == bottom.key) return a.optional(a.nullable || b.nullable)

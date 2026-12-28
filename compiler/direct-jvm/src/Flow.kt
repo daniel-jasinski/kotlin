@@ -1,30 +1,66 @@
 // A refinement belongs to a branch scope. Only facts from a surviving
 // path can be reused after a conditional exit. No second tree is built.
-internal fun BodyChecker.branch(scope:Scope,condition:Int,truth:Boolean) {
-    if (condition<0) return
-    val op=t.child(condition,"OPERATION_REFERENCE")
-    if (op<0) return
-    val logical=t.raw(op)
-    if (logical=="||" && !truth || logical=="&&" && truth) {
-        branch(scope,condition+1,truth)
-        branch(scope,t.last(condition),truth)
+private fun BodyChecker.stable(scope: Scope, node: Int): Def? {
+    if (node < 0 || t.kind[node] != "REFERENCE_EXPRESSION") return null
+    val local = scope.local(t.raw(node).trim('`')) ?: return null
+    return local.takeUnless { t.has(it.node, "var") }
+}
+
+private fun BodyChecker.nonNull(scope: Scope, node: Int) {
+    val local = stable(scope, node) ?: return
+    val current = scope.refined(local)
+    scope.refine(local, if (current.variable) unknown else current.optional(false))
+}
+
+internal fun BodyChecker.branch(scope: Scope, condition: Int, truth: Boolean) {
+    if (condition < 0) return
+    if (t.kind[condition] == "PARENTHESIZED") {
+        branch(scope, condition + 2, truth)
         return
     }
-    if (t.kind[condition+1]!="REFERENCE_EXPRESSION") return
-    val d=scope.local(t.raw(condition+1)) ?: return
-    if (t.has(d.node,"var")) return
-    val rhs=t.last(condition)
-    val key=t.raw(op)
-    if (d.type.variable && (key=="is" || key=="!is" || t.kind[rhs]=="NULL")) {
-        scope.refine(d, unknown)
-        return
-    }
-    if (t.kind[rhs]=="NULL" && (key=="!=" && truth || key=="==" && !truth)) scope.refine(d, d.type.optional(false))
-    if (key=="is" && truth || key=="!is" && !truth) {
-        val proposed=file.type(rhs,root.home,variables)
-        scope.refine(d, if (inf.assign(proposed,d.type)) proposed else unknown)
+    val op = t.child(condition, "OPERATION_REFERENCE")
+    if (op < 0) return
+    val left = condition + 1
+    val right = t.last(condition)
+    when (t.raw(op)) {
+        "||", "&&" -> {
+            // Both facts hold on the true edge of && and the false edge of ||.
+            if ((t.raw(op) == "&&") == truth) {
+                branch(scope, left, truth)
+                branch(scope, right, truth)
+            }
+        }
+        "==", "!=", "===", "!==" -> {
+            if (t.raw(op).startsWith('!') != truth) return
+            if (t.kind[right] == "NULL") nonNull(scope, left)
+            if (t.kind[left] == "NULL") nonNull(scope, right)
+        }
+        "is", "!is" -> {
+            val local = stable(scope, left) ?: return
+            if (local.type.variable) {
+                scope.refine(local, unknown)
+                return
+            }
+            if ((t.raw(op) == "is") != truth) return
+            val proposed = file.type(right, root.home, variables)
+            scope.refine(local, if (inf.assign(proposed, local.type)) proposed else unknown)
+        }
     }
 }
+
+internal fun BodyChecker.elvis(scope: Scope, lhs: Int, left: Ty, right: Ty, expected: Ty): Ty {
+    if (left.open) return miss("intersection refinement")
+    if (left.invalid || right.invalid) return miss("elvis")
+    if (right == bottom) nonNull(scope, lhs)
+    val live = left.optional(false)
+    if (inf.assign(right, live)) return live
+    if (inf.assign(live, right)) return right
+    // A contextual common supertype can select the result when the two
+    // live operands are unrelated. A nullable target alone cannot add null.
+    if (inf.assign(live, expected) && inf.assign(right, expected)) return expected.optional(right.nullable)
+    return inf.join(live, right) ?: miss("elvis")
+}
+
 internal fun BodyChecker.narrow(scope:Scope,test:Int,truth:Boolean):Scope {
     if (test<0 || t.kind[test+1]!="THIS_EXPRESSION") return scope.nest()
     val key=t.raw(t.child(test,"OPERATION_REFERENCE"))
@@ -72,7 +108,7 @@ internal fun BodyChecker.condition(scope:Scope,n:Int,expected:Ty):Ty {
     if (inf.assign(left,expected) && inf.assign(right,expected)) return expected
     if (left==right) return left
     if (other<0) return unit
-    return miss("branch join")
+    return inf.join(left, right) ?: miss("branch join")
 }
 internal fun BodyChecker.localProperty(scope: Scope, node: Int): Def {
     val d = file.declare(node, scope.home, true)
@@ -140,6 +176,6 @@ internal fun BodyChecker.cases(scope:Scope,n:Int,expected:Ty):Ty {
         live.isEmpty() -> bottom
         live.all { inf.assign(it,expected) } -> expected
         live.all { it==live.first() } -> live.first()
-        else -> miss("when join")
+        else -> live.reduce { a,b -> inf.join(a,b) ?: return miss("when join") }
     }
 }
