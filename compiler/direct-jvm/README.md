@@ -26,3 +26,53 @@ worker, compares every output byte, and checks rejection leaves no files.
 The target uses JVM 25 and disables parameter, receiver and call assertions.
 The experimental companion block and collection literal flags match the
 metadata pre-release bit produced by the worker. These checks cover only the included fixtures.
+
+## Extending the compiler
+
+* Start with a positive Kotlin fixture and a nearby example K2 rejects.
+  Capture symbol identity, inferred type and argument mapping in the
+  resolver checks before teaching the backend to emit the construct.
+* Resolve source type parameters by their declaring tree, node and ordinal
+  (`TypeSlot`). Keep type bounds and substitutions in the resolver. A
+  method type parameter can shadow one from its class.
+* `JvmCompiler.compile` creates a new session per invocation. `Bindings`
+  holds the resolved sites for that session. Do not retain source nodes
+  in the dependency index or infer a JVM descriptor from a call's result.
+* Keep argument order, invocation opcode and default masks in `JvmCall`.
+  Both expression emitters use this plan. A named argument that changes
+  evaluation order needs temporary locals before it can be accepted.
+  The cast emitter similarly reloads only stable locals.
+* Use `UnsupportedKotlin` for shapes without a verified lowering. Keep
+  compiler defects visible. Compare class files and module metadata, then
+  compile consumers against each implementation and link each consumer
+  with both outputs. A resolver match alone cannot detect an incorrect
+  value-class bridge or default method descriptor.
+
+## Whole-module benchmark
+
+Use the same JDK and dependencies as the local check. Supply absolute
+paths to a file containing the ordered dependency classpath, an independent
+K2 output directory and a directory containing only the module's Kotlin
+sources. The classpath must exclude all outputs of the target module.
+Choose the same module name, flags and source ordering as the reference.
+
+```bash
+bash benchmark.sh /path/to/classpath.txt my_module /path/to/k2-output /path/to/sources > samples.csv
+```
+
+Set `DIRECT_SMOKE=1` for one correctness check. For measurements the
+worker processes 24 warmup groups (negative rounds) and 12 measured
+groups of 16 compilations. Optionally set `CPU` to a Linux logical CPU
+on a core with two consecutively numbered siblings. This pins the JVM
+and waits before each measured group for one-minute load below 16,
+ten-second CPU pressure below 5% and at least 80% idle time on the
+other sibling. These thresholds describe the development machine.
+
+Every sample reads fresh sources and publishes a new output directory.
+Use only a successful run. Each row is written after comparing all output
+bytes and a deterministic in-memory JAR against K2. Add the compilation
+and `output_` fields per sample before computing the median. Keep
+`jar_` fields separate. CPU and allocated bytes belong to the current
+thread. Startup, classpath preparation, comparison and storage durability
+are outside the measurement. Set `DIRECT_BUILD_DIR` to an absolute path
+with room for 576 published copies. Each run uses a new subdirectory.
