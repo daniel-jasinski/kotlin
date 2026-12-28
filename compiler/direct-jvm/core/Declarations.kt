@@ -506,6 +506,9 @@ internal object Constants {
         else -> null
     }
 
+    /** Arithmetic on unsigned numbers is left to run time. */
+    private fun isUnsigned(t: Type) = (if (t is LitType) t.default() else t).classType?.symbol?.id in unsignedIntegers
+
     private fun kind(t: Type): CompileTimeType? = when (t.classType?.takeIf { !it.nullable }?.symbol?.id) {
         "kotlin/Int" -> CompileTimeType.INT
         "kotlin/Long" -> CompileTimeType.LONG
@@ -542,7 +545,7 @@ internal object Constants {
     }
 
     fun value(e: Expr): Any? = when (e) {
-        is Const -> e.value?.let { v -> if (e.type is LitType) v else coerce(v, e.type) ?: v }
+        is Const -> e.value?.takeIf { !isUnsigned(e.type) }?.let { v -> if (e.type is LitType) v else coerce(v, e.type) ?: v }
         is GetProp -> if (e.prop.isConst) e.prop.constantValue() else null
         is Concat -> {
             val parts = e.parts.map { value(it) }

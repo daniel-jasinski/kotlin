@@ -11,7 +11,7 @@ class Checks(private val module: Module) {
 
     private val functionModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_OPERATOR, KW_INFIX, KW_INLINE, KW_TAILREC)
     private val propertyModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_CONST, KW_LATEINIT)
-    private val classModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_SEALED, KW_DATA, KW_INNER, KW_ENUM, KW_FUN, KW_COMPANION)
+    private val classModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_SEALED, KW_DATA, KW_INNER, KW_ENUM, KW_FUN, KW_COMPANION, KW_VALUE)
     private val visibilities = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC)
     private val inheritance = setOf(KW_FINAL, KW_OPEN, KW_ABSTRACT, KW_SEALED)
 
@@ -66,11 +66,33 @@ class Checks(private val module: Module) {
         }
         inconsistentSupertypes(c)
         variance(c)
+        valueClass(c, m)
         if (c.functional) single(c) ?: decline("functional interface without one method")
         if (c.functional && (c.allProperties("functionDelegate").isNotEmpty() || c.allFunctions("getFunctionDelegate").isNotEmpty())) decline("functional interface member name")
         val names = HashSet<String>()
         for (k in c.nestedList) if (!names.add(k.name)) decline("redeclaration")
         for (e in c.entries) if (!names.add(e.name)) decline("redeclaration")
+    }
+
+    private fun valueClass(c: SourceClass, m: Set<Int>) {
+        val ast = c.file.ast
+        if (("JvmInline" in module.annotations(ast, c.node)) != c.value) decline("value class without JvmInline")
+        if (!c.value) return
+        if (c.kind != ClassKind.CLASS || c.inner || c.isLocal || c.modality != Modality.FINAL || KW_DATA in m) decline("value class modifiers")
+        if (c.supertypes.any { !it.symbol.isInterface && it.symbol !== Builtins.any.symbol } || c.superEntries.any { ast.kind(it) == DELEGATED_SUPER_TYPE_ENTRY }) decline("supertype of a value class")
+        if (c.ancestry.keys.any { it.id == "kotlin/Cloneable" || it.id == "java/lang/Cloneable" }) decline("value class that is Cloneable")
+        val p = c.primaryParams.singleOrNull() ?: decline("value class with several fields")
+        if (!ast.has(p, KW_VAL) || ast.modifier(p, KW_VARARG) || ast.modifier(p, KW_OPEN)) decline("field of a value class")
+        val held = c.underlying!!
+        if (held.classType?.symbol.let { it === Builtins.unit.symbol || it === Builtins.nothing.symbol }) decline("field of a value class")
+        for (t in c.params) if (t.bounds.any { b -> b.classType?.symbol?.value == true }) decline("type parameter bounded by a value class")
+        if (c.nestedList.any { it.inner }) decline("inner class of a value class")
+        for (q in c.allDeclaredProperties) if (q.param == null && (q.hasField || q.delegated || q.isLateinit)) decline("field of a value class")
+        for (name in listOf("box", "unbox", "equals", "hashCode")) {
+            if (c.allDeclaredFunctions.any { it.name == name && it.node >= 0 }) decline("reserved member of a value class")
+            if (c.allFunctions(name).any { it.symbol.owner!!.isInterface && it.symbol.modality != Modality.ABSTRACT }) decline("reserved member of a value class")
+        }
+        for (s in c.allDeclaredFunctions + c.allDeclaredProperties) if (s.notes.any { it.id == "kotlin/jvm/JvmName" }) decline("JVM name in a value class")
     }
 
     /** A class cannot extend what is declared inside it, however long the way there is. */
@@ -231,14 +253,14 @@ class Checks(private val module: Module) {
             for (f in a.functions(name)) {
                 if (f.isStatic || f.visibility == Visibility.PRIVATE && a !== c || f.origin == Origin.JAVA && !source && sources.isEmpty()) continue
                 val family = c.allFunctions(name).firstOrNull { it.symbol === f || overrides(it.symbol, substOf(it.owner), f, view) } ?: continue
-                put(f.binaryName(), f.desc(), family.symbol, source)
+                put(f.binaryName(), raw(f.desc()), family.symbol, source)
                 if (source && name !in objectMethods) sources.add(f.binaryName())
             }
             for (p in a.properties(name)) {
                 if (p.isStatic || p.visibility == Visibility.PRIVATE && a !== c || p.origin == Origin.JAVA) continue
                 val family = c.allProperties(name).firstOrNull { it.symbol === p || overridesProperty(it.symbol, substOf(it.owner), p, view) } ?: continue
-                p.getter?.let { put(it.name, getterDesc(p), family.symbol, source); if (source) sources.add(it.name) }
-                p.setter?.let { put(it.name, setterDesc(p), family.symbol, source); if (source) sources.add(it.name) }
+                p.getter?.let { put(it.name, raw(getterDesc(p)), family.symbol, source); if (source) sources.add(it.name) }
+                p.setter?.let { put(it.name, raw(setterDesc(p)), family.symbol, source); if (source) sources.add(it.name) }
             }
         }
         for (p in c.allDeclaredProperties) if (p.hasField && (c.isObject && p.name == "INSTANCE" || p.name.substringAfterLast('$', "").toIntOrNull() != null)) decline("name of a JVM field")
@@ -526,6 +548,7 @@ class Checks(private val module: Module) {
         for (p in f.params) {
             if (p.noinline || p.crossinline || f.file!!.ast.has(p.node, KW_VAL) || f.file!!.ast.has(p.node, KW_VAR)) decline("parameter modifier")
             if (p.vararg?.classType?.symbol === Builtins.nothing.symbol) decline("vararg of Nothing")
+            if (p.vararg?.classType?.symbol.let { it != null && it.value && it.id !in unsignedIntegers }) decline("vararg of a value class")
             bounds(p.type)
         }
     }
@@ -600,9 +623,9 @@ class Checks(private val module: Module) {
             if (p.type !is ClassType || p.type.nullable || (p.type as ClassType).symbol.id.let { it !in primitives && it != "kotlin/String" }) decline("const type")
         }
         if (p.isLateinit) {
-            if (!p.isVar || initialized || p.customGetter || p.setterNode >= 0 && p.setterFrame != null || p.delegated || p.receiver != null || admitsNull(p.type) || p.type.classType?.symbol?.id in primitives) decline("lateinit property")
+            if (!p.isVar || initialized || p.customGetter || p.setterNode >= 0 && p.setterFrame != null || p.delegated || p.receiver != null || admitsNull(p.type) || p.type.classType?.symbol.let { it != null && (it.id in primitives || it.value) }) decline("lateinit property")
         }
-        if (p.jvmField && (p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true)) decline("JvmField")
+        if (p.jvmField && (p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true || p.type.classType?.symbol?.value == true)) decline("JvmField")
         if (p.isVar && rank(p.setterVisibility) > rank(p.visibility)) decline("setter visibility")
         if (p.setterVisibility == Visibility.PRIVATE && p.visibility != Visibility.PRIVATE && !p.closed) decline("private setter of an open property")
         for (q in p.typeParams) { checkBounds(q); if (p.receiver == null || !mentions(p.receiver!!, q)) decline("type parameter of a property"); if (q.reified || q.variance != Variance.INV) decline("type parameter of a property") }

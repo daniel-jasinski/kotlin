@@ -42,7 +42,7 @@ class SourceClass(
     init {
         ast.each(modifiers) {
             when (ast.kind(it)) {
-                KW_VALUE, KW_INLINE -> decline("value class")
+                KW_INLINE -> decline("inline class")
                 KW_ANNOTATION -> decline("annotation class")
                 KW_EXPECT, KW_ACTUAL -> decline("expect or actual")
                 KW_EXTERNAL -> decline("external")
@@ -52,6 +52,18 @@ class SourceClass(
             }
         }
     }
+
+    private var holding = false
+    override val underlying: Type? by lazy(LazyThreadSafetyMode.NONE) {
+        if (!value) return@lazy null
+        if (holding) decline("value class that holds itself")
+        holding = true
+        val t = primary?.params?.singleOrNull()?.type ?: decline("value class with several fields")
+        t.classType?.symbol?.underlying
+        holding = false
+        t
+    }
+    override val underlyingName: String? get() = if (value) ast.name(primaryParams.singleOrNull() ?: decline("value class with several fields")) else null
 
     // ---- resolved bodies ----
 
@@ -249,6 +261,7 @@ class SourceClass(
             }
         }
         if (data) dataMembers()
+        if (value) valueMembers()
         if (kind == ClassKind.ENUM) enumMembers()
     }
 
@@ -302,6 +315,14 @@ class SourceClass(
         if (!explicit("hashCode", 0)) add(synthetic("hashCode", Builtins.int, emptyList(), "data:hashCode").also { it.isOverride = true; it.modality = Modality.OPEN })
         if (functionTable["equals"].orEmpty().none { it.params.size == 1 && it.params[0].type == Builtins.anyOrNull } && !explicitFinal("equals"))
             add(synthetic("equals", Builtins.boolean, listOf(Param("other", Builtins.anyOrNull)), "data:equals").also { it.isOverride = true; it.modality = Modality.OPEN; it.isOperator = true })
+    }
+
+    private fun valueMembers() {
+        fun own(name: String, count: Int) = functionTable[name].orEmpty().any { it.params.size == count && it.receiver == null }
+        if (!own("toString", 0)) add(synthetic("toString", Builtins.string, emptyList(), "value:toString").also { it.isOverride = true; it.modality = Modality.OPEN })
+        if (!own("hashCode", 0)) add(synthetic("hashCode", Builtins.int, emptyList(), "value:hashCode").also { it.isOverride = true; it.modality = Modality.OPEN })
+        if (own("equals", 1)) decline("equality of a value class")
+        add(synthetic("equals", Builtins.boolean, listOf(Param("other", Builtins.anyOrNull)), "value:equals").also { it.isOverride = true; it.modality = Modality.OPEN; it.isOperator = true })
     }
 
     private fun explicitFinal(name: String) = supertypes.any { t -> t.symbol.allFunctions(name).any { it.symbol.modality == Modality.FINAL } }

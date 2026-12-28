@@ -29,14 +29,15 @@ private fun copyInto(c: SourceClass, s: CallableSymbol, view: ClassType): Callab
             f.isOperator = s.isOperator
             f.isInfix = s.isInfix
             f.jvmName = s.jvmName
+            f.explicitName = s.explicitName
         }
         is PropertySymbol -> PropertySymbol(s.name).also { p ->
             p.type = subst(s.type)
             p.isVar = s.isVar
             p.setterVisibility = s.setterVisibility
             p.customGetter = true
-            p.getter = Accessor(s.getter?.name?.takeIf { s.origin != Origin.BUILTIN } ?: JvmAbi.getterName(s.name), null)
-            if (s.isVar) p.setter = Accessor(s.setter?.name ?: JvmAbi.setterName(s.name), null)
+            p.getter = accessor(p, s.getter?.base?.takeIf { s.origin != Origin.BUILTIN } ?: JvmAbi.getterName(s.name), setter = false)
+            if (s.isVar) p.setter = accessor(p, s.setter?.base ?: JvmAbi.setterName(s.name), setter = true)
         }
     }
     copy.typeParams = params
@@ -68,8 +69,8 @@ private fun superclass(c: ClassSymbol): ClassSymbol? = c.supertypes.firstOrNull 
 private class Method(val symbol: CallableSymbol, val name: String, val desc: String, val setter: Boolean)
 
 private fun methods(s: CallableSymbol): List<Method> = when (s) {
-    is FunctionSymbol -> listOf(Method(s, s.binaryName(), s.desc(), false))
-    is PropertySymbol -> listOfNotNull(s.getter?.let { Method(s, it.name, getterDesc(s), false) }, s.setter?.takeIf { s.isVar }?.let { Method(s, it.name, setterDesc(s), true) })
+    is FunctionSymbol -> listOf(Method(s, boxName(s), boxDesc(s, s.desc()), false))
+    is PropertySymbol -> listOfNotNull(s.getter?.let { Method(s, boxName(it), boxDesc(s, getterDesc(s)), false) }, s.setter?.takeIf { s.isVar }?.let { Method(s, boxName(it), boxDesc(s, setterDesc(s)), true) })
 }
 
 private fun ClassGen.headerOf(m: Method): Header =
@@ -137,7 +138,7 @@ private fun ClassGen.guards(g: MethodGen, m: Method) {
     val descs = paramDescs(m.desc)
     when (val s = m.symbol) {
         is FunctionSymbol -> checks(g, s, 1, descs)
-        is PropertySymbol -> if (m.setter && !isPrimitive(descs.last()) && !admitsNull(s.type) && s.type !is FlexType) check(g, 1 + descs.dropLast(1).sumOf { sizeOf(it) }, "<set-?>")
+        is PropertySymbol -> if (m.setter && refusesNull(descs.last(), s.type)) check(g, 1 + descs.dropLast(1).sumOf { sizeOf(it) }, "<set-?>")
     }
 }
 
@@ -162,6 +163,18 @@ internal fun ClassGen.defaultMethods(c: SourceClass) {
                 else g.special(from.jvmName, target.name, target.desc, true)
                 giveBack(g, target.desc, own.desc)
             }
+            if (c.value) {
+                val desc = "(" + selfDesc(c) + own.desc.substring(1)
+                val accessor = if (own.symbol is PropertySymbol) (if (own.setter) own.symbol.setter else own.symbol.getter) else null
+                method(visibility(own) or STATIC or varargs(copy), accessor?.name ?: (copy as FunctionSymbol).binaryName(), desc, c, header = headerOf(own).onValue(c, own.desc)) { g ->
+                    g.load(selfDesc(c), 0)
+                    g.coerce(selfDesc(c), "L$name;")
+                    var at = sizeOf(selfDesc(c))
+                    for (d in paramDescs(own.desc)) { g.load(d, at); at += sizeOf(d) }
+                    g.virtual(name, own.name, own.desc)
+                    g.ret(own.desc.substringAfter(')'))
+                }
+            }
         }
     }
 }
@@ -179,12 +192,12 @@ internal fun ClassGen.inheritedMethod(c: ClassSymbol, s: CallableSymbol, setter:
     val subst = substOf(view)
     val types = listOfNotNull(s.receiver) + if (s is FunctionSymbol) s.params.map { it.type } else if (setter) listOf((s as PropertySymbol).type) else emptyList()
     val params = types.joinToString("", "(", ")") { descOf(subst(it)) }
-    return module.classFile(k.jvmName)?.methods?.firstOrNull { it.name == name && it.desc.startsWith(params) && it.access and SYNTHETIC == 0 }?.let { it.name to it.desc }
+    return module.classFile(k.jvmName)?.methods?.firstOrNull { it.name == name && it.desc.startsWith(raw(params)) && it.access and SYNTHETIC == 0 }?.let { it.name to it.desc }
 }
 
 /** Whether an older compiler put the body in a separate class. */
 private fun ClassGen.elsewhere(s: CallableSymbol, m: Method): Boolean =
-    s.origin == Origin.KOTLIN && module.classFile(s.owner!!.jvmName)?.method(m.name, m.desc)?.let { it.access and ABSTRACT != 0 } == true
+    s.origin == Origin.KOTLIN && module.classFile(s.owner!!.jvmName)?.method(m.name, raw(m.desc))?.let { it.access and ABSTRACT != 0 } == true
 
 /** The class that holds static versions of the methods with a body, for code compiled when interfaces could not have them. */
 internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClass) {
@@ -267,26 +280,34 @@ internal fun ClassGen.mutators(c: SourceClass) {
     for (id in chosen) for (f in mutating(id)) {
         val copy = stub(c, id, f)
         if (!present.add(copy.name + copy.desc()) || c.allFunctions(f.name).any { has(c, it, copy) }) continue
-        if (f.name == "remove") copy.params.forEach { it.type = Builtins.anyOrNull; copy.jvmDesc = null }
-        if (f.name == "removeAt") copy.jvmName = "remove"
+        if (f.name == "remove") { copy.params.forEach { it.type = Builtins.anyOrNull }; copy.typedDesc = null }
+        val hashed = copy.binaryName()
+        if (f.name == "remove") { copy.mangled = null; copy.explicitName = true }
+        if (f.name == "removeAt") { copy.mangled = null; copy.jvmName = "remove"; copy.explicitName = true }
+        val name = copy.binaryName()
         val desc = copy.desc()
-        fun refuse(access: Int, desc: String, header: Header?) = method(access, copy.jvmName, desc, null, header = header) { g ->
-            g.type(Opcodes.NEW, "java/lang/UnsupportedOperationException")
-            g.op(Opcodes.DUP)
-            g.mv.visitLdcInsn("Operation is not supported for read-only collection")
-            g.special("java/lang/UnsupportedOperationException", "<init>", "(Ljava/lang/String;)V")
-            g.op(Opcodes.ATHROW)
-        }
-        if (declares(copy.jvmName, desc)) continue
+        fun refuse(access: Int, desc: String, header: Header?) = method(access, if (header == null) copy.jvmName else name, desc, null, header = header) { g -> unsupported(g) }
+        if (declares(name, desc)) continue
         val signature = when (f.name) {
             "removeAll", "retainAll" -> "(Ljava/util/Collection<*>;)Z"
             "addAll", "putAll" -> SignatureWriter().method(copy.typeParams, copy.params.map { it.type }, copy.result.takeIf { f.name == "addAll" }, wildcards = true)
-            else -> header(copy, copy.jvmName, desc).signature
+            else -> header(copy, name, desc).signature
         }
-        refuse(PUBLIC, desc, Header(signature, null, emptyList()))
+        // K2 takes the removal of a value class for a bridge to a function with a hash in its name.
+        val final = if (f.name == "remove" && hashed != name) FINAL else 0
+        if (final != 0) method(PUBLIC, hashed, desc, null) { g -> unsupported(g) }
+        refuse(PUBLIC or if (final != 0) FINAL or BRIDGE else 0, desc, Header(signature, null, emptyList()))
         val erased = f.desc()
-        if (erased != desc && !declares(copy.jvmName, erased)) refuse(PUBLIC or SYNTHETIC or BRIDGE, erased, null)
+        if (erased != desc && !declares(copy.jvmName, erased)) refuse(PUBLIC or SYNTHETIC or BRIDGE or final, erased, null)
     }
+}
+
+private fun unsupported(g: MethodGen) {
+    g.type(Opcodes.NEW, "java/lang/UnsupportedOperationException")
+    g.op(Opcodes.DUP)
+    g.mv.visitLdcInsn("Operation is not supported for read-only collection")
+    g.special("java/lang/UnsupportedOperationException", "<init>", "(Ljava/lang/String;)V")
+    g.op(Opcodes.ATHROW)
 }
 
 private fun readOnlyViews(c: ClassSymbol): List<String> {
@@ -306,6 +327,7 @@ private fun ClassGen.stub(c: SourceClass, readOnly: String, f: FunctionSymbol): 
     val view = c.ancestry.entries.first { it.key.id == readOnly }.value
     val result = copyInto(c, f, ClassType(f.owner!!, view.args, false)) as FunctionSymbol
     result.notes = emptyList()
+    result.onlyOnBox = true
     // A read-only collection already promises the read-only result.
     val lifted = when (f.name) { "iterator" -> "Iterator"; "listIterator" -> "ListIterator"; "subList" -> "List"; else -> return result }
     result.result = ClassType(module.module.library.classOrNull(COLLECTIONS + lifted)!!, (result.result as ClassType).args, false)
@@ -396,6 +418,7 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
         }
         // A builtin interface with a body needs no bridge: the method is the one of Java.
         val special = if (!own && s.origin == Origin.BUILTIN && s.modality != Modality.ABSTRACT && parent?.ancestry?.containsKey(s.owner!!) != true) null else shapes.firstNotNullOfOrNull { special(it) } ?: if (own) null else special(m)
+        if (shapes.any { it.name == m.name && it.desc != m.desc && raw(it.desc) == raw(m.desc) }) decline("bridge that only boxes a value class")
         val blocked = HashSet<String>()
         if (own || s.modality == Modality.FINAL) blocked.add(m.name + m.desc)
         var name = m.name
@@ -412,7 +435,7 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
                     if (found == null) {
                         if (!gen.declares(mine.name, mine.desc)) gen.method(visibility(mine) or ABSTRACT, mine.name, mine.desc, null, header = Header(gen.headerOf(mine).signature, null, emptyList()), code = null)
                     } else if (s.modality != Modality.FINAL && !gen.declares(mine.name, mine.desc)) {
-                        gen.method(visibility(mine) or BRIDGE, mine.name, mine.desc, null, header = Header(gen.headerOf(mine).signature, null, emptyList())) { g ->
+                        gen.method(visibility(mine) or BRIDGE, mine.name, mine.desc, null) { g ->
                             g.load(OBJECT, 0)
                             arguments(g, mine.desc, found.second, 1)
                             g.special(parent!!.jvmName, found.first, found.second)
@@ -422,10 +445,11 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
                     name = mine.name
                     desc = mine.desc
                 }
-                val flags = if (c.isInterface) PUBLIC or BRIDGE else PUBLIC or FINAL or BRIDGE
+                val flags = if (c.isInterface) PUBLIC or BRIDGE else if (c.value && s is PropertySymbol) PUBLIC or SYNTHETIC or BRIDGE else PUBLIC or FINAL or BRIDGE
                 if (special.key in twice && java.desc != desired && java.name + java.desc !in blocked && java.name + java.desc !in finals && !gen.declares(java.name, java.desc)) lead(flags or SYNTHETIC, java.name, java.desc, name, desc, special, null, noted)
                 if (!gen.declares(java.name, desired)) {
-                    val signature = if (special.key in generic) SignatureWriter().method(s.typeParams, List(special.checked) { Builtins.anyOrNull }, result(mine.symbol), !isPrimitive(desired.substringAfter(')'))) else null
+                    val back = mine.desc.substringAfter(')')
+                    val signature = if (special.key in generic && flags and SYNTHETIC == 0) SignatureWriter().method(s.typeParams, (mine.symbol as? FunctionSymbol)?.params.orEmpty().mapIndexed { i, p -> if (i < special.checked) Builtins.anyOrNull else p.type }, result(mine.symbol), !isPrimitive(desired.substringAfter(')')) && !isMarked(back)) else null
                     lead(flags, java.name, desired, name, desc, special, signature, noted)
                 }
                 blocked.add(name + desc)
@@ -503,7 +527,7 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
                 if (k.delegates.any { (t, _) -> t.symbol.ancestry.containsKey(s.owner!!) }) return methods(copyInto(k, s, k.ancestry.getValue(s.owner!!))).first { it.setter == m.setter }.let { it.name to it.desc }
             } else {
                 val file = gen.module.classFile(k.jvmName)
-                for ((n, d) in listOf(special.method.name to special.method.desc, m.name to m.desc)) file?.method(n, d)?.let { return if (it.access and ABSTRACT != 0) null else n to d }
+                for ((n, d) in listOf(special.method.name to special.method.desc, m.name to m.desc)) file?.method(n, raw(d))?.let { return if (it.access and ABSTRACT != 0) null else n to d }
             }
             k = superclass(k)
         }
@@ -514,7 +538,7 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
     private fun bridged(shape: Method): Boolean {
         var k = parent
         while (k != null) {
-            val method = if (k.origin == Origin.SOURCE) null else gen.module.classFile(k.jvmName)?.method(shape.name, shape.desc)
+            val method = if (k.origin == Origin.SOURCE) null else gen.module.classFile(k.jvmName)?.method(shape.name, raw(shape.desc))
             if (method != null) return method.access and (BRIDGE or FINAL) != 0
             k = superclass(k)
         }
@@ -544,7 +568,7 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
         val fine = Label()
         if (nullable(special, i)) { g.load(OBJECT, slot); g.mv.visitJumpInsn(Opcodes.IFNULL, fine) }
         g.load(OBJECT, slot)
-        g.type(Opcodes.INSTANCEOF, if (isPrimitive(want)) boxOf(want) else internalName(want))
+        g.type(Opcodes.INSTANCEOF, internalName(boxed(want)))
         g.mv.visitJumpInsn(Opcodes.IFNE, fine)
         val back = shape.substringAfter(')')
         if (special.key == "Map.getOrDefault/2") { g.load(paramDescs(shape)[1], 2); g.coerce(paramDescs(shape)[1], back) } else if (back == "I") g.int(-1) else g.default(back)

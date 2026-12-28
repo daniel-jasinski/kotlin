@@ -20,14 +20,14 @@ import org.jetbrains.org.objectweb.asm.tree.TableSwitchInsnNode
 import org.jetbrains.org.objectweb.asm.tree.TypeInsnNode
 import org.jetbrains.org.objectweb.asm.tree.VarInsnNode
 
-internal fun refDesc(desc: String) = "Lkotlin/jvm/internal/Ref$" + (if (isPrimitive(desc)) kotlinName(desc) else "Object") + "Ref;"
+internal fun refDesc(desc: String) = "Lkotlin/jvm/internal/Ref$" + raw(desc).let { if (isPrimitive(it)) kotlinName(it) else "Object" } + "Ref;"
 internal fun kotlinName(p: String) = when (p) { "I" -> "Int"; "J" -> "Long"; "S" -> "Short"; "B" -> "Byte"; "C" -> "Char"; "Z" -> "Boolean"; "F" -> "Float"; else -> "Double" }
 
 /** Where a variable lives. [field] names the field of the local class [holder] that captured it. */
 internal class Slot(val index: Int, val desc: String, val cell: Boolean, val field: String? = null, val holder: ClassSymbol? = null)
 
 /** An instance at hand: `this`, or the receiver of a member function that is expanded in place. */
-internal class Self(val cls: ClassSymbol, val slot: Int)
+internal class Self(val cls: ClassSymbol, val slot: Int, val desc: String = "L${cls.jvmName};")
 internal class InlineLambda(val lambda: LambdaExpr, val env: Env)
 
 /** Where a `return` goes when its function has no JVM method of its own. */
@@ -78,9 +78,9 @@ internal class Code(to: MethodVisitor) : MethodVisitor(Opcodes.API_VERSION, to) 
     override fun visitIntInsn(opcode: Int, operand: Int) { next(); mv.visitIntInsn(opcode, operand) }
     override fun visitVarInsn(opcode: Int, slot: Int) { next(); mv.visitVarInsn(opcode, slot) }
     override fun visitTypeInsn(opcode: Int, type: String) { next(); mv.visitTypeInsn(opcode, type) }
-    override fun visitFieldInsn(opcode: Int, owner: String, name: String, descriptor: String) { next(); mv.visitFieldInsn(opcode, owner, name, descriptor) }
-    override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, isInterface: Boolean) { next(); mv.visitMethodInsn(opcode, owner, name, descriptor, isInterface) }
-    override fun visitInvokeDynamicInsn(name: String, descriptor: String, bootstrap: Handle, vararg arguments: Any) { next(); mv.visitInvokeDynamicInsn(name, descriptor, bootstrap, *arguments) }
+    override fun visitFieldInsn(opcode: Int, owner: String, name: String, descriptor: String) { next(); mv.visitFieldInsn(opcode, owner, name, raw(descriptor)) }
+    override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, isInterface: Boolean) { next(); mv.visitMethodInsn(opcode, owner, name, raw(descriptor), isInterface) }
+    override fun visitInvokeDynamicInsn(name: String, descriptor: String, bootstrap: Handle, vararg arguments: Any) { next(); mv.visitInvokeDynamicInsn(name, raw(descriptor), bootstrap, *arguments) }
     override fun visitJumpInsn(opcode: Int, label: Label) { next(); mv.visitJumpInsn(opcode, label) }
     override fun visitLdcInsn(value: Any) {
         if (value is String && value.length > 21845 && value.toByteArray().size > 65535) decline("long string constant")
@@ -113,10 +113,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     // ---- small instructions ----
 
-    fun load(desc: String, slot: Int) = mv.visitVarInsn(when (desc) { "I", "S", "B", "C", "Z" -> Opcodes.ILOAD; "J" -> Opcodes.LLOAD; "F" -> Opcodes.FLOAD; "D" -> Opcodes.DLOAD; else -> Opcodes.ALOAD }, slot)
-    fun store(desc: String, slot: Int) = mv.visitVarInsn(when (desc) { "I", "S", "B", "C", "Z" -> Opcodes.ISTORE; "J" -> Opcodes.LSTORE; "F" -> Opcodes.FSTORE; "D" -> Opcodes.DSTORE; else -> Opcodes.ASTORE }, slot)
+    fun load(desc: String, slot: Int) = mv.visitVarInsn(when (raw(desc)) { "I", "S", "B", "C", "Z" -> Opcodes.ILOAD; "J" -> Opcodes.LLOAD; "F" -> Opcodes.FLOAD; "D" -> Opcodes.DLOAD; else -> Opcodes.ALOAD }, slot)
+    fun store(desc: String, slot: Int) = mv.visitVarInsn(when (raw(desc)) { "I", "S", "B", "C", "Z" -> Opcodes.ISTORE; "J" -> Opcodes.LSTORE; "F" -> Opcodes.FSTORE; "D" -> Opcodes.DSTORE; else -> Opcodes.ASTORE }, slot)
     fun op(code: Int) = mv.visitInsn(code)
-    fun ret(desc: String) = op(when (desc) { NONE -> Opcodes.RETURN; "I", "S", "B", "C", "Z" -> Opcodes.IRETURN; "J" -> Opcodes.LRETURN; "F" -> Opcodes.FRETURN; "D" -> Opcodes.DRETURN; else -> Opcodes.ARETURN })
+    fun ret(desc: String) = op(when (raw(desc)) { NONE -> Opcodes.RETURN; "I", "S", "B", "C", "Z" -> Opcodes.IRETURN; "J" -> Opcodes.LRETURN; "F" -> Opcodes.FRETURN; "D" -> Opcodes.DRETURN; else -> Opcodes.ARETURN })
     fun pop(desc: String) { when (sizeOf(desc)) { 1 -> op(Opcodes.POP); 2 -> op(Opcodes.POP2) } }
     fun dup(desc: String) = op(if (sizeOf(desc) == 2) Opcodes.DUP2 else Opcodes.DUP)
     fun static(owner: String, name: String, desc: String, itf: Boolean = false) = mv.visitMethodInsn(Opcodes.INVOKESTATIC, owner, name, desc, itf)
@@ -153,8 +153,19 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (to == NONE) return pop(from)
         if (from == NONE) {
             mv.visitFieldInsn(Opcodes.GETSTATIC, "kotlin/Unit", "INSTANCE", UNIT)
-            if (isPrimitive(to)) decline("Unit as a primitive")
+            if (isBare(to)) decline("Unit as a primitive")
             return cast(UNIT, to)
+        }
+        if (isMarked(from)) {
+            if (isMarked(to)) { if (markOf(from) != markOf(to)) decline("value class conversion"); return }
+            if (isPrimitive(to)) decline("value class as a primitive")
+            wrap(from)
+            return cast(boxed(from), to)
+        }
+        if (isMarked(to)) {
+            if (isPrimitive(from)) decline("primitive as a value class")
+            cast(from, boxed(to))
+            return unwrap(to)
         }
         if (isPrimitive(from)) {
             if (isPrimitive(to)) decline("primitive conversion")
@@ -170,6 +181,24 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val a = internalName(from)
         val b = internalName(to)
         if (from == VOID || !out.hierarchy.isSubclass(a, b)) type(Opcodes.CHECKCAST, b)
+    }
+
+    /** Boxes the unboxed value on the stack. The null of a nullable type stays null. */
+    private fun wrap(d: String) = orNull(d) { static(markOf(d), "box-impl", "(${raw(d)})L${markOf(d)};") }
+    private fun unwrap(d: String) = orNull(d) { virtual(markOf(d), "unbox-impl", "()${raw(d)}") }
+
+    private inline fun orNull(d: String, change: () -> Unit) {
+        if (!marksNull(d)) return change()
+        val some = Label()
+        val end = Label()
+        op(Opcodes.DUP)
+        mv.visitJumpInsn(Opcodes.IFNONNULL, some)
+        op(Opcodes.POP)
+        op(Opcodes.ACONST_NULL)
+        mv.visitJumpInsn(Opcodes.GOTO, end)
+        mv.visitLabel(some)
+        change()
+        mv.visitLabel(end)
     }
 
     fun box(desc: String) = static(boxOf(desc), "valueOf", "($desc)L${boxOf(desc)};")
@@ -221,7 +250,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 val t = kotlin(e.type)
                 if (to != NONE && !isUnit(t) && !(t is ClassType && t.symbol === Builtins.nothing.symbol)) {
                     val own = desc(t)
-                    if (own != to && !isPrimitive(to) && (isPrimitive(own) || unboxedOf(own) != null)) {
+                    if (own != to && !isPrimitive(to) && (isBare(own) || unboxedOf(own) != null)) {
                         joined(e, own)
                         return coerce(own, to)
                     }
@@ -292,9 +321,9 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     fun arg(e: Expr, t: Type, phys: String) {
         val wanted = kotlin(t)
         val own = if (isUnit(wanted)) UNIT else desc(wanted)
-        if (!isPrimitive(phys) && (isPrimitive(own) || unboxedOf(own) != null)) { gen(e, own); coerce(own, phys) }
+        if (!isPrimitive(phys) && (isPrimitive(own) || unboxedOf(own) != null || boxless(own).let { isMarked(it) && it != phys })) { gen(e, own); coerce(own, phys) }
         else gen(e, phys)
-        if (!isPrimitive(phys) && !admitsNull(wanted) && wanted !is FlexType && kotlin(e.type) is FlexType) {
+        if (!isBare(phys) && !admitsNull(wanted) && wanted !is FlexType && kotlin(e.type) is FlexType) {
             op(Opcodes.DUP)
             mv.visitLdcInsn("expression")
             intrinsics("checkNotNullExpressionValue", "(${OBJECT}Ljava/lang/String;)V")
@@ -308,14 +337,25 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (v == null) {
             op(Opcodes.ACONST_NULL)
             // The branch of a safe call that a non-null receiver never takes.
-            if (isPrimitive(to)) coerce(OBJECT, to)
+            if (isPrimitive(to) || isMarked(to) && !marksNull(to)) coerce(OBJECT, to)
             return
+        }
+        val own = desc(e.type)
+        if (isMarked(boxless(own))) {
+            // A literal takes the type of its place.
+            val d = boxless(to).takeIf { it in unsigned.values } ?: boxless(own)
+            val bits = (v as? Number ?: decline("constant type")).toLong()
+            when (raw(d)) { "B" -> int(bits.toByte().toInt()); "S" -> int(bits.toShort().toInt()); "I" -> int(bits.toInt()); else -> push(bits, "J") }
+            return coerce(d, to)
         }
         if (v is String) { mv.visitLdcInsn(v); return cast("Ljava/lang/String;", to) }
         val p = if (isPrimitive(to)) to else unboxedOf(to) ?: desc(e.type).let { unboxedOf(it) ?: it }
         push(v, p)
         if (!isPrimitive(to)) box(p)
     }
+
+    /** The unboxed form of an unsigned number that can be null. */
+    private fun boxless(d: String): String = unsigned[d] ?: d
 
     fun push(v: Any, desc: String) {
         when (desc) {
@@ -328,7 +368,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
     }
 
-    fun default(desc: String) = when (desc) {
+    fun default(desc: String) = when (raw(desc)) {
         "I", "S", "B", "C", "Z" -> op(Opcodes.ICONST_0)
         "J" -> op(Opcodes.LCONST_0)
         "F" -> op(Opcodes.FCONST_0)
@@ -358,7 +398,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             var d = reference(x.type)
             val own = if (x is Call && d != OBJECT && !kotlin(x.type).isClass("kotlin/Nothing")) { line(x); value(x) } else { gen(x, d); d }
             if (own == null) return null
-            if (own == NONE || isPrimitive(own)) coerce(own, d) else d = own
+            if (own == NONE || isBare(own)) coerce(own, d) else d = own
             op(Opcodes.DUP)
             intrinsics("checkNotNull", "($OBJECT)V")
             d
@@ -381,7 +421,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     // ---- variables ----
 
-    private fun elementDesc(desc: String) = if (isPrimitive(desc)) desc else OBJECT
+    private fun elementDesc(desc: String) = raw(desc).let { if (isPrimitive(it)) it else OBJECT }
 
     /** The JVM type under which a captured variable travels. */
     private fun travel(l: Local): String = out.travel(l)
@@ -401,7 +441,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         loadRaw(l)
         if (s.cell) {
             mv.visitFieldInsn(Opcodes.GETFIELD, internalName(refDesc(s.desc)), "element", elementDesc(s.desc))
-            if (!isPrimitive(s.desc)) cast(OBJECT, s.desc)
+            raw(s.desc).let { if (!isPrimitive(it)) cast(OBJECT, it) }
         }
         return s.desc
     }
@@ -451,7 +491,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         var c = self?.cls ?: env.early ?: decline("instance out of reach")
         if (c === owner) {
             if (early || self == null) decline("instance used before super constructor")
-            load(OBJECT, self.slot)
+            load(self.desc, self.slot)
+            return self.desc
         }
         var loaded = false
         while (c !== owner) {
@@ -463,7 +504,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 if (loaded) op(Opcodes.POP)
                 loadRaw(out.closures.outer(from))
             } else {
-                if (!loaded) load(OBJECT, self!!.slot)
+                if (!loaded) { load(self!!.desc, self.slot); coerce(self.desc, "L${self.cls.jvmName};") }
                 mv.visitFieldInsn(Opcodes.GETFIELD, s.jvmName, "this$0", "L${up.jvmName};")
             }
             loaded = true
@@ -495,7 +536,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 e.dispatch?.let { if (it !is ObjectRef) gen(it, NONE) }
                 if (v is String) { mv.visitLdcInsn(v); return "Ljava/lang/String;" }
                 val d = desc(p.type)
-                push(v, d)
+                push(v, raw(d))
                 return d
             }
         }
@@ -509,8 +550,9 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         out.plans.getter(p)?.let { code ->
             val receiver = listOfNotNull(e.dispatch, e.receiver)
             val types = listOfNotNull(e.dispatch?.type, p.receiver)
-            return expand(code, receiver, types, null, null, p.typeParams, emptyList())
+            return expand(code, getterDesc(p), receiver, types, null, null, p.typeParams, emptyList())
         }
+        if (p.isUnderlying()) { gen(e.dispatch!!, selfDesc(owner!!)); return descOf(p.type) }
         val getter = p.getter
         if (getter == null) {
             if (p.fieldStatic) mv.visitFieldInsn(Opcodes.GETSTATIC, p.fieldOwner, p.fieldName, fieldDesc(p))
@@ -523,7 +565,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         val d = getterDesc(p)
         dispatch(e.dispatch, p)
-        if (e.receiver != null) { if (e.dispatch != null) hold(OBJECT) { arg(e.receiver, p.receiver!!, paramDescs(d)[0]) } else arg(e.receiver, p.receiver!!, paramDescs(d)[0]) }
+        if (e.receiver != null) paramDescs(d).last().let { r -> if (e.dispatch != null) hold(dispatchDesc(p)) { arg(e.receiver, p.receiver!!, r) } else arg(e.receiver, p.receiver!!, r) }
         invokeMember(p, getter.name, d, e.dispatch, e.viaSuper)
         return d.substringAfter(')')
     }
@@ -540,9 +582,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun dispatch(e: Expr?, s: CallableSymbol, visibility: Visibility = s.visibility) {
         if (e == null) return
         val owner = s.owner!!
+        if (s.onValue) return gen(e, selfDesc(owner))
         val c = if (e is SuperRef) e.owner else caller(owner, visibility) ?: receiverClass(e, owner)
         gen(e, if (owner.id == "kotlin/Array") desc(e.type) else "L${c.jvmName};")
     }
+
+    /** What [dispatch] leaves on the stack. */
+    private fun dispatchDesc(s: CallableSymbol): String = if (s.onValue) selfDesc(s.owner!!) else OBJECT
 
     private fun invokeMember(s: CallableSymbol, name: String, desc: String, dispatch: Expr?, viaSuper: Boolean) {
         val owner = s.owner
@@ -554,7 +600,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 static(by.jvmName, out.accessor(by, opcode, holder, name, desc, full, itf), full, by.isInterface)
             }
         }
-        if (dispatch == null || owner == null) return call(Opcodes.INVOKESTATIC, s.jvmOwner, owner?.isInterface == true, caller)
+        if (dispatch == null || owner == null || s.onValue) return call(Opcodes.INVOKESTATIC, s.jvmOwner, owner?.isInterface == true, caller)
         if (viaSuper) {
             val parent = (dispatch as SuperRef).parent.symbol
             // The superclass has a method of its own for what it inherits from an interface.
@@ -619,6 +665,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val setter = p.setter
         if (setter == null) {
             if (p.fieldStatic) { arg(e.value, p.type, fieldDesc(p)); return mv.visitFieldInsn(Opcodes.PUTSTATIC, p.fieldOwner, p.fieldName, fieldDesc(p)) }
+            if (p.onValue) decline("write to a value class")
             gen(e.dispatch ?: decline("field without an instance"), "L${p.fieldOwner};")
             hold(OBJECT) { arg(e.value, p.type, fieldDesc(p)) }
             return mv.visitFieldInsn(Opcodes.PUTFIELD, p.fieldOwner, p.fieldName, fieldDesc(p))
@@ -626,8 +673,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val d = setterDesc(p)
         val params = paramDescs(d)
         dispatch(e.dispatch, p, p.setterVisibility)
-        if (e.dispatch != null) held.add(Held(OBJECT))
-        if (e.receiver != null) { arg(e.receiver, p.receiver!!, params[0]); held.add(Held(params[0])) }
+        if (e.dispatch != null) held.add(Held(dispatchDesc(p)))
+        if (e.receiver != null) params[params.size - 2].let { r -> arg(e.receiver, p.receiver!!, r); held.add(Held(r)) }
         arg(e.value, p.type, params.last())
         if (e.receiver != null) held.removeLast()
         if (e.dispatch != null) held.removeLast()
@@ -684,7 +731,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (a != null) return arg(a, type ?: p.type, desc)
         if (p.vararg != null && !p.default) {
             int(0)
-            newArray((type?.let { desc(it) } ?: desc).substring(1))
+            newArray(raw(type?.let { desc(it) } ?: desc).substring(1))
         } else default(desc)
     }
 
@@ -702,28 +749,28 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     ): String {
         val desc = f.desc()
         val name = f.binaryName()
-        val descs = paramDescs(desc)
+        val descs = if (f.onValue) paramDescs(desc).drop(1) else paramDescs(desc)
         val start = held.size
         if (f.frame?.isLocalFunction == true) {
             val b = out.closures.of(f)
-            if (b.usesThis) { val d = self(b.cls!!); held.add(Held(d)) }
+            if (b.usesThis) { val d = self(b.cls!!); coerce(d, "L${b.cls.jvmName};"); held.add(Held(OBJECT)) }
             for (l in b.captures) { loadRaw(l); held.add(Held(travel(l))) }
         } else if (dispatch != null && !f.isStatic) {
             dispatch(dispatch, f)
-            held.add(Held(OBJECT))
+            held.add(Held(dispatchDesc(f)))
         }
         if (receiver != null) { arg(receiver, receiverType ?: f.receiver!!, descs[0]); held.add(Held(descs[0])) }
         val shift = if (receiver != null) 1 else 0
-        val own = if (shift == 0) descs else descs.drop(1)
-        arguments(args, order, types, own, f.params)
         val defaults = f.params.indices.any { args[it] == null && f.params[it].default }
+        val own = if (shift == 0) descs else descs.drop(1)
+        arguments(args, order, types, if (defaults) carried(own, 0, f) else own, f.params)
         while (held.size > start) held.removeLast()
         if (f.frame?.isLocalFunction == true) {
             val full = out.localDesc(f)
             if (defaults) {
                 masks(args, f.params)
                 op(Opcodes.ACONST_NULL)
-                static(cls.functionHome(f), cls.localName(f) + "\$default", full.substringBefore(')') + "I".repeat((f.params.size + 31) / 32) + OBJECT + ")" + full.substringAfter(')'), out.isInterface(cls.functionHome(f)))
+                static(cls.functionHome(f), cls.localName(f) + "\$default", "(" + paramDescs(full).let { carried(it, it.size - f.params.size, f) }.joinToString("") + "I".repeat((f.params.size + 31) / 32) + OBJECT + ")" + full.substringAfter(')'), out.isInterface(cls.functionHome(f)))
             } else static(cls.functionHome(f), cls.localName(f), full, out.isInterface(cls.functionHome(f)))
             return desc.substringAfter(')')
         }
@@ -744,7 +791,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (f.origin == Origin.SOURCE) return f.jvmOwner to f
         if (f.origin != Origin.KOTLIN) decline("default of a foreign function")
         val name = "${f.jvmName}\$default"
-        val desc = defaultDesc(f, f.desc())
+        val desc = raw(defaultDesc(f, f.desc()))
         if (out.classFile(f.jvmOwner)?.method(name, desc) != null) return f.jvmOwner to f
         if (dispatch != null && out.classFile("${f.jvmOwner}\$DefaultImpls")?.method(name, desc) != null) return "${f.jvmOwner}\$DefaultImpls" to f
         // The facade of a multifile class inherits from its parts.
@@ -756,6 +803,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun new(e: New): String {
         val c = e.ctor.owner!!
         if (c.id == "kotlin/Array" || c.id in primitiveArrays) return newArray(e)
+        if (c.value) return newValue(e, c)
         val name = c.jvmName
         if (c is SourceClass && c.anonymous) out.localClass(c, this)
         type(Opcodes.NEW, name)
@@ -768,6 +816,20 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         return "L$name;"
     }
 
+    /** The constructor of a value class is a static method that checks the value and leaves it without a box. */
+    private fun newValue(e: New, c: ClassSymbol): String {
+        val f = e.ctor
+        val desc = f.desc()
+        val defaults = f.params.indices.any { e.args[it] == null && f.params[it].default }
+        arguments(e.args, e.order, e.paramTypes, paramDescs(desc).let { if (defaults) carried(it, 0, f) else it }, f.params)
+        if (defaults) {
+            masks(e.args, f.params)
+            op(Opcodes.ACONST_NULL)
+            static(c.jvmName, "constructor-impl\$default", defaultDesc(f, desc))
+        } else static(c.jvmName, "constructor-impl", desc)
+        return desc.substringAfter(')')
+    }
+
     /** Pushes the arguments of a constructor and invokes it. The uninitialized instance is already on the stack. */
     fun constructorArgs(e: New, leading: List<Pair<String, () -> Unit>>) {
         val f = e.ctor
@@ -778,19 +840,25 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val outerDesc = if (c.inner) "L${c.outer!!.jvmName};" else null
         if (outerDesc != null) { gen(e.outer ?: decline("inner class without an outer instance"), outerDesc); held.add(Held(outerDesc)) }
         val source = c as? SourceClass
-        if (source != null && source.needsThis && source.home != null) { val d = self(out.closures.of(source)!!.parent!!.cls!!); held.add(Held(d)) }
-        val descs = paramDescs(f.desc()).drop((if (outerDesc != null) 1 else 0) + if (c.kind == ClassKind.ENUM && source != null) 2 else 0)
-        arguments(e.args, e.order, e.paramTypes, descs, f.params)
-        for (d in descs) held.add(Held(d))
+        if (source != null && source.needsThis && source.home != null) { val k = out.closures.of(source)!!.parent!!.cls!!; coerce(self(k), "L${k.jvmName};"); held.add(Held(OBJECT)) }
+        // A library lists the marker of a constructor that takes value classes, and source code does not.
+        val given = if (source == null && f.isHiddenConstructor) f.desc().replace(MARKER, "") else f.desc()
+        val descs = paramDescs(given).drop((if (outerDesc != null) 1 else 0) + if (c.kind == ClassKind.ENUM && source != null) 2 else 0)
+        val defaults = f.params.indices.any { e.args[it] == null && f.params[it].default }
+        val taken = if (defaults) carried(descs, 0, f) else descs
+        arguments(e.args, e.order, e.paramTypes, taken, f.params)
+        for (d in taken) held.add(Held(d))
         if (source != null && source.home != null) out.closures.of(source)?.captures?.forEach { loadRaw(it); held.add(Held(travel(it))) }
         while (held.size > start) held.removeLast()
-        if (f.params.indices.any { e.args[it] == null && f.params[it].default }) {
+        if (defaults) {
             masks(e.args, f.params)
             op(Opcodes.ACONST_NULL)
-            special(c.jvmName, "<init>", desc.substringBefore(')') + "I".repeat((f.params.size + 31) / 32) + "Lkotlin/jvm/internal/DefaultConstructorMarker;)V")
-        } else if (source != null && source.modality == Modality.SEALED && f.visibility != Visibility.PRIVATE && !cls.sameNest(source)) {
+            val all = paramDescs(desc.replace(MARKER, ""))
+            val at = paramDescs(given).size - descs.size + if (source != null && source.needsThis && !c.inner) 1 else 0
+            special(c.jvmName, "<init>", "(" + carried(all, at, f).joinToString("") + "I".repeat((f.params.size + 31) / 32) + MARKER + ")V")
+        } else if (f.isHiddenConstructor || source != null && source.modality == Modality.SEALED && f.visibility != Visibility.PRIVATE && !cls.sameNest(source)) {
             op(Opcodes.ACONST_NULL)
-            special(c.jvmName, "<init>", desc.substringBefore(')') + "Lkotlin/jvm/internal/DefaultConstructorMarker;)V")
+            special(c.jvmName, "<init>", desc.replace(MARKER, "").substringBefore(')') + MARKER + ")V")
         } else special(c.jvmName, "<init>", desc)
     }
 
@@ -808,7 +876,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun newArrayOf(array: Type, desc: String) {
         val element = (kotlin(array).classType)?.args?.singleOrNull()?.type
         if (element is ParamType && element.param.reified) marker(0, element)
-        newArray(desc.substring(1))
+        newArray(raw(desc).substring(1))
     }
 
     private fun marker(kind: Int, t: ParamType) {
@@ -819,14 +887,16 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     private fun arrayOf(e: ArrayOf): String {
         val d = desc(e.type)
-        val element = d.substring(1)
+        val element = raw(d).substring(1)
+        // The items of an array of unsigned numbers are stored without their boxes.
+        val item = if (isMarked(d)) desc(e.element) else element
         if (e.spread.none { it }) {
             int(e.items.size)
             newArrayOf(e.type, d)
-            for ((i, item) in e.items.withIndex()) {
+            for ((i, x) in e.items.withIndex()) {
                 dup(OBJECT)
                 int(i)
-                hold(OBJECT) { hold(OBJECT) { hold("I") { arg(item, e.element, element) } } }
+                hold(OBJECT) { hold(OBJECT) { hold("I") { arg(x, e.element, item) } } }
                 arrayStore(element)
             }
             return d
@@ -835,7 +905,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             gen(e.items[0], d)
             op(Opcodes.DUP)
             op(Opcodes.ARRAYLENGTH)
-            if (isPrimitive(element)) static("java/util/Arrays", "copyOf", "(${d}I)$d")
+            if (isPrimitive(element)) static("java/util/Arrays", "copyOf", "([${element}I)[$element")
             else { static("java/util/Arrays", "copyOf", "([${OBJECT}I)[$OBJECT"); cast("[$OBJECT", d) }
             return d
         }
@@ -844,9 +914,9 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         op(Opcodes.DUP)
         int(e.items.size)
         special(builder, "<init>", "(I)V")
-        for ((i, item) in e.items.withIndex()) {
+        for ((i, x) in e.items.withIndex()) {
             op(Opcodes.DUP)
-            hold(OBJECT) { hold(OBJECT) { if (e.spread[i]) gen(item, OBJECT) else arg(item, e.element, if (isPrimitive(element)) element else OBJECT) } }
+            hold(OBJECT) { hold(OBJECT) { if (e.spread[i]) gen(x, if (isMarked(d)) d else OBJECT) else arg(x, e.element, if (isPrimitive(element)) item else OBJECT) } }
             virtual(builder, if (e.spread[i]) "addSpread" else "add", if (e.spread[i] || !isPrimitive(element)) "($OBJECT)V" else "($element)V")
         }
         if (isPrimitive(element)) { virtual(builder, "toArray", "()$d"); return d }
@@ -945,7 +1015,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val mutable = c?.let { mutable(it.symbol.id) }
         val function = c?.symbol as? FunctionClass
         val own = desc(e.value.type)
-        if (own == d || isPrimitive(own) && "L${boxOf(own)};" == d) gen(e.value, d) else gen(e.value, OBJECT)
+        if (boxed(own) == d) gen(e.value, d) else gen(e.value, OBJECT)
         if (e.safe) {
             val fine = Label()
             op(Opcodes.DUP)
@@ -957,7 +1027,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             if (d != OBJECT) type(Opcodes.CHECKCAST, internalName(d))
             return d
         }
-        if (!admitsNull(t) && (admitsNull(settled(e.value.type)) || e.value.real.let { it is Call || it is GetProp } && !isPrimitive(own))) {
+        if (!admitsNull(t) && (admitsNull(settled(e.value.type)) || e.value.real.let { it is Call || it is GetProp } && !isBare(own))) {
             op(Opcodes.DUP)
             mv.visitLdcInsn("null cannot be cast to non-null type ${kotlinText(t)}")
             intrinsics("checkNotNull", "(${OBJECT}Ljava/lang/String;)V")
@@ -987,11 +1057,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (of != null) {
             if (of is ParamType) { marker(4, of); mv.visitLdcInsn(AsmType.getType(reference(of))) }
             else {
-                val d = if (isUnit(of)) UNIT else desc(of)
+                val d = if (isUnit(of)) UNIT else desc(of).let { if (isMarked(it)) boxed(it) else it }
                 if (isPrimitive(d)) mv.visitFieldInsn(Opcodes.GETSTATIC, boxOf(d), "TYPE", "Ljava/lang/Class;") else mv.visitLdcInsn(AsmType.getType(d))
             }
         } else {
-            val d = desc(e.value!!.type)
+            val d = desc(e.value!!.type).let { if (isMarked(it)) boxed(it) else it }
             if (isPrimitive(d)) { gen(e.value, NONE); mv.visitFieldInsn(Opcodes.GETSTATIC, boxOf(d), "TYPE", "Ljava/lang/Class;") }
             else { gen(e.value, if (isUnit(kotlin(e.value.type))) UNIT else d); virtual("java/lang/Object", "getClass", "()Ljava/lang/Class;") }
         }
@@ -1080,7 +1150,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun isNull(e: Expr) = e is Const && e.value == null
 
     /** Whether the JVM holds the value as an object although its type says it is a primitive. An unchecked cast can have left null there. */
-    private fun stored(e: Expr): Boolean = e is GetLocal && !isPrimitive(env.slot(e.local)?.desc ?: "I")
+    private fun stored(e: Expr): Boolean = e is GetLocal && !isBare(env.slot(e.local)?.desc ?: "I")
 
     private fun equality(e: Equals, to: Label, on: Boolean) {
         val a = e.left.real
@@ -1088,8 +1158,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (isNull(a) || isNull(b)) {
             val other = if (isNull(b)) a else b
             val d = desc(other.type)
-            if (isPrimitive(d) && !stored(other)) { gen(other, NONE); if (!on) mv.visitJumpInsn(Opcodes.GOTO, to); return }
-            gen(other, OBJECT)
+            if ((isPrimitive(d) || isMarked(d) && !marksNull(d)) && !stored(other)) { gen(other, NONE); if (!on) mv.visitJumpInsn(Opcodes.GOTO, to); return }
+            gen(other, if (marksNull(d)) d else OBJECT)
             return mv.visitJumpInsn(if (on) Opcodes.IFNULL else Opcodes.IFNONNULL, to)
         }
         // A type parameter compares as an object, whatever it stands for here.
@@ -1112,6 +1182,12 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 else -> return mv.visitJumpInsn(if (on) Opcodes.IF_ICMPEQ else Opcodes.IF_ICMPNE, to)
             }
             return mv.visitJumpInsn(if (on) Opcodes.IFEQ else Opcodes.IFNE, to)
+        }
+        if (isMarked(x) && x == y && !marksNull(x)) {
+            gen(a, x)
+            hold(x) { gen(b, y) }
+            static(markOf(x), "equals-impl0", "($x$y)Z")
+            return mv.visitJumpInsn(if (on) Opcodes.IFNE else Opcodes.IFEQ, to)
         }
         val p = if (isPrimitive(x)) x else unboxedOf(x)
         val q = if (isPrimitive(y)) y else unboxedOf(y)
@@ -1394,19 +1470,20 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val result = settled(f.result!!)
         val body = out.closures.of(e)
         // A result the interface wants as an object comes back boxed by the runtime, but not Unit.
-        val back = if (erased.endsWith(")V")) NONE else if (isUnit(result)) UNIT else desc(result)
-        val own = params.joinToString("") { descOf(it.type, env.types) }
-        val captured = StringBuilder()
-        if (body.usesThis) captured.append(self(env.self!!.cls.let { body.cls ?: it }))
-        for (l in body.captures) { loadRaw(l); captured.append(travel(l)) }
-        val impl = "($captured$own)$back"
-        val name = cls.lambdaMethod(this.name, cls.around[this.name + this.desc] ?: (this.name to this.desc), impl, e, body, back, env)
+        val back = if (erased.endsWith(")V")) NONE else if (isUnit(result)) UNIT else desc(result).let { if (isMarked(it) && !isMarked(erased.substringAfter(')'))) boxed(it) else it }
         val erasedParams = paramDescs(erased)
-        val instance = "(" + params.indices.joinToString("") { i -> if (isPrimitive(erasedParams[i])) erasedParams[i] else reference(params[i].type) } + ")" +
-            erased.substringAfter(')').let { r -> if (r == NONE || isPrimitive(r)) r else if (back == UNIT) UNIT else if (isPrimitive(back)) "L${boxOf(back)};" else back }
+        // The interface passes an object where its own type is a type parameter. A value class arrives in its box.
+        val own = params.indices.map { i -> descOf(params[i].type, env.types).let { if (isMarked(it) && !isMarked(erasedParams[i])) boxed(it) else it } }
+        val captured = StringBuilder()
+        if (body.usesThis) { val k = body.cls ?: env.self!!.cls; coerce(self(k), "L${k.jvmName};"); captured.append("L${k.jvmName};") }
+        for (l in body.captures) { loadRaw(l); captured.append(travel(l)) }
+        val impl = "($captured${own.joinToString("")})$back"
+        val name = cls.lambdaMethod(this.name, cls.around[this.name + this.desc] ?: (this.name to this.desc), impl, own, e, body, back, env)
+        val instance = "(" + params.indices.joinToString("") { i -> if (isBare(erasedParams[i])) erasedParams[i] else reference(params[i].type) } + ")" +
+            erased.substringAfter(')').let { r -> if (r == NONE || isBare(r)) r else if (back == UNIT) UNIT else if (isPrimitive(back)) "L${boxOf(back)};" else back }
         // An override with a narrower result needs the interface's own bridges.
-        mv.visitInvokeDynamicInsn(method, "($captured)L$owner;", lambdaFactory, AsmType.getType(erased),
-            Handle(Opcodes.H_INVOKESTATIC, cls.name, name, impl, cls.isInterface), AsmType.getType(instance))
+        mv.visitInvokeDynamicInsn(method, "($captured)L$owner;", lambdaFactory, AsmType.getType(raw(erased)),
+            Handle(Opcodes.H_INVOKESTATIC, cls.name, name, raw(impl), cls.isInterface), AsmType.getType(raw(instance)))
         return "L$owner;"
     }
 
@@ -1429,8 +1506,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         val name = cls.samMethod(function, arity, erased)
         val impl = "(L$function;" + erased.substring(1)
-        mv.visitInvokeDynamicInsn(method, "(L$function;)L$owner;", lambdaFactory, AsmType.getType(erased),
-            Handle(Opcodes.H_INVOKESTATIC, cls.name, name, impl, cls.isInterface), AsmType.getType(erased))
+        mv.visitInvokeDynamicInsn(method, "(L$function;)L$owner;", lambdaFactory, AsmType.getType(raw(erased)),
+            Handle(Opcodes.H_INVOKESTATIC, cls.name, name, raw(impl), cls.isInterface), AsmType.getType(raw(erased)))
         return "L$owner;"
     }
 
@@ -1497,10 +1574,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val saved = env
         var self: Self? = null
         if (e.dispatch != null) {
-            gen(e.dispatch, "L${f.owner!!.jvmName};")
-            val slot = alloc(OBJECT)
-            store(OBJECT, slot)
-            self = Self(f.owner!!, slot)
+            val d = if (f.onValue) selfDesc(f.owner!!) else "L${f.owner!!.jvmName};"
+            gen(e.dispatch, d)
+            val slot = alloc(d)
+            store(d, slot)
+            self = Self(f.owner!!, slot, d)
         }
         // Only reified arguments are substituted. The rest of the body is erased as in its own method.
         val reified = f.typeParams.indices.filter { f.typeParams[it].reified }
@@ -1521,7 +1599,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 if (f.params[i].vararg != null && !f.params[i].default) {
                     val d = descOf(l.type, types)
                     int(0)
-                    newArray(d.substring(1))
+                    newArray(raw(d).substring(1))
                     val slot = alloc(d)
                     store(d, slot)
                     inner.slots[l] = Slot(slot, d, false)
@@ -1561,17 +1639,18 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         for (i in f.params.indices) { arguments.add(e.args[i]); types.add(e.paramTypes.getOrNull(i) ?: f.params[i].type) }
         val inlined = BooleanArray(arguments.size) { it >= shift && plan.inlined[it - shift] }
         val defaults = f.params.indices.any { e.args[it] == null && f.params[it].default }
-        return expand(code, arguments, types, inlined, if (defaults) e else null, f.typeParams, e.typeArgs, e.order?.map { it + shift }, f.params)
+        return expand(code, if (defaults) defaultDesc(f, f.desc()) else f.desc(), arguments, types, inlined, if (defaults) e else null, f.typeParams, e.typeArgs, e.order?.map { it + shift }, f.params)
     }
 
     /** Copies the bytecode of a library function here, with [inlined] arguments expanded where it invokes them. */
     private fun expand(
-        code: InlineCode, arguments: List<Expr?>, types: List<Type?>, inlined: BooleanArray?, defaults: Call?, params: List<TypeParam>, typeArgs: List<Type>,
+        code: InlineCode, shape: String, arguments: List<Expr?>, types: List<Type?>, inlined: BooleanArray?, defaults: Call?, params: List<TypeParam>, typeArgs: List<Type>,
         order: List<Int>? = null, symbols: List<Param> = emptyList(),
     ): String {
         val node = code.node
         val static = node.access and Opcodes.ACC_STATIC != 0
-        val descs = (if (static) emptyList() else listOf("L${code.owner};")) + paramDescs(node.desc)
+        if (raw(shape) != node.desc) decline("shape of an inline function")
+        val descs = (if (static) emptyList() else listOf("L${code.owner};")) + paramDescs(shape)
         val base = next
         next += node.maxLocals
         val offsets = IntArray(descs.size)
@@ -1610,7 +1689,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             op(Opcodes.ACONST_NULL)
             store(OBJECT, base + offsets.last())
         }
-        val result = node.desc.substringAfter(')')
+        val result = shape.substringAfter(')')
         val reified = HashMap<String, Type>()
         for ((i, p) in params.withIndex()) if (p.reified) reified[p.name] = kotlin(typeArgs[i])
         if (code.catches) isolated(result) { copy(code, base, lambdas, reified, result) } else copy(code, base, lambdas, reified, result)

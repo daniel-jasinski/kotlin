@@ -513,7 +513,7 @@ class Module(val name: String, val library: Library) {
     }
 
     fun arrayOf(element: Type): Type {
-        if (element is ClassType && !element.nullable && element.symbol.id in primitives) return library.classOrNull(element.symbol.id + "Array")!!.plain(false)
+        if (element is ClassType && !element.nullable && (element.symbol.id in primitives || element.symbol.id in unsignedIntegers)) return library.classOrNull(element.symbol.id + "Array")!!.plain(false)
         return Builtins.array(element, Variance.OUT)
     }
 
@@ -622,7 +622,7 @@ class Module(val name: String, val library: Library) {
         f.jvmOwner = owner?.jvmName ?: file.facade
         f.notes = notes(ast, n)
         val notes = annotations(ast, n)
-        notes["JvmName"]?.let { f.jvmName = stringArgument(ast, it) ?: decline("JvmName argument") }
+        notes["JvmName"]?.let { f.jvmName = stringArgument(ast, it) ?: decline("JvmName argument"); f.explicitName = true }
         if ("JvmStatic" in notes || "JvmOverloads" in notes || "Synchronized" in notes || "Throws" in notes) decline("JVM annotation")
         when {
             result >= 0 -> f.result = typeOf(file, result, inner)
@@ -721,14 +721,15 @@ class Module(val name: String, val library: Library) {
         p.jvmOwner = holder
         val suffix = if (p.visibility == Visibility.INTERNAL && owner != null) "\$" + sanitize(name) else ""
         val special = if (p.isOverride && owner != null) owner.supertypes.sortedBy { it.symbol.isInterface }.firstNotNullOfOrNull { parent ->
-            parent.symbol.allProperties(p.name).firstOrNull()?.symbol?.takeIf { it.origin != Origin.BUILTIN && (it.visibility != Visibility.INTERNAL || p.visibility == Visibility.INTERNAL) }?.getter?.name
+            parent.symbol.allProperties(p.name).firstOrNull()?.symbol?.takeIf { it.origin != Origin.BUILTIN && (it.visibility != Visibility.INTERNAL || p.visibility == Visibility.INTERNAL) }?.getter?.base
         } else null
         val plain = !p.customGetter && p.visibility == Visibility.PRIVATE && !p.delegated && p.hasField
         if (!p.isConst && !p.jvmField) {
-            if (!plain) p.getter = Accessor(special ?: (JvmAbi.getterName(p.name) + suffix), null)
+            // Only Java could call the getter of what a value class holds.
+            if (!plain && !(p.onValue && p.param != null && p.visibility != Visibility.PUBLIC)) p.getter = accessor(p, special ?: (JvmAbi.getterName(p.name) + suffix), setter = false)
             val setterSuffix = if (p.setterVisibility == Visibility.INTERNAL && owner != null) "\$" + sanitize(name) else ""
             if (p.isVar && !(p.setterVisibility == Visibility.PRIVATE && p.setterNode.let { it < 0 || !(p.file!!.ast.has(it, BLOCK) || p.file!!.ast.has(it, EQ)) } && !p.delegated))
-                p.setter = Accessor(JvmAbi.setterName(p.name) + setterSuffix, null)
+                p.setter = accessor(p, JvmAbi.setterName(p.name) + setterSuffix, setter = true)
         }
         if (p.hasField) {
             p.fieldName = p.name

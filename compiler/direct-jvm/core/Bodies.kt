@@ -176,6 +176,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 val e = if (expected != null && expected == Builtins.unit) statement(s) else value(s, expected, dependent)
                 body.add(e.also { it.line = ast.line(ast.start(s)) })
                 type = if (expected == Builtins.unit) Builtins.unit else e.type
+            } else if (ast.kind(s) == DESTRUCTURING_DECLARATION) {
+                // Its variables belong to this block.
+                (statement(s) as Block).body.mapTo(body) { Discard(it) }
             } else body.add(Discard(statement(s)))
         }
         if (flow.dead && (!asValue || type == Builtins.unit)) type = Builtins.nothing
@@ -1250,8 +1253,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun integer(raw: String): Expr {
         if (raw.endsWith('_') || raw.contains("_L") || raw.startsWith("0") && raw.length > 1 && raw[1].isDigit()) decline("malformed literal")
-        if (raw.endsWith('u', true) || raw.endsWith("uL", true)) decline("unsigned literal")
         val long = raw.endsWith('L')
+        if (raw.endsWith('u', true) || raw.endsWith("uL", true)) return unsigned(raw.removeSuffix("L").dropLast(1), long)
         val text = raw.removeSuffix("L").replace("_", "")
         val value = when {
             text.startsWith("0x", true) -> text.drop(2).toULongOrNull(16)?.toLong()
@@ -1260,6 +1263,17 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         } ?: decline("literal out of range")
         if ((text.startsWith("0x", true) || text.startsWith("0b", true)) && value < 0) decline("literal out of range")
         return Const(value, if (long) Builtins.long else LitType(value))
+    }
+
+    private fun unsigned(raw: String, long: Boolean): Expr {
+        if (raw.endsWith('_')) decline("malformed literal")
+        val text = raw.replace("_", "")
+        val value = when {
+            text.startsWith("0x", true) -> text.drop(2).toULongOrNull(16)
+            text.startsWith("0b", true) -> text.drop(2).toULongOrNull(2)
+            else -> text.toULongOrNull()
+        } ?: decline("literal out of range")
+        return Const(value.toLong(), if (long) Builtins.ulong else LitType(value.toLong(), unsigned = true))
     }
 
     private fun floating(raw: String): Expr {
@@ -1866,7 +1880,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun foldLiterals(e: Expr): Expr? {
-        if (e !is Call || e.fn.owner?.id.let { it != "kotlin/Int" && !(it == "kotlin/Long" && e.fn.name == "unaryMinus") } || e.dispatch !is Const || (e.dispatch.type !is LitType)) return null
+        if (e !is Call || e.fn.owner?.id.let { it != "kotlin/Int" && !(it == "kotlin/Long" && e.fn.name == "unaryMinus") } || e.dispatch !is Const || (e.dispatch.type !is LitType) || (e.dispatch.type as LitType).unsigned) return null
         val a = (e.dispatch.type as LitType).value
         val arg = e.args.firstOrNull()
         if (e.args.size > 1 || arg != null && !(arg is Const && arg.type is LitType)) return null
@@ -2017,6 +2031,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val q = b.type
         if (!admitsNull(p) || !admitsNull(q) || isNull(a) == isNull(b)) if (!isNull(a) && !isNull(b)) checkComparable(p, q, identity)
         if (identity && (primitive(p) || primitive(q)) && !(isNull(a) || isNull(b)) && !(p == q && p.symbol!!.id in whole)) decline("identity of a primitive")
+        if (identity && !isNull(a) && !isNull(b) && (memberTypesOf(p) + memberTypesOf(q)).any { it.symbol.value }) decline("identity of a value class")
         val e = nullSafeEquality(a, b, negated)?.takeIf { !identity } ?: Equals(a, b, identity, negated)
         var same = flow
         var different = flow
@@ -2059,6 +2074,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun literalOperand(e: Expr, lit: LitType, other: Type) {
         val o = other.with(false)
+        // Unsigned numbers of different types cannot be compared, and a literal has a type of its own here.
+        if (lit.unsigned) { e.type = lit.default(); return }
         e.type = if (o is ClassType && o.symbol.id in integers) { if (!lit.fits(o)) decline("literal out of range"); o } else lit.default()
     }
 

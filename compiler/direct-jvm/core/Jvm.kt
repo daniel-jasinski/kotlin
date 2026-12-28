@@ -20,10 +20,49 @@ private val unboxed = boxes.entries.associate { (k, v) -> "L$v;" to k }
 internal fun isPrimitive(desc: String) = desc.length == 1 && desc != NONE
 internal fun boxOf(desc: String): String = boxes.getValue(desc)
 internal fun unboxedOf(desc: String): String? = unboxed[desc]
-internal fun sizeOf(desc: String) = if (desc == "J" || desc == "D") 2 else if (desc == NONE) 0 else 1
+internal fun sizeOf(desc: String): Int = if (isMarked(desc)) sizeOf(raw(desc)) else if (desc == "J" || desc == "D") 2 else if (desc == NONE) 0 else 1
 
 /** The name a type instruction takes: arrays keep their descriptor. */
-internal fun internalName(desc: String): String = if (desc[0] == 'L') desc.substring(1, desc.length - 1) else desc
+internal fun internalName(desc: String): String = if (desc[0] == 'L') desc.substring(1, desc.length - 1) else raw(desc).let { if (it === desc) it else internalName(it) }
+
+/*
+ * Where its static type is known, a value of a value class is only what its one
+ * field holds. The descriptors here say so with a mark in front: `:A;I` is an
+ * `A` that is held as an int, `>S;Ljava/lang/String;` an `S?` whose null is the
+ * null of the string. A conversion between a marked descriptor and any other
+ * boxes or takes out of the box. No name from Kotlin contains a mark. The marks
+ * are gone from everything that reaches a class file.
+ */
+private const val MARK = ':'
+private const val NULLABLE_MARK = '>'
+
+/** Whether the JVM holds a value of a value class without its box. */
+internal fun isMarked(desc: String): Boolean = desc[0].let { it == MARK || it == NULLABLE_MARK }
+internal fun marksNull(desc: String): Boolean = desc[0] == NULLABLE_MARK
+
+/** Whether the value has to be put into an object where a reference is wanted. */
+internal fun isBare(desc: String): Boolean = isPrimitive(desc) || isMarked(desc)
+
+/** The value class of a marked descriptor. */
+internal fun markOf(desc: String): String = desc.substring(1, desc.indexOf(';'))
+
+/** The type of the box. Every other type stays. */
+internal fun boxed(desc: String): String = if (isPrimitive(desc)) "L${boxOf(desc)};" else if (isMarked(desc)) "L${markOf(desc)};" else desc
+
+/** The unboxed form of the unsigned numbers by their boxes. */
+internal val unsigned: Map<String, String> = mapOf("UInt" to "I", "ULong" to "J", "UShort" to "S", "UByte" to "B").entries.associate { (n, d) -> "Lkotlin/$n;" to ":kotlin/$n;$d" }
+
+/** What the JVM knows of a descriptor of a value or a method. */
+internal fun raw(desc: String): String {
+    if (desc.indexOf(MARK) < 0 && desc.indexOf(NULLABLE_MARK) < 0) return desc
+    val out = StringBuilder(desc.length)
+    var i = 0
+    while (i < desc.length) {
+        val c = desc[i]
+        if (c == MARK || c == NULLABLE_MARK) i = desc.indexOf(';', i) + 1 else { out.append(c); i++ }
+    }
+    return out.toString()
+}
 
 /** Follows the variables that inference has fixed. */
 internal fun settled(t: Type): Type = if (!t.mentionsVar()) t else zonker.zonk(t)
@@ -37,12 +76,13 @@ internal fun descOf(type: Type, reified: Subst = Subst.NONE): String {
         is ParamType -> {
             val bound = t.param.bounds.firstOrNull { it.let { b -> b is ClassType && !b.symbol.isInterface || b is ParamType } } ?: t.param.bounds.firstOrNull() ?: Builtins.anyOrNull
             val desc = descOf(bound, reified)
-            if (isPrimitive(desc) && t.nullable) "L${boxOf(desc)};" else desc
+            if (bound.classType?.symbol?.value == true) decline("type parameter bounded by a value class")
+            if (t.nullable) boxed(desc) else desc
         }
-        is FlexType -> descOf(t.lower, reified).let { if (isPrimitive(it)) "L${boxOf(it)};" else it }
+        is FlexType -> boxed(descOf(t.lower, reified))
         is LitType -> descOf(t.default(), reified)
         is CapturedType -> descOf(if (t.nullable) t.upper.with(true) else t.upper, reified)
-        is InterType -> descOf(t.parts.firstOrNull { p -> p.classType?.symbol?.isInterface == false } ?: t.parts[0], reified).let { if (isPrimitive(it) && t.nullable) "L${boxOf(it)};" else it }
+        is InterType -> descOf(t.parts.firstOrNull { p -> p.classType?.symbol?.isInterface == false } ?: t.parts[0], reified).let { if (t.nullable) boxed(it) else it }
         is VarType -> decline("type is not inferred")
     }
 }
@@ -58,12 +98,31 @@ private fun classDesc(t: ClassType, reified: Subst): String {
         return "[" + referenceDesc(a.type, reified)
     }
     if (id == "kotlin/Nothing") return VOID
-    if (t.symbol.value) decline("value class")
+    if (t.symbol.value) {
+        val held = heldDesc(t.symbol)
+        if (!t.nullable) return "$MARK${t.symbol.jvmName};$held"
+        return if (isPrimitive(held) || holdsNull(t.symbol)) "L${t.symbol.jvmName};" else "$NULLABLE_MARK${t.symbol.jvmName};$held"
+    }
     return "L${t.symbol.jvmName};"
 }
 
+/** What the field of a value class holds, without marks. Type arguments do not matter. */
+internal fun heldDesc(c: ClassSymbol): String = raw(descOf(c.underlying ?: decline("value class without a field")))
+
+/** Whether null can be a value of the field of a value class. */
+internal fun holdsNull(c: ClassSymbol): Boolean = c.underlying!!.let { t -> admitsNull(t) || t.classType?.symbol?.takeIf { it.value }?.let { holdsNull(it) } == true }
+
+/** `this` in the members of a value class. */
+internal fun selfDesc(c: ClassSymbol): String = "$MARK${c.jvmName};${heldDesc(c)}"
+
+/** Whether the JVM has the member as a static method that takes the unboxed value first. */
+internal val CallableSymbol.onValue: Boolean get() = owner?.value == true && !isStatic && !(this is FunctionSymbol && (isConstructor || onlyOnBox))
+
+/** The one property of a value class that has a field. */
+internal fun PropertySymbol.isUnderlying(): Boolean = owner?.value == true && receiver == null && name == owner!!.underlyingName
+
 /** The type as a reference, boxed when it is a primitive. */
-internal fun referenceDesc(type: Type, reified: Subst = Subst.NONE): String = descOf(type, reified).let { if (isPrimitive(it)) "L${boxOf(it)};" else it }
+internal fun referenceDesc(type: Type, reified: Subst = Subst.NONE): String = boxed(descOf(type, reified))
 
 internal fun slotDesc(type: Type, reified: Subst = Subst.NONE): String = descOf(type, reified).let { if (it == VOID) OBJECT else it }
 
@@ -94,39 +153,112 @@ internal object SpecialNames {
 internal fun FunctionSymbol.resultDesc(): String = desc().substringAfter(')')
 
 /** The JVM name, which an override takes from what it overrides. */
-internal fun FunctionSymbol.binaryName(): String = memberNames.nameOf(this)
+internal fun FunctionSymbol.binaryName(): String {
+    if (origin != Origin.SOURCE) return memberNames.nameOf(this)
+    mangled?.let { return it }
+    val c = owner
+    if (isConstructor) return if (c!!.value) "constructor-impl" else jvmName
+    val hash = hash(listOfNotNull(receiver) + params.map { it.type }, result.takeIf { c != null })
+    val name = if (hash == null && !onValue || explicitName) jvmName else mangle(jvmName, name, hash)
+    return name.also { mangled = it }
+}
+
+/** What ends the parameters of a synthetic constructor. */
+internal const val MARKER = "Lkotlin/jvm/internal/DefaultConstructorMarker;"
+
+/** The name of the instance method of a value class that stands for the static one, for what sees only the box. */
+internal fun boxName(f: FunctionSymbol): String = f.binaryName().let { n -> if (!f.onValue || "-impl" !in n) n else f.jvmName }
+internal fun boxName(a: Accessor): String = if ("-impl" in a.name) a.base else a.name
+
+/** The descriptor of a member of a value class without the value. */
+internal fun boxDesc(s: CallableSymbol, desc: String): String = if (s.onValue && desc.startsWith("($MARK${s.owner!!.jvmName};")) "(" + desc.substring(1 + selfDesc(s.owner!!).length) else desc
+
+/** Puts the hash behind the declared name. The mark of an internal member stays last. */
+internal fun mangle(jvmName: String, name: String, hash: String?): String {
+    if ('-' in jvmName) return if (jvmName.substringAfterLast('-') == (hash ?: "impl")) jvmName else decline("override of a mangled member")
+    val end = if (jvmName.startsWith("$name$")) name.length else jvmName.length
+    return jvmName.substring(0, end) + "-" + (hash ?: "impl") + jvmName.substring(end)
+}
+
+/** The accessor of a source property, whose name takes the hash once the types are known. */
+internal fun accessor(p: PropertySymbol, base: String, setter: Boolean): Accessor = Accessor(base, null) {
+    val hash = hash(listOfNotNull(p.receiver, if (setter) p.type else null), p.type.takeIf { !setter && p.owner != null })
+    if (hash == null && (!p.onValue || p.isUnderlying())) base
+    else mangle(base, if (setter) org.jetbrains.kotlin.load.java.JvmAbi.setterName(p.name) else org.jetbrains.kotlin.load.java.JvmAbi.getterName(p.name), hash)
+}
+
+/**
+ * Tells apart the functions whose parameters differ only in value classes. Null
+ * when the signature has none that count: a parameter of any value class but
+ * `Result`, or the [result] of a member.
+ */
+internal fun hash(params: List<Type>, result: Type?): String? {
+    fun valueOf(t: Type): ClassType? = settled(t).classType?.takeIf { it.symbol.value }
+    val back = result?.let(::valueOf)
+    if (back == null && params.none { p -> valueOf(p)?.let { it.symbol.id != "kotlin/Result" } == true }) return null
+    val text = StringBuilder()
+    fun add(t: ClassType?) { if (t == null) text.append('_') else text.append('L').append(t.symbol.id.removePrefix("/").replace('/', '.')).append(if (t.nullable) "?" else "").append(';') }
+    for (p in params) add(valueOf(p))
+    if (back != null) { text.append(':'); add(back) }
+    val digest = java.security.MessageDigest.getInstance("MD5").digest(text.toString().toByteArray()).copyOfRange(0, 5)
+    return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+}
+
+/** Whether Java must not see the constructor, because a call could confuse the value classes of its parameters. */
+internal val FunctionSymbol.isHiddenConstructor: Boolean get() =
+    isConstructor && !owner!!.value && visibility != Visibility.PRIVATE && params.any { p -> settled(p.type).classType?.symbol?.let { it.value && it.id != "kotlin/Result" } == true }
+
+/** Marks what a descriptor from a class file says about value classes only by its Kotlin types. */
+private fun marked(desc: String, types: List<Type>, result: Type?): String {
+    fun mark(d: String, t: Type): String {
+        val c = settled(t).classType ?: return d
+        if (!c.symbol.value) return d
+        val m = descOf(c)
+        return if (raw(m) == d && isMarked(m)) m else if (d == boxed(m)) d else decline("shape of a value class")
+    }
+    if (types.none { settled(it).classType?.symbol?.value == true } && result?.let { settled(it).classType?.symbol?.value } != true) return desc
+    val back = desc.substringAfter(')')
+    return paramDescs(desc).withIndex().joinToString("", "(", ")") { (i, d) -> types.getOrNull(i)?.let { mark(d, it) } ?: d } + if (result == null) back else mark(back, result)
+}
 
 internal fun FunctionSymbol.desc(): String {
-    jvmDesc?.let { return it }
+    typedDesc?.let { return it }
+    jvmDesc?.let { d ->
+        if (origin != Origin.KOTLIN) return d
+        val self = if (onValue) listOf(owner!!.self) else emptyList()
+        return marked(d, self + listOfNotNull(receiver) + params.map { it.type }, result.takeIf { !isConstructor || owner!!.value }).also { typedDesc = it }
+    }
     val text = StringBuilder("(")
     val o = owner
+    if (onValue) text.append(selfDesc(o!!))
     if (isConstructor) {
         if (o!!.kind == ClassKind.ENUM && o is SourceClass) text.append("Ljava/lang/String;I")
         if (o.inner) text.append("L${o.outer!!.jvmName};")
     }
     receiver?.let { text.append(descOf(it)) }
     // Java would take `remove(int)` for the removal by index.
-    if (isOverride && name == "remove" && params.size == 1 && descOf(params[0].type) == "I" && o!!.ancestry.keys.any { it.id == "kotlin/collections/MutableCollection" }) text.append("Ljava/lang/Integer;")
+    if (isOverride && name == "remove" && params.size == 1 && raw(descOf(params[0].type)) == "I" && o!!.ancestry.keys.any { it.id == "kotlin/collections/MutableCollection" }) text.append(referenceDesc(params[0].type))
     else for (p in params) text.append(descOf(p.type))
     text.append(')')
-    if (isConstructor) text.append(NONE) else {
+    if (isConstructor) text.append(if (o!!.value) selfDesc(o) else NONE) else {
         val r = returnDesc(result)
         text.append(if (isPrimitive(r) && boxedResult(this)) "L${boxOf(r)};" else r)
     }
-    return text.toString().also { jvmDesc = it }
+    return text.toString().also { typedDesc = it }
 }
 
 internal fun getterDesc(p: PropertySymbol): String {
-    p.getter?.desc?.let { return it }
+    val self = p.onValue && !p.isUnderlying()
+    p.getter?.desc?.let { d -> return if (p.origin == Origin.KOTLIN) marked(d, listOfNotNull(if (self) p.owner!!.self else null, p.receiver), p.type) else d }
     val r = descOf(p.type)
-    return "(" + (p.receiver?.let { descOf(it) } ?: "") + ")" + if (isPrimitive(r) && boxedResult(p)) "L${boxOf(r)};" else r
+    return "(" + (if (self) selfDesc(p.owner!!) else "") + (p.receiver?.let { descOf(it) } ?: "") + ")" + if (isPrimitive(r) && boxedResult(p)) "L${boxOf(r)};" else r
 }
 
 /** The method that carries the annotations of a property. */
 internal fun annotationsName(p: PropertySymbol) = (p.getter?.name ?: org.jetbrains.kotlin.load.java.JvmAbi.getterName(p.name)) + "\$annotations"
 internal fun annotationsDesc(p: PropertySymbol) = "(" + (p.receiver?.let { descOf(it) } ?: "") + ")V"
-internal fun setterDesc(p: PropertySymbol): String = p.setter?.desc ?: ("(" + (p.receiver?.let { descOf(it) } ?: "") + descOf(p.type) + ")V")
-internal fun fieldDesc(p: PropertySymbol): String = p.fieldDesc ?: descOf(p.type)
+internal fun setterDesc(p: PropertySymbol): String = p.setter?.desc?.let { d -> if (p.origin == Origin.KOTLIN) marked(d, listOfNotNull(if (p.onValue) p.owner!!.self else null, p.receiver, p.type), null) else d } ?: ("(" + (if (p.onValue) selfDesc(p.owner!!) else "") + (p.receiver?.let { descOf(it) } ?: "") + descOf(p.type) + ")V")
+internal fun fieldDesc(p: PropertySymbol): String = p.fieldDesc?.let { d -> if (p.origin == Origin.KOTLIN && settled(p.type).classType?.symbol?.value == true) marked("()$d", emptyList(), p.type).substring(2) else d } ?: descOf(p.type)
 
 /** Splits a method descriptor into its parameter descriptors. */
 internal fun paramDescs(desc: String): List<String> {
@@ -134,6 +266,7 @@ internal fun paramDescs(desc: String): List<String> {
     var i = 1
     while (desc[i] != ')') {
         val start = i
+        while (desc[i] == MARK || desc[i] == NULLABLE_MARK) i = desc.indexOf(';', i) + 1
         while (desc[i] == '[') i++
         i = if (desc[i] == 'L') desc.indexOf(';', i) + 1 else i + 1
         result.add(desc.substring(start, i))

@@ -77,11 +77,15 @@ class VarType(val v: InferVar, override val nullable: Boolean, val definite: Boo
     override fun toString() = "$v" + if (nullable) "?" else ""
 }
 
-/** The type of an integer literal, or of constant arithmetic on literals, before its context fixes it. */
-/** An integer literal, or [computed] from literals, which leaves only Int and Long to choose from. */
-class LitType(val value: Long, override val nullable: Boolean = false, val computed: Boolean = false) : Type() {
-    override fun with(nullable: Boolean): Type = if (nullable == this.nullable) this else LitType(value, nullable, computed)
-    override fun equals(other: Any?) = other is LitType && other.value == value && other.nullable == nullable && other.computed == computed
+/**
+ * The type of an integer literal before its context fixes it.
+ *
+ * One [computed] from other literals leaves only Int and Long to choose from.
+ * An [unsigned] one keeps its value as the bits of a Long.
+ */
+class LitType(val value: Long, override val nullable: Boolean = false, val computed: Boolean = false, val unsigned: Boolean = false) : Type() {
+    override fun with(nullable: Boolean): Type = if (nullable == this.nullable) this else LitType(value, nullable, computed, unsigned)
+    override fun equals(other: Any?) = other is LitType && other.value == value && other.nullable == nullable && other.computed == computed && other.unsigned == unsigned
     override fun hashCode() = value.hashCode()
     override fun toString() = "literal"
 }

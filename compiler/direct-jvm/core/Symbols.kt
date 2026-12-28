@@ -16,6 +16,10 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
     open val inner: Boolean get() = false
     open val data: Boolean get() = false
     open val value: Boolean get() = false
+
+    /** The type and the name of the one property of a value class that has a field. */
+    open val underlying: Type? get() = null
+    open val underlyingName: String? get() = null
     open val functional: Boolean get() = false
     open val companionObject: Boolean get() = false
 
@@ -245,8 +249,20 @@ class FunctionSymbol(name: String) : CallableSymbol(name) {
     var stableNames = true
     var jvmName: String = name
 
-    /** Null until the back end erases the declared types. */
+    /** Whether a value class has it only as a method of the box. */
+    var onlyOnBox = false
+
+    /** The name in `@JvmName`, which nothing changes. */
+    var explicitName = false
+
+    /** The descriptor in the class file of a compiled function. */
     var jvmDesc: String? = null
+
+    /** The descriptor with the marks of value classes, null until the back end asks. */
+    var typedDesc: String? = null
+
+    /** The JVM name with the hash of its value classes, null until the back end asks. */
+    var mangled: String? = null
 
     /** Marks a constructor or function that a SAM conversion or an intrinsic replaces. */
     var intrinsic: String? = null
@@ -308,7 +324,10 @@ class PropertySymbol(name: String) : CallableSymbol(name) {
     override fun toString() = (owner?.id ?: pack) + "." + name
 }
 
-class Accessor(val name: String, val desc: String?)
+/** [base] is the name as far as it does not depend on the type of the property, which its body may have to tell. */
+class Accessor(val base: String, val desc: String?, private val mangled: (() -> String)? = null) {
+    val name: String by lazy(LazyThreadSafetyMode.PUBLICATION) { mangled?.invoke() ?: base }
+}
 
 /** A local variable, parameter or temporary. */
 class Local(val name: String, var type: Type, val isVar: Boolean) {
@@ -366,6 +385,8 @@ object Builtins {
     val boolean by type("kotlin/Boolean")
     val int by type("kotlin/Int")
     val long by type("kotlin/Long")
+    val uint by type("kotlin/UInt")
+    val ulong by type("kotlin/ULong")
     val short by type("kotlin/Short")
     val byte by type("kotlin/Byte")
     val char by type("kotlin/Char")

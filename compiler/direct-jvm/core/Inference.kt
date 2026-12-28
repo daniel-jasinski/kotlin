@@ -231,7 +231,7 @@ class Infer {
         if (lowers.isNotEmpty()) {
             val joined = join(lowers)
             if (joined is LitType) {
-                uppers.firstOrNull { it is ClassType && it.symbol.id in primitives && joined.fits(it) }?.let { return it.with(joined.nullable) }
+                uppers.firstOrNull { it is ClassType && (it.symbol.id in primitives || it.symbol.id in unsignedIntegers) && joined.fits(it) }?.let { return it.with(joined.nullable) }
                 return joined.default()
             }
             // Null alone does not say what the variable is, if a use of the result does.
@@ -271,10 +271,13 @@ class Infer {
         if (rest.isEmpty()) return if (nullable) Builtins.nothingOrNull else Builtins.nothing
         if (rest.size == 1) return if (nullable) rest[0].with(true) else rest[0]
         val lits = rest.filterIsInstance<LitType>()
-        if (lits.size == rest.size) return LitType(lits.maxByOrNull { kotlin.math.abs(it.value.toDouble()) }!!.value, nullable, lits.any { it.computed })
+        if (lits.size == rest.size) {
+            if (lits.all { it.unsigned }) return LitType(lits.maxOf { it.value.toULong() }.toLong(), nullable, false, true)
+            if (lits.none { it.unsigned }) return LitType(lits.maxByOrNull { kotlin.math.abs(it.value.toDouble()) }!!.value, nullable, lits.any { it.computed })
+        }
         var plain = rest.filter { it !is LitType }.map { it.with(false) }.distinct()
         if (lits.isNotEmpty()) {
-            val number = plain.filterIsInstance<ClassType>().singleOrNull { it.symbol.id in integers }
+            val number = plain.filterIsInstance<ClassType>().singleOrNull { it.symbol.id in integers || it.symbol.id in unsignedIntegers }
             if (number == null || lits.any { !it.fits(number) }) plain = (plain + lits.map { it.default().with(false) }).distinct()
         }
         val best = plain.firstOrNull { u -> plain.all { it === u || check { sub(it, u) } } }
@@ -357,8 +360,16 @@ class Infer {
 }
 
 internal val integers = setOf("kotlin/Int", "kotlin/Long", "kotlin/Short", "kotlin/Byte")
+internal val unsignedIntegers = setOf("kotlin/UInt", "kotlin/ULong", "kotlin/UShort", "kotlin/UByte")
 
-internal fun LitType.fits(t: ClassType): Boolean = when (t.symbol.id) {
+internal fun LitType.fits(t: ClassType): Boolean = if (unsigned) when (t.symbol.id) {
+    "kotlin/UInt" -> value.toULong() <= UInt.MAX_VALUE
+    "kotlin/ULong", "kotlin/Any" -> true
+    "kotlin/UShort" -> value.toULong() <= UShort.MAX_VALUE
+    "kotlin/UByte" -> value.toULong() <= UByte.MAX_VALUE
+    "kotlin/Comparable" -> t.args[0].let { it.variance == Variance.STAR || it.type == default().with(false) }
+    else -> false
+} else when (t.symbol.id) {
     "kotlin/Int" -> value in Int.MIN_VALUE..Int.MAX_VALUE
     "kotlin/Long" -> true
     "kotlin/Short" -> !computed && value in Short.MIN_VALUE..Short.MAX_VALUE
@@ -368,4 +379,4 @@ internal fun LitType.fits(t: ClassType): Boolean = when (t.symbol.id) {
     else -> false
 }
 
-internal fun LitType.default(): Type = (if (value in Int.MIN_VALUE..Int.MAX_VALUE) Builtins.int else Builtins.long).with(nullable)
+internal fun LitType.default(): Type = (if (unsigned) (if (value.toULong() <= UInt.MAX_VALUE) Builtins.uint else Builtins.ulong) else if (value in Int.MIN_VALUE..Int.MAX_VALUE) Builtins.int else Builtins.long).with(nullable)

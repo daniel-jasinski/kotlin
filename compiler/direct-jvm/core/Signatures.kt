@@ -65,12 +65,25 @@ internal class SignatureWriter {
             is ClassType -> classType(t, mode, boxed)
             is FlexType -> type(t.upper, mode, boxed)
             is CapturedType -> type(if (t.nullable) t.upper.with(true) else t.upper, mode, boxed)
-            else -> out.append(if (boxed) referenceDesc(t) else descOf(t))
+            else -> out.append(if (boxed) referenceDesc(t) else raw(descOf(t)))
         }
+    }
+
+    /** A value class shows the bound of a type parameter where it holds a value of that type or an array of them. */
+    private fun bound(t: Type): Type = when {
+        t is ParamType -> bound(t.param.bounds.let { b -> b.firstOrNull { it is ParamType || it.symbol?.isInterface == false } ?: b.firstOrNull() } ?: Builtins.anyOrNull)
+        t is ClassType && t.symbol.id == "kotlin/Array" && t.args[0].type is ParamType -> ClassType(t.symbol, listOf(Arg(t.args[0].variance, bound(t.args[0].type))), t.nullable)
+        else -> t
     }
 
     private fun classType(t: ClassType, mode: Mode, boxed: Boolean) {
         val c = t.symbol
+        if (c.value && !boxed && isMarked(descOf(t))) {
+            val u = c.underlying!!
+            val held = bound(u)
+            type(if (held === u) substOf(t)(u) else held, if (t.args.isEmpty()) Mode.ARGUMENT else mode, held !== u && !isPrimitive(heldDesc(c)))
+            return
+        }
         if (c.id == "kotlin/Array") {
             val a = t.args[0]
             out.append('[')
@@ -82,7 +95,7 @@ internal class SignatureWriter {
             return
         }
         val raw = t.args.indices.any { i -> val a = t.args[i]; a.variance != Variance.STAR && settled(a.type).isNothing().let { it != null && (it || c.params[i].variance != Variance.IN) } }
-        if (t.args.isEmpty() || raw) { out.append(if (boxed) referenceDesc(t) else descOf(t)); return }
+        if (t.args.isEmpty() || raw) { out.append(if (boxed) referenceDesc(t) else raw(descOf(t))); return }
         val chain = ArrayList<Pair<ClassSymbol, List<Arg>>>()
         var k: ClassSymbol? = c
         var rest = t.args
@@ -197,16 +210,26 @@ internal fun collectionSignature(f: FunctionSymbol, name: String, desc: String, 
         "removeAll", "retainAll" -> if (desc == "(Ljava/util/Collection;)Z" && over("MutableCollection")) "(Ljava/util/Collection<*>;)Z" else signature
         "containsKey", "containsValue" -> if (erased && desc.endsWith(")Z") && over("Map")) null else signature
         "indexOf", "lastIndexOf" -> if (erased && desc.endsWith(")I") && over("List")) null else signature
-        "get" -> if (erased && over("Map")) "($OBJECT" + signature.substringAfter(';') else signature
-        "getOrDefault" -> if (desc.startsWith("($OBJECT") && f.params.size == 2 && over("Map")) "($OBJECT" + signature.substringAfter(';') else signature
+        "get" -> if (erased && over("Map")) "($OBJECT" + afterFirst(signature) else signature
+        "getOrDefault" -> if (desc.startsWith("($OBJECT") && f.params.size == 2 && over("Map")) "($OBJECT" + afterFirst(signature) else signature
         "remove" -> when {
             erased && desc.endsWith(")Z") && over("MutableCollection") -> null
-            erased && over("MutableMap") -> "($OBJECT" + signature.substringAfter(';')
+            erased && over("MutableMap") -> "($OBJECT" + afterFirst(signature)
             desc == "($OBJECT$OBJECT)Z" && over("MutableMap") -> null
             else -> signature
         }
         else -> signature
     }
+}
+
+/** What follows the first parameter of a generic signature. */
+private fun afterFirst(signature: String): String {
+    var at = signature.indexOf('(') + 1
+    while (signature[at] == '[') at++
+    if (signature[at] != 'L' && signature[at] != 'T') return signature.substring(at + 1)
+    var depth = 0
+    while (signature[at] != ';' || depth > 0) { if (signature[at] == '<') depth++ else if (signature[at] == '>') depth--; at++ }
+    return signature.substring(at + 1)
 }
 
 /** What a method tells other code beside its descriptor. */

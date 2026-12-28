@@ -544,6 +544,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             "kotlin/Int" -> if (general == "kotlin/Long" || general == "kotlin/Short" || general == "kotlin/Byte") return true
             "kotlin/Short" -> if (general == "kotlin/Byte") return true
             "kotlin/Double" -> if (general == "kotlin/Float") return true
+            "kotlin/UInt" -> if (general in unsignedIntegers) return true
+            "kotlin/UShort" -> if (general == "kotlin/UByte") return true
         }
         if (arg is Deferred || memberTypesOrEmpty(arg.type).any { it.symbol is FunctionClass }) {
             // A Kotlin function type is more specific than a functional interface.

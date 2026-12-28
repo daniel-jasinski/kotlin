@@ -180,7 +180,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
     private fun method(name: String?, desc: String?): JvmProtoBuf.JvmMethodSignature {
         val result = JvmProtoBuf.JvmMethodSignature.newBuilder()
         if (name != null) result.name = id(name)
-        if (desc != null) result.desc = id(desc)
+        if (desc != null) result.desc = id(raw(desc))
         return result.build()
     }
 
@@ -226,7 +226,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
             for (t in listOfNotNull(f.receiver) + f.params.map { it.type }) append(plainDesc(t) ?: "?")
             append(')').append(plainDesc(f.result) ?: "?")
         }
-        if (name != f.name || plain != desc) result.setExtension(JvmProtoBuf.methodSignature, method(name.takeIf { it != f.name }, desc.takeIf { it != plain }))
+        if (name != f.name || plain != raw(desc)) result.setExtension(JvmProtoBuf.methodSignature, method(name.takeIf { it != f.name }, desc.takeIf { raw(it) != plain }))
         if (checksFunctions(f)) result.addVersionRequirement(VersionRequirementUtils.writeVersionRequirement(1, 3, 50, ProtoBuf.VersionRequirement.VersionKind.COMPILER_VERSION, requirements))
         for (n in notes(f)) result.addAnnotation(annotation(n))
         return result
@@ -238,7 +238,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         if (flags != result.flags) result.flags = flags
         val local = inner(emptyList())
         for (p in f.params) result.addValueParameter(local.valueParam(p))
-        result.setExtension(JvmProtoBuf.constructorSignature, method("<init>", desc))
+        result.setExtension(JvmProtoBuf.constructorSignature, if (f.owner!!.value) method("constructor-impl", desc) else method("<init>", if (f.isHiddenConstructor && f.owner!!.modality != Modality.SEALED) desc.substringBefore(')') + "Lkotlin/jvm/internal/DefaultConstructorMarker;)V" else desc))
         return result
     }
 
@@ -252,18 +252,18 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         fun accessor(custom: Boolean, v: Visibility) = Flags.getAccessorFlags(false, visibility(v), modality, custom || v != p.visibility, false, false)
         val plain = Flags.getAccessorFlags(notes.isNotEmpty(), shown, modality, false, false, false)
         val isLocal = p.visibility == Visibility.LOCAL
-        val getter = accessor(!isLocal && (p.customGetter || p.delegated) && p !in gen.fromDelegates, p.visibility)
+        val getter = if (localDelegate) plain else accessor(!isLocal && (p.customGetter || p.delegated) && p !in gen.fromDelegates, p.visibility)
         if (getter != plain) result.getterFlags = getter
         if (p.isVar) {
             val body = p.setterFrame?.takeIf { p.setterNode >= 0 }
-            val setter = accessor(!isLocal && (body != null || p.delegated), p.setterVisibility)
+            val setter = if (localDelegate) plain else accessor(!isLocal && (body != null || p.delegated), p.setterVisibility)
             if (setter != plain) result.setterFlags = setter
             if (Flags.IS_NOT_DEFAULT.get(setter)) {
                 val name = body?.params?.lastOrNull()?.name ?: if (p.delegated) "<set-?>" else "value"
                 result.setSetterValueParameter(local.inner(emptyList()).valueParam(Param(name, p.type)))
             }
         }
-        val constant = p.isConst || !p.isVar && (isPrimitive(descOf(p.type)) || p.type == Builtins.string) && p.initial?.let { known(it) } == true
+        val constant = p.isConst || !p.isVar && (isPrimitive(descOf(p.type)) || p.type == Builtins.string || p.type.classType.let { it != null && !it.nullable && it.symbol.id in unsignedIntegers }) && p.initial?.let { known(it) } == true
         val flags = Flags.getPropertyFlags(
             notes.isNotEmpty(), shown, modality, if (p in gen.fromDelegates) ProtoBuf.MemberKind.DELEGATION else ProtoBuf.MemberKind.DECLARATION, p.isVar, true, p.isVar, constant, p.isConst, p.isLateinit,
             p.isExternal, p.delegated || localDelegate, false, false, status(p),
@@ -287,7 +287,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         // The table of strings lists the field last.
         if (field != null) {
             val f = JvmProtoBuf.JvmFieldSignature.newBuilder()
-            val desc = fieldDesc(field)
+            val desc = raw(fieldDesc(field))
             if (field.fieldName != p.name) f.name = id(field.fieldName!!)
             if (desc != plainDesc(p.type)) f.desc = id(desc)
             result.setField(f)
@@ -339,9 +339,9 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         val nameless = c.anonymous || c.kind == ClassKind.ENUM_ENTRY
         // Entries with a body leave their enum final here, although its class is not.
         val closed = nameless || c.kind == ClassKind.ENUM
-        val hidden = nameless || c.outer?.kind == ClassKind.ENUM_ENTRY
+        val hidden = nameless || generateSequence(c.outer) { it.outer }.any { it.kind == ClassKind.ENUM_ENTRY }
         val flags = Flags.getClassFlags(
-            false, visibility(if (hidden) Visibility.LOCAL else c.visibility), modality(if (closed) Modality.FINAL else c.modality), kind,
+            c.value, visibility(if (hidden) Visibility.LOCAL else c.visibility), modality(if (closed) Modality.FINAL else c.modality), kind,
             c.inner, c.data, false, false, c.value, c.declaredFun, c.kind == ClassKind.ENUM,
         )
         if (flags != result.flags) result.flags = flags
@@ -368,6 +368,11 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         c.companion?.let { result.companionObjectName = id(it.name) }
         if (emitter.module.name != JvmProtoBufUtil.DEFAULT_MODULE_NAME) result.setExtension(JvmProtoBuf.classModuleName, id(emitter.module.name))
         for (p in gen.localDelegates()) result.addExtension(JvmProtoBuf.classLocalVariable, level.property(p).build())
+        if (c.value) {
+            result.inlineClassUnderlyingPropertyName = id(c.underlyingName!!)
+            if (c.properties(c.underlyingName!!).first { it.param != null }.visibility.let { it != Visibility.PUBLIC }) result.setInlineClassUnderlyingType(level.type(c.underlying!!))
+            result.addAnnotation(annotation(jvmInline))
+        }
         if (c.isInterface) result.setExtension(JvmProtoBuf.jvmClassFlags, JvmFlags.getClassFlags(true, true))
         requirements.serialize()?.let { result.versionRequirementTable = it }
         return result.build()
@@ -426,6 +431,8 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         out.visitEnd()
     }
 }
+
+internal val jvmInline = Note("kotlin/jvm/JvmInline", true, emptyList())
 
 /** An annotation with the values the compiler knows. */
 class Note(val id: String, val visible: Boolean, val args: List<Pair<String, Any>>)

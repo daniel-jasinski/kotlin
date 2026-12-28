@@ -145,7 +145,7 @@ internal class InlinePlans(private val module: Module) {
         checkReified(f, e.typeArgs)
         val defaults = f.params.indices.any { e.args[it] == null && f.params[it].vararg == null }
         val desc = f.desc()
-        val code = if (!defaults) InlineCode.load(module.library, f.body!!, f.jvmName, desc) else defaultCode(f, desc)
+        val code = if (!defaults) InlineCode.load(module.library, f.body!!, f.jvmName, raw(desc)) else defaultCode(f, desc)
         val problem = when {
             code == null -> "inline body is missing"
             code.problem != null -> code.problem
@@ -153,8 +153,8 @@ internal class InlinePlans(private val module: Module) {
             else -> null
         }
         if (problem != null) { if (must) decline(problem) else return null }
-        val shift = if (code!!.node.access and Opcodes.ACC_STATIC == 0 || f.receiver == null) 0 else 1
-        for (i in lambdas.indices) if (lambdas[i] && code.slots[i + shift + (if (defaults && f.owner != null) 1 else 0)] !in code.direct) {
+        val shift = (if (f.receiver == null) 0 else 1) + if (f.onValue || defaults && f.owner != null) 1 else 0
+        for (i in lambdas.indices) if (lambdas[i] && code.slots[i + shift] !in code!!.direct) {
             if ((e.args[i]?.real as? LambdaExpr)?.frame?.returnsOut == true) decline("return from a lambda that is not inlined")
             lambdas[i] = false
         }
@@ -163,7 +163,7 @@ internal class InlinePlans(private val module: Module) {
     }
 
     private fun defaultCode(f: FunctionSymbol, desc: String): InlineCode? =
-        InlineCode.load(module.library, f.body!!, f.jvmName + "\$default", defaultDesc(f, desc))
+        InlineCode.load(module.library, f.body!!, f.jvmName + "\$default", raw(defaultDesc(f, desc)))
 
     /** The getter of an inline library property. */
     fun getter(p: PropertySymbol): InlineCode? {
@@ -264,14 +264,28 @@ internal class InlinePlans(private val module: Module) {
     }
 }
 
+/**
+ * The parameters of `f$default`, among them those of [f] from [at] on.
+ *
+ * An omitted argument is null there, so a parameter is a box where its type has
+ * no null of its own. K2 leaves out plain primitives, for which it passes zero.
+ */
+internal fun carried(descs: List<String>, at: Int, f: FunctionSymbol): List<String> = descs.mapIndexed { i, d ->
+    val p = f.params.getOrNull(i - at)
+    when {
+        p == null || !p.default -> d
+        isMarked(d) && !marksNull(d) && !isPrimitive(raw(d)) && holdsNull(p.type.classType!!.symbol) -> boxed(d)
+        p.type is ParamType && isPrimitive(d) -> "L${boxOf(d)};"
+        else -> d
+    }
+}
+
 /** `f$default` takes the instance, every parameter, one mask for each 32 of them and a marker. */
 internal fun defaultDesc(f: FunctionSymbol, desc: String): String {
     val masks = "I".repeat((f.params.size + 31) / 32)
-    // Such a parameter is an object here and not in the function itself.
-    if (f.params.any { it.type is ParamType && isPrimitive(descOf(it.type)) }) decline("default beside a type parameter with a primitive bound")
-    val params = desc.substring(1, desc.indexOf(')'))
-    if (f.isConstructor) return "($params${masks}Lkotlin/jvm/internal/DefaultConstructorMarker;)V"
-    val self = if (f.owner != null) "L${f.owner!!.jvmName};" else ""
+    val params = paramDescs(desc).let { carried(it, it.size - f.params.size, f) }.joinToString("")
+    if (f.isConstructor) return "($params${masks}Lkotlin/jvm/internal/DefaultConstructorMarker;)" + desc.substringAfter(')')
+    val self = if (f.owner != null && !f.onValue) "L${f.owner!!.jvmName};" else ""
     return "($self$params$masks$OBJECT)" + desc.substringAfter(')')
 }
 

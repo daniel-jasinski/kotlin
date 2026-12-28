@@ -63,6 +63,9 @@ but not its exact bytes. The known differences are:
   public `clone`.
 * Rare classes that extend a Java collection or join two builtin
   collections get other bridges.
+* The `$default` method of an inline function calls the function, and its
+  lambdas are not classes. K2 cannot inline such a function into another
+  module when the call leaves out an argument.
 
 ## Local check
 

@@ -377,9 +377,11 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
         if (modality != Modality.SEALED) null
         else proto.sealedSubclassFqNameList.map { library.classOrNull(source.names.getQualifiedClassName(it)) ?: decline("missing sealed subclass") }
     }
-    val underlying: Type? by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        if (!value) null else constructors.first { it.primary }.params.single().type
+    private val held: Param? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (!value) null else constructors.first { it.primary }.params.singleOrNull() ?: decline("value class with several fields")
     }
+    override val underlying: Type? get() = held?.type
+    override val underlyingName: String? get() = held?.name
 }
 
 /** `FunctionN`, `KFunctionN` and `SuspendFunctionN`, which have no declaration. */
