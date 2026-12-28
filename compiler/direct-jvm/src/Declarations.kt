@@ -4,7 +4,6 @@ class ClassDeclaration(val file: FileInfo, val node: Int, val info: ClassInfo) {
     val key get() = info.key
     val isData = file.t.has(file.t.child(node,"MODIFIER_LIST"),"data")
     val serialization = file.annotation(node, SERIALIZABLE, key.substringBeforeLast('.', file.pack))
-    val introspection = file.annotation(node, INTROSPECT, key.substringBeforeLast('.', file.pack))
     var primary: Def? = null
         private set
     var serializer: Def? = null
@@ -18,7 +17,7 @@ class ClassDeclaration(val file: FileInfo, val node: Int, val info: ClassInfo) {
     fun forwards(parent: Ty) = parent.key in delegates
 
     fun declareCompanion() {
-        if (info.companionName != null || info.instance || serialization < 0 && introspection < 0) return
+        if (info.companionName != null || info.instance || serialization < 0) return
         val companion = ClassInfo("$key.Companion", flavor = "COMPANION_OBJECT")
         if (file.index.get(companion.key) != null) return
         file.index.define(companion)
@@ -43,11 +42,6 @@ class ClassDeclaration(val file: FileInfo, val node: Int, val info: ClassInfo) {
         val property = Def(key,p.name,"V",p.type,tree=t,node=p.node,restricted=t.has(t.child(p.node,"MODIFIER_LIST"),"private"))
         fields.add(property)
         file.index.add(property)
-        if (introspection < 0 || info.params.isNotEmpty() || property.restricted || p.type.invalid) return
-        val companion = info.companionName ?: return
-        val access = if (file.annotation(p.node,VIEW_ONLY,key) >= 0) "Viewer" else "Pointer"
-        val type = Ty("simflow/data/accessors/$access",listOf(info.self,p.type))
-        file.index.add(Def(file.pack,p.name,"V",type,ext=Ty("$key.$companion"),origin="introspection"))
     }
 
     fun declareSerializer() {
@@ -62,8 +56,6 @@ class ClassDeclaration(val file: FileInfo, val node: Int, val info: ClassInfo) {
     companion object {
         const val SERIALIZABLE = "kotlinx/serialization/Serializable"
         const val SERIALIZER = "kotlinx/serialization/KSerializer"
-        const val INTROSPECT = "simflow/data/Introspect"
-        const val VIEW_ONLY = "simflow/data/ViewOnly"
     }
 }
 
