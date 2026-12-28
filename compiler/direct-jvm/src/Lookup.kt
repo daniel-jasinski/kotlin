@@ -49,7 +49,9 @@ class Lookup(private val index:Index) {
             if (depth>0 && (d.restricted || d.kind=="E")) continue
             val owner=if (d.kind=="E") enumDispatch(d.home) else original
             if (found==null) found=ArrayList(1)
-            found.add(Candidate(d,owner,viewed=type))
+            val symbol = if (d.id == "java/lang/Object.hashCode" && d.params.isEmpty())
+                Def(anyType.key,d.name,d.kind,d.type,origin=d.origin) else d
+            found.add(Candidate(symbol,owner,viewed=type))
         }
         if (info?.flavor=="ENUM_CLASS" && name in enumMembers) {
             if (found != null) return found

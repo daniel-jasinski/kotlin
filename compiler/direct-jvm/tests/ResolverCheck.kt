@@ -1,0 +1,25 @@
+import java.io.File
+import org.jetbrains.kotlin.parsing.DirectParser
+
+fun main(args: Array<String>) {
+    val library = ResidentLibraries().acquire(BuildSnapshot.capture(File(args[0]).readText()))
+    val parser = DirectParser()
+    fun analyze(file: String): Session {
+        val tree = readTree(file, parser)
+        return Session(Module(listOf(tree), library)).apply { analyze() }
+    }
+
+    val valid = analyze(args[1])
+    check(valid.issues.isEmpty()) { valid.issues }
+    check(valid.bodies.size == 7 && valid.bodies.all { it.checked })
+    check(valid.bodies.single { it.d.name == "shadow" }.result == intType)
+    check(valid.delegations.size == 1)
+    val put = valid.bodies.single { it.d.name == "put" }.d
+    val nested = valid.sites.single { it.def.kind == "C" && it.def.name == "Row" && it.t.begin[it.at] in put.start until put.finish }
+    check(nested.type.args == put.vars.keys.toList())
+    for (invalid in args.drop(2)) {
+        val rejected = analyze(invalid)
+        check(rejected.issues.isNotEmpty() || rejected.bodies.any { !it.checked }) { invalid }
+    }
+    println("PASS scoped variables, constructor arguments and rejected constraints")
+}

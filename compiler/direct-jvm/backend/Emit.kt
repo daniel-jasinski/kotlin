@@ -26,7 +26,7 @@ private fun Def.descriptor(): String {
 private fun Def.signature(): String? {
     if (vars.isEmpty() && type.args.isEmpty() && params.all { it.type.args.isEmpty() }) return null
     admit(ext == null)
-    admit(vars.all { it.value == anyType.optional() && identifiers.matches(it.key) })
+    admit(vars.all { it.value == anyType.optional() && identifiers.matches(it.key.key) })
     fun signature(t: Ty) = if (t.variable) "T${t.key};" else classSignature(t)
     val prefix = if (vars.isEmpty()) "" else vars.keys.joinToString("", "<", ">") { "$it:Ljava/lang/Object;" }
     return prefix +

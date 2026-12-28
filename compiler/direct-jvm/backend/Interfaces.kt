@@ -30,7 +30,7 @@ internal class InterfaceFile(private val file: FileInfo, private val node: Int, 
         admit(d.home == owner && d.ext == null && d.kind == "V" && t.has(node,"val"))
         t.each(node) { admit(t.kind[it] in setOf("val","IDENTIFIER","COLON","TYPE_REFERENCE")) }
         val ty = d.type
-        admit(ty.variable && ty.key in parameters && !ty.nullable || ty == intType || ty == bool || ty == Ty("kotlin/Char") || ty == stringType || ty == stringType.optional())
+        admit(ty.variable && ty in parameters && !ty.nullable || ty == intType || ty == bool || ty == Ty("kotlin/Char") || ty == stringType || ty == stringType.optional())
         val getter = JvmAbi.getterName(d.name)
         admit(identifiers.matches(d.name) && getter != "getClass" && getters.add(getter))
         val desc = "()"+jvmType(ty)
@@ -42,7 +42,7 @@ internal class InterfaceFile(private val file: FileInfo, private val node: Int, 
         }
         method.visitEnd()
         val entry = ProtoBuf.Property.newBuilder().setName(strings.getStringIndex(d.name))
-            .setReturnType(if (ty.variable) ProtoBuf.Type.newBuilder().setTypeParameter(parameters.indexOf(ty.key))
+            .setReturnType(if (ty.variable) ProtoBuf.Type.newBuilder().setTypeParameter(parameters.indexOf(ty))
                 else type(ty.key).apply { if (ty.nullable) nullable = true })
         entry.flags = Flags.VISIBILITY.toFlags(ProtoBuf.Visibility.PUBLIC) or Flags.MODALITY.toFlags(ProtoBuf.Modality.ABSTRACT) or
             Flags.HAS_GETTER.toFlags(true)
@@ -66,7 +66,7 @@ internal class InterfaceFile(private val file: FileInfo, private val node: Int, 
         admit(identifiers.matches(t.name(node)) && (sealed || t.mod(node).isEmpty()))
         t.each(node) { admit(t.kind[it] in setOf("MODIFIER_LIST","interface","IDENTIFIER","CLASS_BODY","COLON","SUPER_TYPE_LIST","TYPE_PARAMETER_LIST")) }
         val vars = t.vars(node)
-        admit(vars.size == parameters.distinct().size)
+        admit(vars.size == parameters.distinctBy { it.key }.size)
         for (v in vars) admit(identifiers.matches(t.name(v)) && t.mod(v).isEmpty() && !t.has(v,"COLON"))
         admit(file.classAt.getValue(node).parents.all { it.args.isEmpty() })
         val signature = if (parameters.isEmpty()) null else
@@ -78,7 +78,7 @@ internal class InterfaceFile(private val file: FileInfo, private val node: Int, 
             Flags.MODALITY.toFlags(modality)
         klass.fqName = strings.getQualifiedClassNameIndex(owner,false)
         for ((i,key) in parameters.withIndex()) {
-            klass.addTypeParameter(ProtoBuf.TypeParameter.newBuilder().setId(i).setName(strings.getStringIndex(key)))
+            klass.addTypeParameter(ProtoBuf.TypeParameter.newBuilder().setId(i).setName(strings.getStringIndex(key.key)))
         }
         for (base in parents.ifEmpty { listOf(anyType.key) }) klass.addSupertype(type(base))
         // The JVM class header records sealed cases before emitting methods.

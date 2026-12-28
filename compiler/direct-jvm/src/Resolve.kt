@@ -13,6 +13,7 @@ class Session(val module:Module) {
     // indistinguishable. Decline dependent member results in that case.
     val incompleteSpecializations=HashSet<Ty>()
     val sites=Bindings()
+    val delegations = HashMap<Def,Def>()
     val bodies=ArrayList<Body>()
     val seen=HashSet<Def>()
     val issues=HashMap<String,Int>()
@@ -48,10 +49,11 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
     private val t=file.t
     private val index=session.index
     private val lookup=session.lookup
-    private val inf=if (root.vars.isEmpty()) session.inference else Inference(index,root.vars)
-    private val variables = index.get(root.home)?.params?.takeIf { it.isNotEmpty() }?.let {
-        root.vars.keys + it
-    } ?: root.vars.keys
+    private val bounds = index.sources[root.home]?.bounds?.takeIf { it.isNotEmpty() }?.let {
+        root.vars + it
+    } ?: root.vars
+    private val variables = bounds.keys
+    private val inf = if (bounds.isEmpty()) session.inference else Inference(index,bounds)
     private var valid=true
     private var returns=0
     private fun miss(reason:String):Ty {
@@ -94,6 +96,8 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
             val owner = index.sources[root.home]
             if (owner?.primary === root) {
                 for (expression in owner.delegates.values) eval(scope,expression)
+            } else if (t.kind[root.node] == "SECONDARY_CONSTRUCTOR") {
+                delegation(scope, owner)
             }
         }
         if (root.body<0) return
@@ -120,12 +124,34 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
         }
     }
 
+    private fun delegation(scope: Scope, owner: ClassDeclaration?) {
+        val call = t.child(root.node,"CONSTRUCTOR_DELEGATION_CALL")
+        val ref = t.child(call,"CONSTRUCTOR_DELEGATION_REFERENCE")
+        if (owner?.primary == null || t.raw(ref) != "this") {
+            miss("unsupported constructor delegation")
+            return
+        }
+        // No instance is available before the delegating constructor call.
+        val before = scope.nest().apply { hidesReceiver = true }
+        val args = t.nodes(t.child(call,"VALUE_ARGUMENT_LIST"),"VALUE_ARGUMENT").map {
+            argument(before,t.last(it),t.raw(t.child(it,"VALUE_ARGUMENT_NAME")))
+        }
+        val choices = index.group(root.home,root.name).filter { it.kind == "C" }.map { Candidate(it) }
+        val chosen = inf.solve(choices,args,owner.info.self,owner.info.params)
+        if (chosen == null || chosen.target !== owner.primary || !inf.complete(chosen) ||
+            args.any { it.lambda || it.ty.invalid } || t.has(root.node,"BLOCK")) {
+            miss("unsupported constructor delegation")
+            return
+        }
+        session.delegations[root] = chosen.target
+    }
+
     private fun reference(scope:Scope,n:Int,recv:Ty?):Ty {
         val name=t.raw(n).trim('`')
         if (recv==null) {
             val d=scope.local(name)
             if (d!=null) {
-                if (d.type.variable && d.type.key !in variables) return miss("unbound variable")
+                if (!d.type.closedOver(variables)) return miss("unbound variable")
                 if (d.type.invalid) return miss("untyped local")
                 session.sites.add(t,n,d,d.type)
                 t.inferred[n]=d.type
@@ -133,8 +159,12 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
             }
         }
         if (recv==null && scope.shadowed(name)) return miss("unstable property")
-        val candidates=if (recv?.variable==true && recv.key in root.vars) {
-            lookup.candidates(scope,name,false,root.vars.getValue(recv.key)).map { it.copy(dispatch=recv) }
+        val candidates=if (recv?.variable==true && recv.parameter() in bounds) {
+            val safe = t.up[n] >= 0 && t.kind[t.up[n]] == "SAFE_ACCESS_EXPRESSION"
+            val dispatch = if (safe) recv.copy(key=recv.key+" & Any") else recv
+            lookup.candidates(scope,name,false,bounds.getValue(recv.parameter())).map {
+                if (it.extension != null) it.copy(extension=dispatch) else it.copy(dispatch=dispatch)
+            }
         } else lookup.candidates(scope,name,false,recv)
         if (candidates.isEmpty()) {
             val c=lookup.qualifier(scope,name,recv)
@@ -358,7 +388,8 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
         if (sol.choice.extension?.key?.startsWith("java/")==true) return miss("unindexed Java members")
         if (d===root && sol.choice.extension!=null && sol.choice.extension.key!=d.ext?.key) return miss("narrowed recursive extension")
         if (d.kind=="V" && d.home.endsWith('/') && d.ext==null && !root.home.endsWith('/') && index.get(root.home)?.parents?.isNotEmpty()==true) return miss("incomplete inherited property scope")
-        if (d.kind=="V" && sol.choice.dispatch?.open==true && sol.choice.dispatch.args.isNotEmpty() && root.ext?.key!=sol.choice.dispatch.key) return miss("open dispatch")
+        if (d.kind=="V" && sol.choice.dispatch?.open==true && sol.choice.dispatch.args.isNotEmpty() && root.ext?.key!=sol.choice.dispatch.key &&
+            !(sol.choice.viewed == sol.choice.dispatch && d.tree != null && sol.choice.dispatch.closedOver(variables))) return miss("open dispatch")
         // A caller variable and a library property parameter can share the
         // same spelling. Structural equality cannot establish their bounds.
         if (d.kind == "V" && d.origin == "library" && d.ext?.open == true &&
@@ -401,7 +432,7 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
         if (d.vars.isNotEmpty() && args.isEmpty() && types.isEmpty()) {
             for ((key, bound) in d.vars) {
                 val inferred = sol.vars[key] ?: continue
-                if (bound == anyType && inferred.variable && root.vars[inferred.key]?.nullable == true) {
+                if (bound == anyType && inferred.variable && bounds[inferred.parameter()]?.nullable == true) {
                     return miss("non-null type parameter bound")
                 }
             }
@@ -415,7 +446,7 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
         if (choice.extension!=null && d.name in anyMembers) return miss("Any member")
         if (choice.extension!=null && d.ext?.variable==true && (choice.extension.open || d.name=="to" && (choice.extension.key !in primitiveKeys || choice.extension.nullable || args.any { it.ty.open }))) return miss("open extension receiver")
         if (choice.extension!=null && d.name=="contains") return miss("collection operator")
-        if (result.open && result!=root.type && sol.target.vars.isNotEmpty()) return miss("unresolved variable")
+        if (result.open && result!=root.type && sol.target.vars.isNotEmpty() && !(d.kind=="C" && d.tree!=null && result.closedOver(variables))) return miss("unresolved variable")
         if (d.id=="kotlin/String.plus" && t.kind[n]=="OPERATION_REFERENCE") return stringType
         if (choice.viewed!=null && d.type.open && choice.viewed in session.incompleteSpecializations)
             return miss("incomplete specialization")
@@ -484,13 +515,14 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
         if (other < 0 && expected == unit && then >= 0 && t.kind[then] == "BLOCK")
             t.inferred[then] = unit
         val right = if (other < 0) unit else eval(no,other,expected)
-        if (left==bottom) {
-            scope.inheritFlow(no)
-            return right
-        }
-        if (right==bottom) {
-            scope.inheritFlow(yes)
-            return left
+        if (left==bottom || right==bottom) {
+            val live = if (left==bottom) right else left
+            if (live == bottom) return bottom
+            scope.inheritFlow(if (left==bottom) no else yes)
+            // Exiting arms refine the next statement. A surrounding return
+            // can still impose a nullable expected type on the whole if.
+            return if (other >= 0 && t.kind[t.up[n]] == "RETURN" &&
+                expected.nullable && inf.assign(live,expected)) expected else live
         }
         if (left.key!=right.key && index.get(left.key)?.flavor=="ENUM_CLASS" && index.get(right.key)?.flavor=="ENUM_CLASS")
             return miss("enum intersection")
@@ -510,7 +542,7 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
         val value = eval(scope, d.body, d.type)
         if (d.type.invalid && !t.has(node,"COLON")) d.type = value
         if (!inf.assign(value, d.type)) valid = false
-        if (d.type.variable && d.type.key !in variables) d.type = unknown
+        if (!d.type.closedOver(variables)) d.type = unknown
         scope.define(d)
         return d
     }
@@ -624,6 +656,12 @@ class BodyChecker(val session:Session,val root:Def,val file:FileInfo) {
         if (key in listOf("==","!=","===","!==")) return bool
         if (key=="?:" && left.open) return miss("intersection refinement")
         if (key=="?:") return if (!left.invalid && (arg.ty==bottom || arg.ty==left.optional(false))) left.optional(false) else miss("elvis")
+        if (key == "<" || key == ">" || key == "<=" || key == ">=") {
+            val candidates = lookup.candidates(scope,"compareTo",true,left).filter {
+                it.d.type == intType && (it.d.operator || it.d.home in primitiveKeys)
+            }
+            return if (bind(scope,op,candidates,listOf(arg),intType,emptyList()) == intType) bool else unknown
+        }
         val name=arithmetic[key] ?: key
         return bind(scope,op,lookup.candidates(scope,name,true,left),listOf(arg),expected,emptyList())
     }

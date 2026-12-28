@@ -10,6 +10,7 @@ class ClassDeclaration(val file: FileInfo, val node: Int, val info: ClassInfo) {
     var serializer: Def? = null
         private set
     val fields = ArrayList<Def>()
+    var bounds: Substitution = emptyMap()
 
     var delegates: Map<String,Int> = emptyMap()
         private set

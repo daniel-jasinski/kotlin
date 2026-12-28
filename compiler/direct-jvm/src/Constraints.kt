@@ -5,15 +5,15 @@ data class Arg(val node:Int,val label:String,val literal:Long?,var ty:Ty,val lam
 class Solution(
     val choice: Candidate,
     val slots: IntArray,
-    val members: Map<String, Ty>,
+    val members: Map<Ty, Ty>,
     var defaultsUsed: Int = 0,
     val explicit: Boolean = false,
 ) {
-    private var inferred: MutableMap<String, Ty>? = null
-    val vars: Map<String, Ty> get() = inferred ?: members
+    private var inferred: MutableMap<Ty, Ty>? = null
+    val vars: Map<Ty, Ty> get() = inferred ?: members
 
-    fun bind(key: String, ty: Ty) {
-        val map = inferred ?: HashMap<String, Ty>(4).also {
+    fun bind(key: Ty, ty: Ty) {
+        val map = inferred ?: HashMap<Ty, Ty>(4).also {
             if (members.isNotEmpty()) it.putAll(members)
             inferred = it
         }
@@ -22,32 +22,44 @@ class Solution(
 
     // A type argument in an invariant position fixes the variable. Lower bounds from
     // covariant positions may still widen until candidate selection.
-    private var equalities: MutableSet<String>? = null
-    fun fix(key: String) {
-        (equalities ?: HashSet<String>().also { equalities = it }).add(key)
+    private var equalities: MutableSet<Ty>? = null
+    fun fix(key: Ty) {
+        (equalities ?: HashSet<Ty>().also { equalities = it }).add(key)
     }
-    fun fixed(key: String) = explicit || equalities?.contains(key) == true
+    fun fixed(key: Ty) = explicit || equalities?.contains(key) == true
 
     // A consumer of Animal places an upper bound on T. A producer of Dog
     // can still fix T to Dog, regardless of the order of the two arguments.
-    private var ceilings: MutableMap<String, Ty>? = null
-    fun ceiling(key: String) = ceilings?.get(key)
-    fun limit(key: String, ty: Ty) {
-        (ceilings ?: HashMap<String, Ty>().also { ceilings = it })[key] = ty
+    private var ceilings: MutableMap<Ty, Ty>? = null
+    fun ceiling(key: Ty) = ceilings?.get(key)
+    fun limit(key: Ty, ty: Ty) {
+        (ceilings ?: HashMap<Ty, Ty>().also { ceilings = it })[key] = ty
     }
 
     val target get()=choice.d
     val result get()=target.type.sub(vars)
 }
-class Inference(private val index: Index, private val callerBounds: Map<String, Ty> = emptyMap()) {
+class Inference(private val index: Index, private val callerBounds: Map<Ty, Ty> = emptyMap()) {
     fun assign(source:Ty,want:Ty):Boolean {
         if (source.invalid || want.invalid) return false
         if (source==want) return true
+        if (want.intersection) return want.args.all { assign(source,it) }
+        if (source.intersection) return source.args.any { assign(it,want) }
+        if (index.get(source.key)?.flavor == "ENUM_CLASS" &&
+            want.key in listOf("java/lang/Enum","kotlin/Enum") && want.args.singleOrNull() == source.optional(false)) {
+            return !source.nullable || want.nullable
+        }
         if (source.nullable && !want.nullable && !want.platform) return false
-        if (source.variable && want.key == anyType.key && !want.nullable && !want.platform) {
-            if (source.key.endsWith(" & Any")) return true
-            val bound = callerBounds[source.key] ?: return false
-            return !bound.nullable && !bound.invalid && !bound.variable
+        if (source.variable) {
+            if (source.optional() == want) return true
+            if (want.key == anyType.key && (want.nullable || want.platform || source.key.endsWith(" & Any"))) return true
+            val bound = callerBounds[source.parameter()] ?: return false
+            // A recursive bound like Comparable<T> is a concrete constraint,
+            // not an invitation to replace every T recursively.
+            if (bound.invalid || bound.variable) return false
+            if (bound.key == want.key && bound.args == want.args) return !bound.nullable || want.nullable
+            if (want.open && !bound.intersection) return false
+            return assign(bound,want)
         }
         if (source.key==bottom.key || want.key==anyType.key) return true
         val projected=index.asParent(source,want.key) ?: return false
@@ -88,12 +100,12 @@ class Inference(private val index: Index, private val callerBounds: Map<String, 
         if (formal.variable) {
             if (formal.key.endsWith(" & Any")) {
                 if (actual.nullable || actual.open) return false
-                return constrain(Ty(formal.key.removeSuffix(" & Any")),actual,sol)
+                return constrain(formal.parameter(),actual,sol)
             }
-            val key = formal.key
+            val key = formal.parameter()
             val current = sol.vars[key]
             if (key !in sol.target.vars) {
-                if (current == null) return actual.key == key && (formal.nullable || !actual.nullable)
+                if (current == null) return actual.variable && actual.parameter() == key && (formal.nullable || !actual.nullable)
                 val substituted = if (formal.nullable) current.optional() else current
                 return if (invariant) actual == substituted else assign(actual, substituted)
             }
@@ -124,10 +136,10 @@ class Inference(private val index: Index, private val callerBounds: Map<String, 
             val variance = if (invariant) Variance.INVARIANT else direction(formal,i)
             if (variance == Variance.IN) {
                 val upper = projected.args[i]
-                if (arg.variable && !arg.nullable && arg.key in sol.target.vars) {
-                    val previous = sol.ceiling(arg.key)
+                if (arg.variable && !arg.nullable && arg.parameter() in sol.target.vars) {
+                    val previous = sol.ceiling(arg.parameter())
                     when {
-                        previous == null || assign(upper,previous) -> sol.limit(arg.key,upper)
+                        previous == null || assign(upper,previous) -> sol.limit(arg.parameter(),upper)
                         !assign(previous,upper) -> return false
                     }
                     continue
@@ -148,7 +160,10 @@ class Inference(private val index: Index, private val callerBounds: Map<String, 
         if (!d.shape.accepts(args.size) && (c.inheritedDefaults == 0L ||
             args.size > d.shape.maximum || d.shape.invalidType || d.shape.unsupported)) return null
         if (rest && args.any { it.lambda || it.label.isNotEmpty() }) return null
-        val members = c.viewed?.let { index.get(it.key)?.substitutions(it) }.orEmpty()
+        val owner = c.viewed?.let { index.get(it.key)?.substitutions(it) }.orEmpty()
+        // Binary metadata can use the same local name for a method and
+        // class parameter. Method inference must start without that binding.
+        val members = if (owner.isNotEmpty() && d.vars.keys.any { it in owner }) owner - d.vars.keys else owner
         val sol = Solution(c, if (args.isEmpty()) noSlots else IntArray(args.size), members, explicit = types.isNotEmpty())
         if (types.isNotEmpty()) {
             if (types.size!=d.vars.size || types.any { it.invalid }) return null
@@ -191,16 +206,26 @@ class Inference(private val index: Index, private val callerBounds: Map<String, 
         }
         // A target argument in an invariant position fixes the lower bound,
         // including mutableListOf(Dog()) assigned to MutableList<Animal>.
-        if (d.type.open && d.type.key == expected.key && !expected.invalid && !expected.open &&
+        if (d.type.open && d.type.key == expected.key && !expected.invalid && expected.closedOver(callerBounds.keys) &&
             d.type.args.size == expected.args.size) {
             for (i in expected.args.indices) {
                 if (direction(d.type,i) != Variance.INVARIANT) continue
                 val v = d.type.args[i]
-                if (v.variable && v.key in d.vars && !constrain(v,expected.args[i],sol,true)) return null
+                if (v.variable && v.parameter() in d.vars && !constrain(v,expected.args[i],sol,true)) return null
             }
         }
         if (args.none { it.lambda } && d.vars.isNotEmpty() && !expected.invalid && sol.vars.keys.containsAll(d.vars.keys).not()) {
-            if (d.type.key==expected.key || d.type.variable) constrain(d.type,expected,sol)
+            if (d.type.variable) {
+                if (!constrain(d.type,expected,sol)) return null
+            } else if (d.type.key == expected.key && d.type.args.size == expected.args.size) {
+                // In a produced type, a fixed argument such as Nothing in
+                // Result<T, Nothing> flows toward the contextual argument.
+                for (i in d.type.args.indices) {
+                    val formal = d.type.args[i]
+                    if (formal.open && !constrain(formal,expected.args[i],sol)) return null
+                }
+                if (!assign(sol.result,expected)) return null
+            }
         }
         for (key in d.vars.keys) {
             val upper = sol.ceiling(key) ?: continue
@@ -213,7 +238,7 @@ class Inference(private val index: Index, private val callerBounds: Map<String, 
         return sol
     }
     private fun choicesKnown(s: Solution) =
-        s.target.vars.isNotEmpty() && s.target.vars.keys.all { s.vars[it]?.open == false }
+        s.target.vars.isNotEmpty() && s.target.vars.keys.all { s.vars[it]?.closedOver(callerBounds.keys) == true }
 
     // Compare declaration domains. Substituting a call's inferred String for an
     // unbounded T would make f(T) outrank f(Any?) for every String argument.

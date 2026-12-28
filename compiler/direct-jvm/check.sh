@@ -44,3 +44,11 @@ if "${direct[@]}" sources.cp erroneous partial "$data/Cross.kt" Broken.kt >negat
 grep -q UnsupportedKotlin negative.log
 test ! -e partial
 echo "PASS rejected input published nothing"
+scoped="$root/testData/scoped"
+"${stock[@]}" -classpath "$stdlib" -d k2-scoped "$scoped/Parameters.kt"
+for invalid in "$scoped"/Invalid*.kt; do
+    if "${stock[@]}" -classpath "$stdlib" -d invalid "$invalid" >invalid.log 2>&1; then exit 1; fi
+    grep -q 'error:' invalid.log
+done
+"${compiler[@]}" -Werror -classpath "$KOTLIN_CP:frontend.jar" "$root/tests/ResolverCheck.kt" -d resolver-check.jar
+"${vm[@]}" -cp "resolver-check.jar:frontend.jar:$KOTLIN_CP" ResolverCheckKt sources.cp "$scoped/Parameters.kt" "$scoped"/Invalid*.kt

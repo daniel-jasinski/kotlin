@@ -14,11 +14,11 @@ internal class FileMetadata {
     private val strings = JvmStringTable()
     private val pack = ProtoBuf.Package.newBuilder()
 
-    private fun type(t: Ty, variables: List<String>): ProtoBuf.Type {
+    private fun type(t: Ty, variables: List<Ty>): ProtoBuf.Type {
         admit(!t.invalid)
         val result = ProtoBuf.Type.newBuilder()
         if (t.variable) {
-            admit(t.key in variables)
+            admit(t.parameter() in variables)
             result.typeParameterName = strings.getStringIndex(t.key)
         }
         else result.className = strings.getQualifiedClassNameIndex(t.key, false)
@@ -36,7 +36,7 @@ internal class FileMetadata {
         for ((i, key) in variables.withIndex()) {
             val p = ProtoBuf.TypeParameter.newBuilder()
             p.id = i
-            p.name = strings.getStringIndex(key)
+            p.name = strings.getStringIndex(key.key)
             val limit = d.vars.getValue(key)
             if (limit != anyType.optional()) p.addUpperBound(type(limit, variables))
             function.addTypeParameter(p)

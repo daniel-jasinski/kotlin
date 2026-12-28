@@ -37,6 +37,27 @@ class FileInfo(val t:Tree,val index:Index) {
         }
         collect(0,pack)
     }
+    private fun parametersOf(node: Int): List<Ty> =
+        t.vars(node).mapIndexed { i, p -> Ty(t.name(p), slot=TypeSlot(t,node,i)) }
+
+    private fun bounds(node: Int, home: String, parameters: List<Ty>, visible: Set<Ty>): Substitution {
+        if (parameters.isEmpty()) return emptyMap()
+        val declarations = t.vars(node)
+        val constraints = t.nodes(t.child(node,"TYPE_CONSTRAINT_LIST"),"TYPE_CONSTRAINT")
+        return parameters.associateWith { parameter ->
+            val ref = t.child(declarations[requireNotNull(parameter.slot).position],"TYPE_REFERENCE")
+            val explicit = if (ref >= 0) type(ref,home,visible) else null
+            if (constraints.isEmpty()) return@associateWith explicit ?: anyType.optional()
+            upperBound(buildList {
+                if (explicit != null) add(explicit)
+                for (constraint in constraints) {
+                    if (t.raw(t.child(constraint,"REFERENCE_EXPRESSION")) == parameter.key)
+                        add(type(t.child(constraint,"TYPE_REFERENCE"),home,visible))
+                }
+            })
+        }
+    }
+
     private fun collect(scope:Int,owner:String) {
         t.each(scope) { n ->
             when (t.kind[n]) {
@@ -50,8 +71,9 @@ class FileInfo(val t:Tree,val index:Index) {
                     val name=t.name(n).ifEmpty { if (role=="COMPANION_OBJECT") "Companion" else "" }
                     if (name.isEmpty()) return@each
                     val key=owner+(if (owner.endsWith('/')) "" else ".")+name
-                    val c=ClassInfo(key,t.vars(n).map { t.name(it) },role)
-                    if (t.has(t.child(n,"MODIFIER_LIST"),"inner")) c.enclosingReceiver = index.get(owner)?.self
+                    val outer = if (t.modifier(n,"inner")) index.get(owner) else null
+                    val c=ClassInfo(key,parametersOf(n) + outer?.params.orEmpty(),role)
+                    c.enclosingReceiver = outer?.self
                     classAt[n]=c
                     index.define(c)
                     c.variance = t.vars(n).map {
@@ -67,7 +89,7 @@ class FileInfo(val t:Tree,val index:Index) {
                 }
                 "TYPEALIAS" -> {
                     val id=pack+t.name(n)
-                    val parameters = t.vars(n).map { t.name(it) }
+                    val parameters = parametersOf(n)
                     index.declareAlias(id, parameters) {
                         type(t.child(n,"TYPE_REFERENCE"), owner, parameters.toSet(), inAlias = true)
                     }
@@ -103,7 +125,7 @@ class FileInfo(val t:Tree,val index:Index) {
         }
         return byName.getOrPut(name) { outerType(name) }
     }
-    fun type(node:Int,home:String,variables:Set<String>,supertype:Boolean=false,asArgument:Boolean=false,inAlias:Boolean=false):Ty {
+    fun type(node:Int,home:String,variables:Set<Ty>,supertype:Boolean=false,asArgument:Boolean=false,inAlias:Boolean=false):Ty {
         if (node<0) return unknown
         return when(t.kind[node]) {
             "TYPE_REFERENCE" -> {
@@ -117,7 +139,7 @@ class FileInfo(val t:Tree,val index:Index) {
             "USER_TYPE" -> {
                 val arguments=t.child(node,"TYPE_ARGUMENT_LIST")
                 val n=if (arguments<0) t.raw(node) else t.text.substring(t.begin[node],t.begin[arguments]).trim()
-                if (n in variables) return Ty(n)
+                variables.firstOrNull { it.key == n }?.let { return it }
                 val key=typeName(n,home)
                 if (key==UNKNOWN) return unknown
                 val alias=index.alias(key)
@@ -152,14 +174,15 @@ class FileInfo(val t:Tree,val index:Index) {
             else -> unknown
         }
     }
-    fun params(n:Int,home:String,vars:Set<String>) = t.parameters(n).map { p ->
+    fun params(n:Int,home:String,vars:Set<Ty>) = t.parameters(n).map { p ->
         Parameter(t.name(p),type(t.child(p,"TYPE_REFERENCE"),home,vars),t.has(p,"EQ"),t.modifier(p,"vararg"),p)
     }
     fun declare(n:Int,home:String,local:Boolean=false):Def {
         val fn=t.kind[n]=="FUNCTION"
         val id=t.child(n,"IDENTIFIER")
-        val vars=t.vars(n).associate { t.name(it) to type(t.child(it,"TYPE_REFERENCE"),home,emptySet()).let { v -> if (v.invalid) anyType.optional() else v } }
-        val visible=(index.get(home)?.params ?: emptyList()).toSet()+vars.keys
+        val own = parametersOf(n)
+        val visible = own.toSet() + index.get(home)?.params.orEmpty()
+        val vars = bounds(n,home,own,visible)
         var result=unknown
         var receiver:Ty?=null
         var declaredResult=false
@@ -201,7 +224,7 @@ class FileInfo(val t:Tree,val index:Index) {
                     val parameters = params(n, home, vars)
                     val declaration = Def(
                         home, home.substringAfterLast('/').substringAfterLast('.'), "C", owner.self,
-                        parameters, vars = vars.associateWith { anyType.optional() },
+                        parameters, vars = index.sources.getValue(home).bounds,
                         tree = t, node = n, restricted = t.modifier(n,"private"),
                     )
                     index.add(declaration)
@@ -216,6 +239,11 @@ class FileInfo(val t:Tree,val index:Index) {
                     val c=classAt[n] ?: return@each
                     val owner=c.key
                     val vars=c.params.toSet()
+                    val source = index.sources.getValue(owner)
+                    val declared = c.params.filter { it.slot?.owner == n }
+                    val captured = c.enclosingReceiver?.let { index.sources.getValue(it.key).bounds }
+                    val local = bounds(n,owner,declared,vars)
+                    source.bounds = if (captured == null) local else local + captured
                     t.each(t.child(n,"SUPER_TYPE_LIST")) { entry ->
                         val ref=if (t.kind[entry]=="SUPER_TYPE_CALL_ENTRY") t.child(t.child(entry,"CONSTRUCTOR_CALLEE"),"TYPE_REFERENCE") else t.child(entry,"TYPE_REFERENCE")
                         if (ref>=0) {
@@ -231,7 +259,7 @@ class FileInfo(val t:Tree,val index:Index) {
                     if (pp.isNotEmpty()) initializerParameters[owner]=pp
                     val tab=t.child(n,"CLASS_BODY")
                     if (c.flavor=="CLASS" && !t.modifier(n,"abstract") && !t.modifier(n,"sealed") && !t.modifier(n,"annotation") && (ctor>=0 || !t.has(tab,"SECONDARY_CONSTRUCTOR"))) {
-                        val d=Def(owner,t.name(n),"C",c.self,pp,vars=vars.associateWith { anyType.optional() },tree=t,node=if (ctor<0) n else ctor,restricted=t.modifier(ctor,"private"))
+                        val d=Def(owner,t.name(n),"C",c.self,pp,vars=source.bounds,tree=t,node=if (ctor<0) n else ctor,restricted=t.modifier(ctor,"private"))
                         index.sources.getValue(owner).declareConstructor(d)
                     }
                     val declaration = index.sources.getValue(owner)

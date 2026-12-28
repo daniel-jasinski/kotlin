@@ -10,7 +10,7 @@ import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.util.HexFormat
 
-private const val SCHEMA="kotlin-2.5/metadata-v15"
+private const val SCHEMA="kotlin-2.5/metadata-v18"
 private fun sha()=MessageDigest.getInstance("SHA-256")
 
 // Include entry boundaries, precedence and paths relative to each class root.
@@ -85,7 +85,7 @@ private class Encoder {
         for (p in d.params) {
             str(p.name); ty(p.type); writeBoolean(p.optional); writeBoolean(p.many)
         }
-        bindings(d.vars)
+        bindings(d.vars.mapKeys { it.key.key })
     }
     fun encode(index:Index,key:String):ByteArray {
         check(index.loadOwner==null && index.parent==null)
@@ -96,7 +96,7 @@ private class Encoder {
             writeInt(index.classes.size)
             for(c in index.classes.values) {
                 str(c.key); str(c.flavor); str(c.companionName); ty(c.underlying)
-                writeInt(c.params.size); c.params.forEach { str(it) }
+                writeInt(c.params.size); c.params.forEach { str(it.key) }
                 writeInt(c.variance.size); c.variance.forEach { writeByte(it.ordinal) }
                 writeInt(c.parents.size); c.parents.forEach { ty(it) }
             }
@@ -162,7 +162,7 @@ private class DecoderView(val input:ByteBuffer) {
             val receiver=types.getOrNull(input.int)
             val restricted=flag()
             val params=List(input.int) { Parameter(str(),ty(),flag(),flag()) }
-            val d=Def(name,member,kind,result,params,receiver,bindings(),restricted=restricted,id=id,origin=origin,jvm=method)
+            val d=Def(name,member,kind,result,params,receiver,bindings().mapKeys { Ty(it.key) },restricted=restricted,id=id,origin=origin,jvm=method)
             groups.getOrPut(member) { ArrayList() }.add(d)
         }
         return groups
@@ -184,7 +184,7 @@ private class DecoderView(val input:ByteBuffer) {
             val flavor=str()
             val companion=opt()
             val underlying=types.getOrNull(input.int)
-            val c=ClassInfo(name,List(input.int){str()},flavor)
+            val c=ClassInfo(name,List(input.int){Ty(str())},flavor)
             c.variance = List(input.int) { Variance.entries[input.get().toInt()] }
             c.underlying=underlying
             c.companionName=companion

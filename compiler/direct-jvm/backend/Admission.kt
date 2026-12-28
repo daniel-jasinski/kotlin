@@ -53,7 +53,7 @@ internal fun checkDeclarations(file: FileInfo) {
     for (d in file.declarations) {
         if (d.kind != "F") continue
         val vars = tree.vars(d.node)
-        admit(vars.size == d.vars.size)
+        admit(vars.size == d.vars.size && vars.distinctBy { tree.name(it) }.size == vars.size)
         for (variable in vars) {
             admit(identifiers.matches(tree.name(variable)) && !tree.has(variable, "COLON") && tree.mod(variable).isEmpty()) { "Unsupported type parameter" }
         }

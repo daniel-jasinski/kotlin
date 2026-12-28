@@ -93,6 +93,15 @@ private class Decoder(val index:Index, val names:NameResolver, val types:TypeTab
             else -> p.type
         },vars),Flags.DECLARES_DEFAULT_VALUE.get(p.flags),
         p.hasVarargElementType() || p.hasVarargElementTypeId())
+    private fun bound(p: ProtoBuf.TypeParameter, params: Map<Int,String>): Ty = when {
+        p.upperBoundCount + p.upperBoundIdCount > 1 -> upperBound(
+            p.upperBoundList.map { type(it,params) } + p.upperBoundIdList.map { type(types[it],params) }
+        )
+        p.upperBoundCount == 1 -> type(p.getUpperBound(0),params)
+        p.upperBoundIdCount == 1 -> type(types[p.getUpperBoundId(0)],params)
+        else -> anyType.optional()
+    }
+
     private fun functions(fs:List<ProtoBuf.Function>,ps:List<ProtoBuf.Property>) {
         for (f in fs) if (visible(f.flags)) {
             if (hidden.isNotEmpty()) {
@@ -103,12 +112,7 @@ private class Decoder(val index:Index, val names:NameResolver, val types:TypeTab
                 for (p in f.typeParameterList) put(p.id,names.getString(p.name))
             }
             val bounds = f.typeParameterList.associate { p ->
-                val bound = when {
-                    p.upperBoundCount>0 -> type(p.getUpperBound(0),vars)
-                    p.upperBoundIdCount>0 -> type(types[p.getUpperBoundId(0)],vars)
-                    else -> anyType.optional()
-                }
-                names.getString(p.name) to bound
+                Ty(names.getString(p.name)) to bound(p,vars)
             }
             val receiver = when {
                 f.hasReceiverType() -> type(f.receiverType,vars)
@@ -122,16 +126,20 @@ private class Decoder(val index:Index, val names:NameResolver, val types:TypeTab
             index.add(Def(home,names.getString(f.name),"F",result,f.valueParameterList.map { value(it,vars) },receiver,bounds,jvm=method))
         }
         for (p in ps) if (visible(p.flags)) {
+            val vars = if (p.typeParameterCount==0) classParams else HashMap(classParams).apply {
+                for (v in p.typeParameterList) put(v.id,names.getString(v.name))
+            }
+            val bounds = p.typeParameterList.associate { Ty(names.getString(it.name)) to bound(it,vars) }
             val receiver = when {
-                p.hasReceiverType() -> type(p.receiverType)
-                p.hasReceiverTypeId() -> type(types[p.receiverTypeId])
+                p.hasReceiverType() -> type(p.receiverType,vars)
+                p.hasReceiverTypeId() -> type(types[p.receiverTypeId],vars)
                 else -> null
             }
             val sig = p.getExtension(JvmProtoBuf.propertySignature)
             val method = if (sig.hasGetter() && sig.getter.hasName() && sig.getter.hasDesc()) {
                 LibraryMethod(facade,names.getString(sig.getter.name),names.getString(sig.getter.desc),null)
             } else null
-            index.add(Def(home,names.getString(p.name),"V",type(if (p.hasReturnTypeId()) types[p.returnTypeId] else p.returnType),ext=receiver,jvm=method))
+            index.add(Def(home,names.getString(p.name),"V",type(if (p.hasReturnTypeId()) types[p.returnTypeId] else p.returnType,vars),ext=receiver,vars=bounds,jvm=method))
         }
     }
     fun file(pkg:ProtoBuf.Package) {
@@ -142,7 +150,7 @@ private class Decoder(val index:Index, val names:NameResolver, val types:TypeTab
             val expanded=type(if (a.hasExpandedTypeId()) types[a.expandedTypeId] else a.expandedType,params)
             if (params.isNotEmpty()) {
                 if (expanded.invalid) continue
-                index.define(ClassInfo(id,params.values.toList(),"ALIAS"))
+                index.define(ClassInfo(id,params.values.map { Ty(it) },"ALIAS"))
             } else index.names[id]=id
             index.aliases[id]=expanded
         }
@@ -150,7 +158,7 @@ private class Decoder(val index:Index, val names:NameResolver, val types:TypeTab
     fun klass(k:ProtoBuf.Class) {
         if (!visible(k.flags) || names.isLocalClassName(k.fqName) || index.get(home)!=null) return
         val vars=k.typeParameterList.map { names.getString(it.name).also { s -> classParams[it.id]=s } }
-        val c=ClassInfo(home,vars,Flags.CLASS_KIND.get(k.flags).name)
+        val c=ClassInfo(home,vars.map { Ty(it) },Flags.CLASS_KIND.get(k.flags).name)
         c.variance = k.typeParameterList.map {
             when (it.variance) {
                 ProtoBuf.TypeParameter.Variance.OUT -> Variance.OUT
@@ -169,7 +177,7 @@ private class Decoder(val index:Index, val names:NameResolver, val types:TypeTab
         for (e in k.enumEntryList) index.add(Def(home,names.getString(e.name),"E",c.self))
         if (c.flavor=="CLASS" && Flags.MODALITY.get(k.flags)!=ProtoBuf.Modality.ABSTRACT) {
             val name=home.substringAfterLast('/').substringAfterLast('.')
-            for (p in k.constructorList) if (visible(p.flags)) index.add(Def(home,name,"C",c.self,p.valueParameterList.map { value(it,classParams) },vars=vars.associateWith { anyType.optional() }))
+            for (p in k.constructorList) if (visible(p.flags)) index.add(Def(home,name,"C",c.self,p.valueParameterList.map { value(it,classParams) },vars=k.typeParameterList.associate { Ty(names.getString(it.name)) to bound(it,classParams) }))
         }
         functions(k.functionList,k.propertyList)
     }

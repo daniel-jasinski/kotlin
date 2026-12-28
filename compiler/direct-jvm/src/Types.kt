@@ -3,21 +3,36 @@ const val UNKNOWN = "!"
 val primitives = listOf("Int","Long","Float","Double","Short","Byte","Char","Boolean","String","Unit","Any","Nothing","Number","CharSequence","Pair","Triple","Array","Throwable")
 val defaults = listOf("kotlin","kotlin/collections","kotlin/ranges","kotlin/sequences","kotlin/text","kotlin/io","kotlin/annotation","kotlin/comparisons","kotlin/jvm","java/lang")
 
-data class Ty(val key: String, val args: List<Ty> = emptyList(), val nullable: Boolean = false, val parameterName:String? = null, val receiverFunction:Boolean=false, val platform:Boolean=false, val enhanced:Boolean=false) {
+/** A source parameter is scoped to its declaring syntax node. Only the name
+ * escapes to signatures. The dependency index has its own declaration-local
+ * names, which can never equal a scoped source parameter. */
+data class TypeSlot(val file: Tree, val owner: Int, val position: Int)
+typealias Substitution = Map<Ty, Ty>
+
+data class Ty(val key: String, val args: List<Ty> = emptyList(), val nullable: Boolean = false, val parameterName:String? = null, val receiverFunction:Boolean=false, val platform:Boolean=false, val enhanced:Boolean=false,
+              val slot:TypeSlot?=null) {
+    fun parameter(): Ty {
+        require(variable)
+        if (!nullable && parameterName == null && !key.endsWith(" & Any")) return this
+        return Ty(key.removeSuffix(" & Any"),slot=slot)
+    }
+    fun closedOver(parameters: Set<Ty>): Boolean =
+        !open || if (variable) parameter() in parameters else args.all { it.closedOver(parameters) }
     fun optional(value: Boolean = true): Ty = if (nullable == value && !platform) this else copy(nullable=value,platform=false,enhanced=false)
     val invalid: Boolean = key == UNKNOWN || key=="*" || args.any { it.invalid }
     val suspending: Boolean get() = key.startsWith("kotlin/coroutines/SuspendFunction")
     val lambda: Boolean get() = (key.startsWith("kotlin/Function") || suspending) && args.isNotEmpty()
-    val variable: Boolean = !key.contains('/') && key != UNKNOWN && key != "*"
+    val intersection: Boolean get() = key == INTERSECTION
+    val variable: Boolean = !intersection && !key.contains('/') && key != UNKNOWN && key != "*"
     val open: Boolean = variable || args.any { it.open }
-    fun sub(vars: Map<String, Ty>): Ty {
+    fun sub(vars: Substitution): Ty {
         if (!open || vars.isEmpty()) return this
         if (variable) {
             if (key.endsWith(" & Any")) {
-                val value=vars[key.removeSuffix(" & Any")] ?: return this
-                return if (value.variable) Ty(value.key.removeSuffix(" & Any")+" & Any") else value.optional(false)
+                val value=vars[parameter()] ?: return this
+                return if (value.variable) value.parameter().copy(key=value.key.removeSuffix(" & Any")+" & Any") else value.optional(false)
             }
-            return vars[key]?.let { if (nullable) it.optional() else it } ?: this
+            return vars[parameter()]?.let { if (nullable) it.optional() else it } ?: this
         }
         var changed: ArrayList<Ty>? = null
         for (i in args.indices) {
@@ -41,6 +56,13 @@ data class Ty(val key: String, val args: List<Ty> = emptyList(), val nullable: B
         return if (parameterName==null) rendered else "@R|kotlin/ParameterName|(name = String($parameterName))  $rendered"
     }
 }
+private const val INTERSECTION = "<intersection>"
+fun upperBound(types: List<Ty>): Ty = when (types.size) {
+    0 -> anyType.optional()
+    1 -> types.single()
+    else -> Ty(INTERSECTION,types,nullable=types.all { it.nullable })
+}
+
 val unknown = Ty(UNKNOWN)
 val unit = Ty("kotlin/Unit")
 val bool = Ty("kotlin/Boolean")
@@ -71,7 +93,7 @@ class Def(
     var type: Ty,
     val params: List<Parameter> = emptyList(),
     val ext: Ty? = null,
-    val vars: Map<String,Ty> = emptyMap(),
+    val vars: Substitution = emptyMap(),
     val tree: Tree? = null,
     val node: Int = -1,
     val body: Int = -1,
@@ -94,16 +116,16 @@ class Def(
 }
 enum class Variance { INVARIANT, OUT, IN }
 
-class ClassInfo(val key:String, val params:List<String> = emptyList(), val flavor:String="CLASS") {
+class ClassInfo(val key:String, val params:List<Ty> = emptyList(), val flavor:String="CLASS") {
     val parents = ArrayList<Ty>()
-    val self = Ty(key,params.map { Ty(it) })
+    val self = Ty(key,params)
     var companionName: String? = null
     var underlying: Ty? = null
     var variance: List<Variance> = emptyList()
     fun direction(i: Int) = variance.getOrNull(i) ?: Variance.INVARIANT
     var enclosingReceiver: Ty? = null
     val instance: Boolean get() = flavor=="OBJECT" || flavor=="COMPANION_OBJECT"
-    fun substitutions(actual:Ty):Map<String,Ty> =
+    fun substitutions(actual:Ty):Substitution =
         when {
             params.isEmpty() -> emptyMap()
             params.size==1 && actual.args.size==1 -> java.util.Collections.singletonMap(params[0],actual.args[0])
@@ -137,7 +159,7 @@ class Index(val parent: Index? = null) {
     fun canonical(path:String):String? = names[path] ?: parent?.names?.get(path)
     private val pendingAliases = HashMap<String, () -> Ty>()
 
-    fun declareAlias(name: String, parameters: List<String>, expand: () -> Ty) {
+    fun declareAlias(name: String, parameters: List<Ty>, expand: () -> Ty) {
         define(ClassInfo(name, parameters, "ALIAS"))
         pendingAliases[name] = expand
     }
@@ -214,7 +236,7 @@ fun installBuiltins(index:Index) {
     }
     for (p in primitives) index.define(ClassInfo(ROOT+p))
     for (p in listOf("List","MutableList","Set","MutableSet","Iterable","Collection","MutableCollection","Map","MutableMap","Iterator")) {
-        val c=ClassInfo("kotlin/collections/"+p, if (p.endsWith("Map")) listOf("K","V") else listOf("E"))
+        val c=ClassInfo("kotlin/collections/"+p, if (p.endsWith("Map")) listOf(Ty("K"),Ty("V")) else listOf(Ty("E")))
         c.variance = c.params.indices.map { i ->
             when {
                 p.startsWith("Mutable") || p == "Map" && i == 0 -> Variance.INVARIANT
@@ -237,7 +259,11 @@ fun installBuiltins(index:Index) {
             index.add(Def(c.key,"add","F",bool,listOf(Parameter("element",Ty("E")))))
             index.add(Def(c.key,"clear","F",unit))
         }
-        if (p.endsWith("Map")) index.add(Def(c.key,"get","F",Ty("V",nullable=true),listOf(Parameter("key",Ty("K")))))
+        if (p.endsWith("Map")) {
+            index.add(Def(c.key,"get","F",Ty("V",nullable=true),listOf(Parameter("key",Ty("K")))))
+            index.add(Def(c.key,"containsKey","F",bool,listOf(Parameter("key",Ty("K")))))
+            index.add(Def(c.key,"containsValue","F",bool,listOf(Parameter("value",Ty("V")))))
+        }
         if (p.endsWith("List")) index.add(Def(c.key,"get","F",Ty("E"),listOf(Parameter("index",intType))))
     }
     index.get(stringType.key)!!.parents.add(Ty(ROOT+"CharSequence"))
