@@ -4,6 +4,7 @@ import java.lang.reflect.Method
 import java.net.URLClassLoader
 import org.jetbrains.kotlin.builtins.DefaultBuiltIns
 import org.jetbrains.kotlin.cli.jvm.config.jvmClasspathRoots
+import org.jetbrains.kotlin.cli.jvm.config.jvmModularRoots
 import org.jetbrains.kotlin.codegen.JvmBackendClassResolver
 import org.jetbrains.kotlin.codegen.state.GenerationState
 import org.jetbrains.kotlin.descriptors.impl.ModuleDescriptorImpl
@@ -116,7 +117,9 @@ class DirectJvmFacade(private val testServices: TestServices) : AbstractTestFaca
             throw DirectDeclined("harness", "${e.javaClass.simpleName}: ${e.message.orEmpty().lineSequence().firstOrNull().orEmpty()}")
         }
         val sources = kotlin.map { testServices.sourceFileProvider.getOrCreateRealFileForSourceFile(it) }
-        val output = DirectCompiler.compile(configuration.jvmClasspathRoots.filter { it.exists() }, module.name, sources)
+        // With a modular JDK the framework registers the standard library as a module root, not a classpath root.
+        val classpath = (configuration.jvmModularRoots + configuration.jvmClasspathRoots).distinct().filter { it.exists() }
+        val output = DirectCompiler.compile(classpath, module.name, sources)
         DirectRun.admittedModules++
 
         val state = GenerationState(
