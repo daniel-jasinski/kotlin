@@ -22,7 +22,7 @@ fun main(args: Array<String>) {
     check(flow.issues.isEmpty() && flow.bodies.all { it.checked }) { flow.issues }
     check(flow.bodies.associate { it.d.name to it.result } == mapOf(
         "reverseGuard" to intType, "elvisExit" to intType, "grouped" to intType,
-        "optional" to stringType.optional(), "choose" to stringType.optional(), "fallback" to stringType.optional(),
+        "optional" to stringType.optional(), "choose" to stringType.optional(), "fallback" to stringType.optional(), "label" to stringType,
     ))
     val calls = analyze(args[4])
     check(calls.issues.isEmpty() && calls.bodies.all { it.checked }) {

@@ -24,3 +24,12 @@ fun choose(index: Int, text: String) = when (index) {
 }
 
 fun fallback(text: String?, other: String?): String? = text ?: other
+
+sealed interface Status
+class On : Status
+class Off : Status
+
+fun label(status: Status) = when (status) {
+    is On -> "yes"
+    is Off -> "no"
+}

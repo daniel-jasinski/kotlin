@@ -120,6 +120,21 @@ internal fun BodyChecker.localProperty(scope: Scope, node: Int): Def {
     return d
 }
 
+// A closed set of direct children is sufficient when each arm names a
+// complete subtype. Do not infer closedness from classes on the classpath.
+private fun Index.covers(subject: Ty, patterns: Set<String>): Boolean {
+    if (subject.nullable || subject.invalid || subject.args.isNotEmpty() || subject.open) return false
+    val source = sources[subject.key]
+    val children = if (source != null) {
+        if (!source.file.t.modifier(source.node, "sealed")) return false
+        sources.values.filter { child -> child.info.parents.any { it.key == subject.key } }.map { it.key }
+    } else {
+        if (get(subject.key) == null) return false
+        binaries?.permitted(subject.key).orEmpty()
+    }
+    return children.isNotEmpty() && children.all { it in patterns }
+}
+
 internal fun BodyChecker.cases(scope:Scope,n:Int,expected:Ty):Ty {
     val paren=t.child(n,"LPAR")
     val subject=if (paren>=0) paren+1 else -1
@@ -134,6 +149,7 @@ internal fun BodyChecker.cases(scope:Scope,n:Int,expected:Ty):Ty {
         else Def("<local>/", declared?.name ?: "<when-subject>", "V", declaredSubject,
             tree = t, node = subject, origin = "when")
     val remaining=index.enumEntries(subjectType.key)
+    var covered: MutableSet<String>? = null
     val arms=ArrayList<Ty>()
     var fallback=false
     t.each(n) { i ->
@@ -146,6 +162,11 @@ internal fun BodyChecker.cases(scope:Scope,n:Int,expected:Ty):Ty {
             val pattern=if (t.has(i,"WHEN_CONDITION_WITH_EXPRESSION")) -1 else patterns.singleOrNull() ?: -1
             val thisMatch=t.has(n,"THIS_EXPRESSION") && patterns.isNotEmpty()
             val ty=if (pattern>=0 && t.raw(pattern).startsWith("is ")) file.type(t.child(pattern,"TYPE_REFERENCE"),root.home,variables) else unknown
+            if (t.has(i, "WHEN_ENTRY_GUARD") || t.has(i, "WHEN_GUARD")) {
+                miss("guarded when")
+            } else if (hasSubject && !ty.invalid && !ty.open && ty.args.isEmpty() && inf.assign(ty, subjectType)) {
+                (covered ?: HashSet<String>().also { covered = it }).add(ty.key)
+            }
             val nested=if (thisMatch) {
                 val current=scope.self()
                 val proven=if (!current.open && inf.assign(ty,current)) ty else unknown
@@ -169,8 +190,9 @@ internal fun BodyChecker.cases(scope:Scope,n:Int,expected:Ty):Ty {
             arms.add(eval(nested,t.last(i),expected))
         }
     }
-    val exhaustive=remaining!=null && remaining.isEmpty() && !subjectType.nullable
-    if ((!fallback && !exhaustive) || (!hasSubject && paren>=0)) invalidate()
+    val exhaustive = fallback || remaining != null && remaining.isEmpty() && !subjectType.nullable ||
+            covered?.let { index.covers(subjectType, it) } == true
+    if (!exhaustive || !hasSubject && paren >= 0) invalidate()
     val live=arms.filter { it!=bottom }
     return when {
         live.isEmpty() -> bottom

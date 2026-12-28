@@ -9,6 +9,7 @@ import org.jetbrains.kotlin.metadata.deserialization.NameResolver
 import org.jetbrains.kotlin.metadata.deserialization.TypeTable
 import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmProtoBufUtil
 import org.jetbrains.org.objectweb.asm.ClassReader
+import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.tree.ClassNode
 
 private fun hiddenSignatures(cls: ClassNode): Set<String> {
@@ -30,22 +31,29 @@ private fun hiddenSignatures(cls: ClassNode): Set<String> {
  * when needed, with the same classpath precedence as the signature reader. */
 class LibraryBinaries(private val paths: List<String>) {
     private val cache = LinkedHashMap<String,ByteArray>(8,0.75f,true)
-    private val returnOverloads = HashMap<String, Set<String>>()
+    private class ClassFacts(val returnOverloads: Set<String>, val permitted: List<String>)
+    private val facts = HashMap<String, ClassFacts>()
 
-    // Consult the declaring binary only for ambiguous function-typed calls.
-    // The facade name may differ from the class containing an inline body.
+    // Keep only small immutable facts from binary declarations. Inspect
+    // annotations on the inline body even if calls target a public facade.
+    private fun facts(owner: String): ClassFacts? = facts.getOrPut(owner) {
+        val bytes = read(owner) ?: return null
+        val node = ClassNode()
+        ClassReader(bytes).accept(node, ClassReader.SKIP_DEBUG or ClassReader.SKIP_CODE or ClassReader.SKIP_FRAMES)
+        val annotation = "Lkotlin/OverloadResolutionByLambdaReturnType;"
+        val overloads = node.methods.filter { m -> m.invisibleAnnotations?.any { it.desc == annotation } == true }
+            .mapTo(HashSet()) { it.name + it.desc }
+        val permitted = if (node.access and Opcodes.ACC_ABSTRACT == 0) emptyList()
+            else node.permittedSubclasses.orEmpty().map { it.replace('$', '.') }
+        ClassFacts(overloads, permitted)
+    }
+
     fun byLambdaReturn(method: LibraryMethod): Boolean {
         val owner = method.inlineOwner ?: method.owner
-        val signatures = returnOverloads.getOrPut(owner) {
-            val bytes = read(owner) ?: return false
-            val node = ClassNode()
-            ClassReader(bytes).accept(node, ClassReader.SKIP_DEBUG or ClassReader.SKIP_CODE or ClassReader.SKIP_FRAMES)
-            val annotation = "Lkotlin/OverloadResolutionByLambdaReturnType;"
-            node.methods.filter { m -> m.invisibleAnnotations?.any { it.desc == annotation } == true }
-                .mapTo(HashSet()) { it.name + it.desc }
-        }
-        return method.name + method.descriptor in signatures
+        return facts(owner)?.returnOverloads?.contains(method.name + method.descriptor) == true
     }
+
+    fun permitted(key: String) = facts(key.replace('.', '$'))?.permitted.orEmpty()
 
     fun read(owner: String): ByteArray? {
         cache[owner]?.let { return it }
