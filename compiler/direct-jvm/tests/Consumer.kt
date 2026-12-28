@@ -2,8 +2,16 @@ import sample.cast.*
 import sample.client.*
 import sample.dependency.*
 import sample.scoped.*
+import sample.order.*
 
 fun main() {
+    check(effects(1, 2) == 12 && traceAndClear() == "21")
+    check(nested(1, 2, 3) == 123 && traceAndClear() == "321")
+    val large = 1L shl 43
+    check(reversed(large, 2L) == large && reversedInt(7, 42) == 7)
+    check(reads(large, 2L) == large && mixed(large, 2L) == large && swap(large, 2L) == large)
+    check(three(1L, 2L, large) == large && reverseThree(1L, 2L, large) == large)
+    check(local(large, 1L) == large)
     val ready = Packet(2)
     check(packet(ready) === ready && packet("x") == null && packet(null) == null)
     check(label(ready) == null && label("x") == "x")

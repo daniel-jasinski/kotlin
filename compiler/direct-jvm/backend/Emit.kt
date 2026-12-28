@@ -34,13 +34,9 @@ internal class MethodBody(
     private val t = file.t
     private val index = file.index
     private val base = if (def.ext == null && instance == null) 0 else 1
-    private val slots = IntArray(def.params.size + 1).apply {
-        this[0] = base
-        for ((i,p) in def.params.withIndex()) this[i+1] = this[i] + if (p.type == longType) 2 else 1
-    }
+    private val frame = JvmFrame(def.params, base, index, sites)
     private class Local(val slot: Int, val name: String, val type: Ty, val start: Label)
     private val locals = LinkedHashMap<Int, Local>()
-    private var nextSlot = slots.last()
 
     private fun position(node: Int): Label {
         val line = t.text.substring(0,t.begin[node]).count { it == '\n' } + 1
@@ -78,7 +74,7 @@ internal class MethodBody(
             method.visitLocalVariable("\$this\$${def.name}",jvmType(it),null,start,end,0)
         }
         def.params.forEachIndexed { i,p ->
-            method.visitLocalVariable(p.name,index.storage(p.type),null,start,end,slots[i])
+            method.visitLocalVariable(p.name,index.storage(p.type),null,start,end,frame.parameter(i))
         }
         method.visitMaxs(0,0)
         method.visitEnd()
@@ -87,11 +83,7 @@ internal class MethodBody(
     private fun returnValue(node: Int) {
         val result = emit(node)
         admit(result == def.type || result.optional() == def.type)
-        method.visitInsn(when {
-            result == longType -> LRETURN
-            index.storage(result).startsWith('L') -> ARETURN
-            else -> IRETURN
-        })
+        method.visitInsn(index.kind(result).exit)
     }
 
     private fun statements(block: Int) {
@@ -104,11 +96,13 @@ internal class MethodBody(
                     admit(!t.has(node,"TYPE_REFERENCE"))
                     position(node)
                     val value = emit(t.last(node))
-                    if (t.kind[t.last(node)] != "DOT_QUALIFIED_EXPRESSION" ||
-                        t.kind[t.last(t.last(node))] == "CALL_EXPRESSION") position(node)
-                    admit(value != longType && !index.unboxes(value))
-                    val slot = nextSlot++
-                    method.visitVarInsn(if (jvmType(value).startsWith('L')) ASTORE else ISTORE,slot)
+                    val initializer = t.last(node)
+                    if (t.kind[initializer] != "CALL_EXPRESSION" && (t.kind[initializer] != "DOT_QUALIFIED_EXPRESSION" ||
+                        t.kind[t.last(initializer)] == "CALL_EXPRESSION")) position(node)
+                    admit(!index.unboxes(value))
+                    val kind = index.kind(value)
+                    val slot = frame.reserve(kind)
+                    method.visitVarInsn(kind.store,slot)
                     val start = Label().also(method::visitLabel)
                     locals[node] = Local(slot,t.name(node),value,start)
                 }
@@ -145,7 +139,7 @@ internal class MethodBody(
     // Group literals by hash. String equality within a bucket is mandatory,
     // including the last case and distinct strings sharing the same hash.
     private fun stringWhen(node: Int): Ty {
-        val slot = nextSlot++
+        val slot = frame.reserve(JvmKind.REFERENCE)
         val subject = t.child(node,"REFERENCE_EXPRESSION")
         admit(subject >= 0 && emit(subject) == stringType)
         method.visitVarInsn(ASTORE,slot)
@@ -321,14 +315,9 @@ internal class MethodBody(
                 } else {
                     val parameter = def.params.indexOfFirst { it.node == local.node }
                     admit(parameter >= 0 && def.params[parameter].type == type)
-                    slots[parameter]
+                    frame.parameter(parameter)
                 }
-                val opcode = when {
-                    type == longType -> LLOAD
-                    index.storage(type).startsWith('L') -> ALOAD
-                    else -> ILOAD
-                }
-                method.visitVarInsn(opcode,slot)
+                method.visitVarInsn(index.kind(type).load,slot)
                 type
             }
             "NULL" -> { method.visitInsn(ACONST_NULL); bottom.optional() }
@@ -455,7 +444,7 @@ internal class MethodBody(
                         admit(file.typeName(t.raw(n+1),def.home) == d.home && d.home.startsWith("java/lang/"))
                         admit(d.type == intType && d.params.all { it.type == intType })
                         val args = t.nodes(t.child(target,"VALUE_ARGUMENT_LIST"),"VALUE_ARGUMENT")
-                        JvmCall.plan(site,args,INVOKESTATIC,d.home,d.name,d.descriptor()).emit(method) { arg, expected ->
+                        JvmCall.plan(site,args,INVOKESTATIC,d.home,d.name,d.descriptor()).emit(method, frame) { arg, expected ->
                             admit(emit(arg) == expected)
                         }
                     } else call(target,emit(n+1))
@@ -550,13 +539,10 @@ internal class MethodBody(
                 val entry = target.entry(index)
                 JvmCall.plan(site,args,INVOKESTATIC,owners.getValue(origin),entry.name,entry.descriptor)
             }
-            call.emit(method) { node, formal ->
+            call.emit(method, frame) { node, formal ->
                 val actual = emit(node)
                 val expected = if (target.kind == "C") formal.sub(admitNotNull(index.get(target.home)).substitutions(site.type)) else formal
-                if (actual == bottom.optional()) admit(expected.nullable && expected.referenceField)
-                else if (formal.variable) admit(!index.unboxes(actual) && actual.referenceField &&
-                    (target.kind != "C" || actual == expected || actual.optional() == expected))
-                else admit(actual == expected || actual.optional() == expected)
+                index.checkArgument(actual, formal, expected, target.kind == "C")
             }
             if (target.type.variable && !site.type.variable) {
                 admit(site.type.key == stringType.key)
@@ -568,7 +554,7 @@ internal class MethodBody(
             val binary = admitNotNull(target.jvm)
             admit(target.vars.isEmpty() && target.type == site.type && !target.restricted)
             val call = JvmCall.plan(site,args,INVOKESTATIC,binary.owner,binary.name,target.descriptor())
-            return call.emit(method) { node, formal -> admit(emit(node) == formal) }
+            return call.emit(method, frame) { node, formal -> admit(emit(node) == formal) }
         }
         admit(receiver == stringType && target.origin == "library")
         val owner = "kotlin/text/StringsKt"
@@ -595,7 +581,7 @@ internal class MethodBody(
                 admit((stringMatch || target.ext == Ty("kotlin/CharSequence")) && target.params.size == 2 && target.params[1].optional)
                 val prefix = if (stringMatch) "(Ljava/lang/String;Ljava/lang/String;" else "(Ljava/lang/CharSequence;C"
                 val call = JvmCall.plan(site,args,INVOKESTATIC,owner,target.name,prefix+"Z)Z")
-                return call.emit(method) { node, formal -> admit(emit(node) == formal) }
+                return call.emit(method, frame) { node, formal -> admit(emit(node) == formal) }
             }
             else -> decline("Unsupported library target ${target.id}")
         }

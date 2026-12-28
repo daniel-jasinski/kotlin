@@ -39,9 +39,10 @@ metadata pre-release bit produced by the worker. These checks cover only the inc
   holds the resolved sites for that session. Do not retain source nodes
   in the dependency index or infer a JVM descriptor from a call's result.
 * Keep argument order, invocation opcode and default masks in `JvmCall`.
-  Both expression emitters use this plan. A named argument that changes
-  evaluation order needs temporary locals before it can be accepted.
-  The cast emitter similarly reloads only stable locals.
+  Both expression emitters use this plan. For fully supplied static calls
+  with reordered named arguments, evaluate effects in source order and
+  use scoped temporaries from `JvmFrame` to restore JVM order. Reuse
+  only stable local reads. Keep two slots for every unboxed long.
 * Use `UnsupportedKotlin` for shapes without a verified lowering. Keep
   compiler defects visible. Compare class files and module metadata, then
   compile consumers against each implementation and link each consumer

@@ -36,7 +36,7 @@ internal fun String.binary() = replace('.','$')
 
 /** Descriptor choice is separate from semantic subtyping. At an interface
  * or array boundary a value must be materialized before it can escape. */
-internal class MemberAbi(private val index: Index) {
+internal class MemberAbi(val index: Index) {
     val nested = sortedSetOf<String>()
     fun owner(t: Ty): String {
         admit(!t.nullable && !t.invalid && !t.open && !t.platform && !t.enhanced)
@@ -69,18 +69,6 @@ internal class MemberAbi(private val index: Index) {
         val arg = admitNotNull(t.args.singleOrNull())
         admit(arg.args.isEmpty() && t.isSequenceContainer())
         return "L${owner(t)}<L${owner(arg)};>;"
-    }
-    fun coerce(m: MethodVisitor, from: Ty, to: Ty) {
-        if (from == to) return
-        if (from == stringType && to == Ty("kotlin/CharSequence")) {
-            m.visitTypeInsn(CHECKCAST,owner(to))
-            return
-        }
-        admit(value(from) && index.asParent(from,to.key) == to && !value(to)) { "Unsupported conversion $from to $to" }
-        box(m,from)
-    }
-    fun box(m: MethodVisitor, t: Ty) {
-        if (value(t)) m.visitMethodInsn(INVOKESTATIC,owner(t),"box-impl","($STRING)L${owner(t)};",false)
     }
 }
 

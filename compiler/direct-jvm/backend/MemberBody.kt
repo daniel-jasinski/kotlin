@@ -18,6 +18,7 @@ internal class MemberBody(
     private val t = source.file.t
     private val index = source.file.index
     private val owner = source.key.binary()
+    private val frame = JvmFrame(d.params, 1, index, input.sites)
     private val initializer = d.kind == "V" && source.info.flavor == "OBJECT"
     private var lambda = -1
     private var elementSlot = -1
@@ -51,7 +52,7 @@ internal class MemberBody(
                 val slot = if (lambda >= 0 && def.node == lambda && def.name == "it") elementSlot else {
                     val p = d.params.indexOfFirst { it.node == def.node && it.type == def.type }
                     admit(p >= 0)
-                    p + 1
+                    frame.parameter(p)
                 }
                 m.visitVarInsn(ALOAD,slot)
             }
@@ -234,7 +235,7 @@ internal class MemberBody(
         }
         val opcode = if (own || factory) INVOKEVIRTUAL else INVOKESTATIC
         val call = JvmCall.plan(binding,args,opcode,method?.owner ?: target.home.binary(),name,descriptor)
-        return call.emit(m) { node, expected -> abi.coerce(m,emit(node),expected) }
+        return call.emit(m, frame) { node, expected -> abi.coerce(m,emit(node),expected) }
     }
 
     private fun collection(binding: Site, args: List<Int>): Ty {
