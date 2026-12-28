@@ -15,15 +15,16 @@ internal class JvmCall private constructor(
     private val mask: Int,
     private val marker: Boolean,
 ) {
-    fun emit(m: MethodVisitor, frame: JvmFrame, argument: (node: Int, expected: Ty) -> Unit): Ty {
+    fun emit(m: MethodVisitor, frame: JvmFrame, receiver: Int? = null, argument: (node: Int, expected: Ty) -> Unit): Ty {
         if (opcode == INVOKESPECIAL) {
             m.visitTypeInsn(NEW,owner)
             m.visitInsn(DUP)
         }
         if (permutation == null) {
+            if (receiver != null) argument(receiver, admitNotNull(site.def.ext))
             for (i in arguments.indices) argument(site.t.last(arguments[i]), site.def.params[i].type)
         } else frame.withTemporaries {
-            orderedArguments(m, frame, permutation, argument)
+            orderedArguments(m, frame, receiver, permutation, argument)
         }
         if (mask != 0) {
             repeat(site.def.params.size - arguments.size) { m.visitInsn(ICONST_0) }
@@ -38,29 +39,39 @@ internal class JvmCall private constructor(
     private fun orderedArguments(
         m: MethodVisitor,
         frame: JvmFrame,
+        receiver: Int?,
         permutation: IntArray,
         emit: (Int, Ty) -> Unit,
     ) {
-        // Evaluate calls in source order. The final expression can remain
-        // on the stack when it is also the first JVM argument.
-        val slots = IntArray(arguments.size) { -1 }
-        val nodes = IntArray(arguments.size)
-        for ((i, parameter) in permutation.withIndex()) {
-            val node = site.t.last(arguments[i])
-            nodes[parameter] = node
-            if (i == arguments.lastIndex && parameter == 0) continue
-            if (site.t.kind[node] == "REFERENCE_EXPRESSION" && frame.stableLocal(node)) continue
-            val type = site.def.params[parameter].type
-            val kind = frame.kind(type)
-            emit(node, type)
+        // A source extension receiver is both the first expression evaluated
+        // and the first JVM argument. Spill it only when later effects need
+        // to run before reloading the arguments in declaration order.
+        val offset = if (receiver == null) 0 else 1
+        val nodes = IntArray(arguments.size + offset)
+        val slots = IntArray(nodes.size) { -1 }
+        fun type(i: Int) = if (i < offset) admitNotNull(site.def.ext) else site.def.params[i - offset].type
+        fun stable(node: Int) = site.t.kind[node] == "REFERENCE_EXPRESSION" && frame.stableLocal(node)
+        val lastEffect = arguments.indexOfLast { !stable(site.t.last(it)) }
+
+        fun prepare(i: Int, node: Int, sourceIndex: Int) {
+            nodes[i] = node
+            if (stable(node) || i == 0 && sourceIndex >= lastEffect) return
+            val formal = type(i)
+            val kind = frame.kind(formal)
+            emit(node, formal)
             val slot = frame.reserve(kind)
             m.visitVarInsn(kind.store, slot)
-            slots[parameter] = slot
+            slots[i] = slot
+        }
+
+        if (receiver != null) prepare(0, receiver, -1)
+        for ((i, parameter) in permutation.withIndex()) {
+            prepare(parameter + offset, site.t.last(arguments[i]), i)
         }
         for ((i, slot) in slots.withIndex()) {
-            val type = site.def.params[i].type
-            if (slot < 0) emit(nodes[i], type)
-            else m.visitVarInsn(frame.kind(type).load, slot)
+            val formal = type(i)
+            if (slot < 0) emit(nodes[i], formal)
+            else m.visitVarInsn(frame.kind(formal).load, slot)
         }
     }
 

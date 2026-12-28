@@ -7,6 +7,9 @@ import sample.order.*
 fun main() {
     check(effects(1, 2) == 12 && traceAndClear() == "21")
     check(nested(1, 2, 3) == 123 && traceAndClear() == "321")
+    check(receiverEffects(1, 2, 3) == 123 && traceAndClear() == "132")
+    check(stableReceiver(1, 2, 3) == 123 && traceAndClear() == "32")
+    check(onlyReceiver(1, 2, 3) == 123 && traceAndClear() == "1")
     val large = 1L shl 43
     check(large.receiver() == large && 27.integerReceiver() == 27)
     check(large.afterReceiverText("next") == "next" && stringExtension("s") == "s")

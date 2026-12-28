@@ -448,7 +448,7 @@ internal class MethodBody(
                         JvmCall.plan(site,args,INVOKESTATIC,d.home,d.name,d.descriptor()).emit(method, frame) { arg, expected ->
                             admit(emit(arg) == expected)
                         }
-                    } else call(target,emit(n+1))
+                    } else call(target,n+1)
                 } else if (sites[target]?.def?.kind == "E") {
                     enumEntry(n,binding(target).def)
                 } else {
@@ -522,7 +522,8 @@ internal class MethodBody(
         } else method.readProperty(internalName(receiver),d,receiver,site.type,contracts)
     }
 
-    private fun call(n: Int, receiver: Ty?): Ty {
+    private fun call(n: Int, receiverNode: Int?): Ty {
+        val receiver = receiverNode?.let { admitNotNull(t.inferred[it]) }
         admit(t.kind[n] == "CALL_EXPRESSION" && !t.has(n,"LAMBDA_ARGUMENT"))
         val site = binding(n+1)
         val target = site.def
@@ -541,7 +542,7 @@ internal class MethodBody(
                 val entry = target.entry(index)
                 JvmCall.plan(site,args,INVOKESTATIC,admitNotNull(owners[origin]),entry.name,entry.descriptor)
             }
-            call.emit(method, frame) { node, formal ->
+            call.emit(method, frame, receiverNode) { node, formal ->
                 val actual = emit(node)
                 val expected = if (target.kind == "C") formal.sub(admitNotNull(index.get(target.home)).substitutions(site.type)) else formal
                 index.checkArgument(actual, formal, expected, target.kind == "C")
@@ -552,6 +553,7 @@ internal class MethodBody(
             }
             return site.type
         }
+        if (receiverNode != null) emit(receiverNode)
         if (receiver == null && target.home.endsWith('/') && target.ext == null) {
             val binary = admitNotNull(target.jvm)
             admit(target.vars.isEmpty() && target.type == site.type && !target.restricted)
