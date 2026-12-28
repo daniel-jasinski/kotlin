@@ -422,18 +422,17 @@ class Checks(private val module: Module) {
     // ---- callables ----
 
     fun file(file: SourceFile) {
-        val byName = HashMap<String, ArrayList<FunctionSymbol>>()
-        for (other in module.files) if (other.pack == file.pack) for (f in other.functions) byName.getOrPut(f.name) { ArrayList(1) }.add(f)
-        for (f in file.functions) for (g in byName.getValue(f.name)) {
+        for (f in file.functions) for (g in module.ownFunctions(file.pack, f.name)) {
             if (f === g || f.visibility == Visibility.PRIVATE && g.file !== file || g.visibility == Visibility.PRIVATE && g.file !== file) continue
             if (overrides(f, Subst.NONE, g, Subst.NONE) || sameCalls(f, g)) decline("conflicting overloads")
         }
-        for (p in file.properties) for (other in module.files) if (other.pack == file.pack) for (q in other.properties) {
-            if (p === q || p.name != q.name || (p.visibility == Visibility.PRIVATE || q.visibility == Visibility.PRIVATE) && other !== file) continue
+        for (p in file.properties) for (q in module.ownProperties(file.pack, p.name)) {
+            if (p === q || (p.visibility == Visibility.PRIVATE || q.visibility == Visibility.PRIVATE) && q.file !== file) continue
             if (overridesProperty(p, Subst.NONE, q, Subst.NONE)) decline("redeclaration")
         }
-        for (p in file.properties) if (p.receiver == null && module.files.any { o -> o.pack == file.pack && o.classes.any { it.name == p.name && it.isObject } }) decline("redeclaration")
-        for (f in file.functions) for (c in module.files.filter { it.pack == file.pack }.flatMap { it.classes }) if (c.name == f.name && f.receiver == null && !c.isInterface) {
+        for (p in file.properties) if (p.receiver == null && module.ownClass(file.pack, p.name)?.isObject == true) decline("redeclaration")
+        for (f in file.functions) if (f.receiver == null) {
+            val c = module.ownClass(file.pack, f.name)?.takeIf { !it.isInterface } ?: continue
             if (c.constructors.any { k -> k.params.size == f.params.size && k.params.indices.all { k.params[it].type == f.params[it].type } }) decline("conflicting overloads")
         }
         for (import in file.imports) import(file, import)
@@ -442,7 +441,7 @@ class Checks(private val module: Module) {
             if (module.classifier(pack.substringBeforeLast('/', ""), pack.substringAfterLast('/')) is SourceClass) decline("package named like a class")
             pack = pack.substringBeforeLast('/', "")
         }
-        for (alias in module.aliasesOf(file)) {
+        for (alias in file.aliases) {
             bounds(alias.target)
             if (alias.target.classType?.symbol?.kind == ClassKind.ANNOTATION) decline("alias of an annotation")
         }

@@ -210,7 +210,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 val s = step.scope
                 val found = s.classifier(name)
                 val at = if (found == null) -1 else s.classifierLevel(name)
-                val properties = s.propertyLevels(name).toList()
+                val properties = s.propertyLevels(name)
                 var i = 0
                 for (level in s.functionLevels(name)) {
                     yield(level.filter { it.receiver == null }.map { extension(it, null) } + if (i == at) constructors(found) else emptyList())
@@ -231,6 +231,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     /** What can follow a dot after [receiver] without being its member. */
     private fun extensionLevels(name: String, receiver: Expr): Sequence<List<Candidate>> = sequence {
+        val given = infer.zonk(receiver.type).let { if (it is LitType) it.default() else it }
         for (step in tower()) when (step) {
             is LocalStep -> (step.scope as? LocalScope)?.let { s ->
                 yield(s.functions[name].orEmpty().filter { it.receiver != null }.map { Candidate(it, null, null, receiver) })
@@ -243,14 +244,21 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             }
             is StaticStep -> yield(step.owner.staticProperties(name).filter { canSee(it, null) }.flatMap { invokeOn(readProperty(it, null, null, null), receiver) })
             is FileStep -> {
-                val properties = step.scope.propertyLevels(name).toList()
+                val properties = step.scope.propertyLevels(name)
                 for ((i, level) in step.scope.functionLevels(name).withIndex()) {
-                    yield(level.filter { it.receiver != null }.map { extension(it, receiver) })
+                    yield(level.filter { it.receiver?.let { r -> mayBe(given, r) } == true }.map { extension(it, receiver) })
                     yield(invokes(properties[i].filter { it.receiver != null }.mapNotNull { extensionValue(it, receiver) }))
                     yield(properties[i].filter { it.receiver == null }.flatMap { invokeOn(topProperty(it), receiver) })
                 }
             }
         }
+    }
+
+    /** Whether a value of type [t] can be a receiver of type [wanted], judged by the classes alone. */
+    private fun mayBe(t: Type, wanted: Type): Boolean {
+        val class1 = when (t) { is ClassType -> t; is FlexType -> t.lower as? ClassType; else -> null } ?: return true
+        val class2 = when (wanted) { is ClassType -> wanted; is FlexType -> wanted.upper as? ClassType; else -> null } ?: return true
+        return class1.symbol === Builtins.nothing.symbol || class1.symbol.ancestry.containsKey(class2.symbol) || class2.symbol === Builtins.any.symbol
     }
 
     /** Calls the `invoke` of an object or companion named like a function. */
@@ -274,7 +282,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     protected fun objectRef(c: ClassSymbol): Expr = ObjectRef(c)
 
-    protected fun fileProperties(name: String): Sequence<List<PropertySymbol>> = file.scope.propertyLevels(name)
+    protected fun fileProperties(name: String): List<List<PropertySymbol>> = file.scope.propertyLevels(name)
 
     protected fun memberProperties(receiver: Expr, name: String): List<Expr> {
         val t = infer.zonk(receiver.type)

@@ -2352,7 +2352,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 val s = step.scope
                 val found = s.classifier(name)
                 val at = if (found == null) -1 else s.classifierLevel(name)
-                val properties = s.propertyLevels(name).toList()
+                val properties = s.propertyLevels(name)
                 for ((i, level) in s.functionLevels(name).withIndex())
                     yield((level + properties[i]).filter { it.receiver == null }.map { topLevel(it) } + if (i == at) created(found) else emptyList())
             }
@@ -2430,7 +2430,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             is SelfStep -> if (!admitsNull(valueOf(step).type)) memberTypes(valueOf(step).type).forEach { member(it) }
             is StaticStep -> Unit
             is FileStep -> {
-                val properties = step.scope.propertyLevels(name).toList()
+                val properties = step.scope.propertyLevels(name)
                 for ((i, level) in step.scope.functionLevels(name).withIndex())
                     yield((level + properties[i]).filter { it.receiver != null }.map { if (it.owner != null) decline("reference to a member extension"); Named(it, null, bound, self) })
             }

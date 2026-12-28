@@ -165,26 +165,34 @@ class FileScope(val file: SourceFile) : Scope(null) {
         return file.imports.any { it.path == path && it.alias != null && it.alias != name }
     }
 
-    fun functionLevels(name: String): Sequence<List<FunctionSymbol>> = levels(name, { p, n -> file.module.functions(p, n) }) { c, n ->
-        if (c.isObject) c.allFunctions(n).map { it.symbol } else c.staticFunctions(n)
+    private val functions = HashMap<String, List<List<FunctionSymbol>>>()
+    private val properties = HashMap<String, List<List<PropertySymbol>>>()
+
+    /** What a name can mean at the top level, from the most specific place to the least. */
+    fun functionLevels(name: String): List<List<FunctionSymbol>> = functions.getOrPut(name) {
+        levels(name, { p, n -> file.module.functions(p, n) }, { file.module.defaultFunctions(it) }) { c, n -> if (c.isObject) c.allFunctions(n).map { it.symbol } else c.staticFunctions(n) }
     }
 
-    fun propertyLevels(name: String): Sequence<List<PropertySymbol>> = levels(name, { p, n -> file.module.properties(p, n) }) { c, n ->
-        if (c.isObject) c.allProperties(n).map { it.symbol } else c.staticProperties(n) + if (c is SourceClass) c.entries.filter { it.name == n } else emptyList()
+    fun propertyLevels(name: String): List<List<PropertySymbol>> = properties.getOrPut(name) {
+        levels(name, { p, n -> file.module.properties(p, n) }, { file.module.defaultProperties(it) }) { c, n ->
+            if (c.isObject) c.allProperties(n).map { it.symbol } else c.staticProperties(n) + if (c is SourceClass) c.entries.filter { it.name == n } else emptyList()
+        }
     }
 
-    private fun <S : CallableSymbol> levels(name: String, top: (String, String) -> List<S>, member: (ClassSymbol, String) -> List<S>): Sequence<List<S>> = sequence {
-        val explicit = file.imports.filter { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name }.flatMap { import ->
+    private inline fun <S : CallableSymbol> levels(
+        name: String, top: (String, String) -> List<S>, default: (String) -> List<S>, member: (ClassSymbol, String) -> List<S>,
+    ): List<List<S>> {
+        val explicit = if (file.imports.isEmpty()) emptyList() else file.imports.filter { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name }.flatMap { import ->
             val own = import.path.substringAfterLast('/')
             val home = import.path.substringBeforeLast('/', "")
             top(home, own) + ((file.module.classifierByPath(home) as? ClassSymbol)?.let { member(it, own) }.orEmpty())
         }.distinct()
-        yield(explicit.filter { file.sees(it) })
-        yield(if (renamed(file.pack, name)) emptyList() else top(file.pack, name).filter { file.sees(it) })
-        yield(file.imports.filter { it.star && !renamed(it.path, name) }.flatMap { import ->
+        val own = if (renamed(file.pack, name)) emptyList() else top(file.pack, name)
+        val stars = if (file.imports.none { it.star }) emptyList() else file.imports.filter { it.star && !renamed(it.path, name) }.flatMap { import ->
             top(import.path, name) + ((file.module.classifierByPath(import.path) as? ClassSymbol)?.let { member(it, name) }.orEmpty())
-        }.distinct().filter { file.sees(it) })
-        yield(defaultImports.flatMap { if (renamed(it, name)) emptyList() else top(it, name) }.filter { file.sees(it) })
+        }.distinct()
+        val others = if (file.imports.none { it.alias != null }) default(name) else defaultImports.flatMap { if (renamed(it, name)) emptyList() else top(it, name) }
+        return listOf(explicit, own, stars, others).map { level -> if (level.all { file.sees(it) }) level else level.filter { file.sees(it) } }
     }
 }
 
@@ -234,8 +242,24 @@ class Module(val name: String, val library: Library) {
         if (aliases.put(a.id, a) != null || a.id in classes) decline("redeclaration")
     }
 
-    fun aliasesOf(file: SourceFile): List<AliasSymbol> = aliases.values.filter { it.file === file }
     fun hasPackage(name: String) = name in packages || library.hasPackage(name)
+    private val importedFunctions = HashMap<String, List<FunctionSymbol>>()
+    private val importedProperties = HashMap<String, List<PropertySymbol>>()
+    fun defaultFunctions(name: String): List<FunctionSymbol> = importedFunctions.getOrPut(name) { defaultImports.flatMap { functions(it, name) } }
+    fun defaultProperties(name: String): List<PropertySymbol> = importedProperties.getOrPut(name) { defaultImports.flatMap { properties(it, name) } }
+
+    /** The declarations of the module's own sources, over all files of a package. */
+    fun ownFunctions(pack: String, name: String): List<FunctionSymbol> = functions["$pack/$name"].orEmpty()
+    fun ownProperties(pack: String, name: String): List<PropertySymbol> = properties["$pack/$name"].orEmpty()
+    fun ownClass(pack: String, name: String): SourceClass? = classes["$pack/$name"]
+
+    /** The direct subclasses of the sealed classes, by name. */
+    val inheritors: Map<ClassSymbol, List<SourceClass>> by lazy(LazyThreadSafetyMode.NONE) {
+        val result = HashMap<ClassSymbol, ArrayList<SourceClass>>()
+        for (c in allClasses().sortedBy { it.id.removePrefix("/") }) for (t in c.supertypes) if (t.symbol.modality == Modality.SEALED && t.symbol !== c) result.getOrPut(t.symbol) { ArrayList() }.add(c)
+        result
+    }
+
     fun functions(pack: String, name: String): List<FunctionSymbol> = functions["$pack/$name"].orEmpty() + library.packageScope(pack).functions(name)
     fun properties(pack: String, name: String): List<PropertySymbol> = properties["$pack/$name"].orEmpty() + library.packageScope(pack).properties(name)
     fun classifier(pack: String, name: String): Any? {

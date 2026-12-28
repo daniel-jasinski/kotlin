@@ -356,7 +356,7 @@ class SourceClass(
     }
 
     override val sealedInheritors: List<ClassSymbol>? by lazy(LazyThreadSafetyMode.NONE) {
-        if (modality != Modality.SEALED) null else module.allClasses().filter { c -> c !== this && c.supertypes.any { it.symbol === this } }.sortedBy { it.id.removePrefix("/") }
+        if (modality != Modality.SEALED) null else module.inheritors[this].orEmpty()
     }
 }
 
