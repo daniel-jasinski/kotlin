@@ -89,6 +89,9 @@ runs the test programs. The upstream test runner remains necessary for
 runtime behavior and directives.
 
 A failure to compile an accepted file with K2, a changed file set, or any
-byte difference fails the audit. An empty set of matches also fails.
-Compare the number of declines between runs. A green audit only verifies
-the admitted subset and cannot by itself qualify the compiler for builds.
+byte difference fails the audit. It also checks that the original two
+matches remain admitted. The syntax count includes raw files containing
+test markup. A separate count identifies inline class placeholders and
+diagnostic markers normally rewritten by the upstream runner. The audit
+only compares admitted inputs and cannot by itself qualify a compiler
+for builds.
