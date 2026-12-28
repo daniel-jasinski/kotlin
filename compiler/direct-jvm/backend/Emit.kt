@@ -392,23 +392,17 @@ private class MethodBody(
         val origin = target.tree
         if (origin != null) {
             admit(receiver == null && target.params.size == args.size)
-            admit(site.names == target.params.map { it.name })
-            if (target.kind == "C") {
+            val call = if (target.kind == "C") {
                 admit(site.type.key==target.home && origin.kind[target.node]=="PRIMARY_CONSTRUCTOR")
-                method.visitTypeInsn(NEW,internalName(site.type))
-                method.visitInsn(DUP)
+                JvmCall.plan(site,args,INVOKESPECIAL,internalName(site.type),"<init>",constructorDescriptor(target.params))
+            } else {
+                JvmCall.plan(site,args,INVOKESTATIC,owners.getValue(origin),target.name,target.descriptor())
             }
-            for ((i, arg) in args.withIndex()) {
-                val actual = emit(t.last(arg))
-                val formal = target.params[i].type
+            call.emit(method) { node, formal ->
+                val actual = emit(node)
                 if (formal.variable) admit(jvmType(actual).startsWith("L"))
                 else admit(actual == formal || actual.optional() == formal)
             }
-            if (target.kind == "C") {
-                method.visitMethodInsn(INVOKESPECIAL,internalName(site.type),"<init>",constructorDescriptor(target.params),false)
-                return site.type
-            }
-            method.visitMethodInsn(INVOKESTATIC,owners.getValue(origin),target.name,target.descriptor(),false)
             if (target.type.variable && !site.type.variable) {
                 admit(site.type.key == stringType.key)
                 method.visitTypeInsn(CHECKCAST,"java/lang/String")
@@ -439,18 +433,8 @@ private class MethodBody(
                 if (!stringMatch) position(n)
                 admit((stringMatch || target.ext == Ty("kotlin/CharSequence")) && target.params.size == 2 && target.params[1].optional)
                 val prefix = if (stringMatch) "(Ljava/lang/String;Ljava/lang/String;" else "(Ljava/lang/CharSequence;C"
-                admit(args.size in 1..2 && site.names == target.params.take(args.size).map { it.name })
-                admit(emit(t.last(args.first())) == if (stringMatch) stringType else Ty("kotlin/Char"))
-                if (args.size == 2) {
-                    admit(emit(t.last(args.last())) == bool)
-                    method.visitMethodInsn(INVOKESTATIC,owner,target.name,prefix+"Z)Z",false)
-                } else {
-                    constant(0)
-                    constant(2)
-                    method.visitInsn(ACONST_NULL)
-                    method.visitMethodInsn(INVOKESTATIC,owner,target.name+"\$default",prefix+"ZILjava/lang/Object;)Z",false)
-                }
-                return bool
+                val call = JvmCall.plan(site,args,INVOKESTATIC,owner,target.name,prefix+"Z)Z")
+                return call.emit(method) { node, formal -> admit(emit(node) == formal) }
             }
             else -> decline("Unsupported library target ${target.id}")
         }

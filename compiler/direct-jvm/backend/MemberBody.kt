@@ -190,7 +190,6 @@ internal class MemberBody(
             admit(receiver == null && initializer && binding.dispatch == null)
             return collection(binding,args)
         }
-        admit(binding.names == target.params.take(args.size).map { it.name } && args.size <= target.params.size)
         admit(target.vars.isEmpty() && target.type == binding.type)
         val method = target.jvm
         val constructor = target.kind == "C"
@@ -218,35 +217,24 @@ internal class MemberBody(
         val descriptor = buildString {
             append('(')
             if (receiver != null) append(abi.desc(receiver))
-            for ((i,p) in target.params.withIndex()) {
-                append(abi.desc(p.type))
-                if (i < args.size) abi.coerce(m,emit(t.last(args[i])),p.type)
-                else {
-                    admit(!constructor && !factory && !staticValue && p.optional && p.type == bool && i == target.params.lastIndex && i < Int.SIZE_BITS)
-                    m.visitInsn(ICONST_0)
-                    m.constant(1 shl i)
-                    m.visitInsn(ACONST_NULL)
-                }
-            }
+            for (p in target.params) append(abi.desc(p.type))
             append(')')
             append(abi.desc(binding.type))
         }
-        if (constructor) m.visitMethodInsn(INVOKESTATIC,target.home.binary(),"access\$constructor-impl",descriptor,false)
-        else {
-            val name = if (method != null) {
-                admit(method.descriptor == descriptor && method.inlineOwner == null)
+        val name = when {
+            constructor -> "access\$constructor-impl"
+            method != null -> {
                 if (factory) admit(method.owner == target.home.binary())
                 method.name
-            } else {
+            }
+            else -> {
                 admit(target.tree != null && (own || factory || staticValue))
                 abi.member(target)
             }
-            val default = args.size < target.params.size
-            val sig = if (default) descriptor.replace(")","I$OBJECT)") else descriptor
-            m.visitMethodInsn(if (own || factory) INVOKEVIRTUAL else INVOKESTATIC,method?.owner ?: target.home.binary(),
-                if (default) name+"\$default" else name,sig,false)
         }
-        return binding.type
+        val opcode = if (own || factory) INVOKEVIRTUAL else INVOKESTATIC
+        val call = JvmCall.plan(binding,args,opcode,method?.owner ?: target.home.binary(),name,descriptor)
+        return call.emit(m) { node, expected -> abi.coerce(m,emit(node),expected) }
     }
 
     private fun collection(binding: Site, args: List<Int>): Ty {
