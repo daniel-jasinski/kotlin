@@ -58,7 +58,8 @@ class SourceFile(val module: Module, val ast: Ast) {
 
     val isFacade: Boolean get() = functions.isNotEmpty() || properties.isNotEmpty() || aliases.isNotEmpty()
 
-    fun declare() {
+    /** Every class of the module has to be known before the first signature is resolved. */
+    fun declareClassifiers() {
         ast.each(0) { n ->
             when (ast.kind(n)) {
                 CLASS, OBJECT_DECLARATION -> {
@@ -66,8 +67,6 @@ class SourceFile(val module: Module, val ast: Ast) {
                     val id = if (pack.isEmpty()) "/$name" else "$pack/$name"
                     classes.add(SourceClass(id, this, n, null, scope, (if (pack.isEmpty()) "" else "$pack/") + name).also { module.add(it) })
                 }
-                FUNCTION -> functions.add(module.function(this, n, null, scope))
-                PROPERTY -> properties.add(module.property(this, n, null, scope))
                 TYPEALIAS -> {
                     val name = ast.name(n)
                     val params = module.typeParams(this, n, scope)
@@ -79,8 +78,17 @@ class SourceFile(val module: Module, val ast: Ast) {
                     aliases.add(alias)
                     module.add(alias)
                 }
-                PACKAGE_DIRECTIVE, IMPORT_LIST, FILE_ANNOTATION_LIST -> Unit
+                FUNCTION, PROPERTY, PACKAGE_DIRECTIVE, IMPORT_LIST, FILE_ANNOTATION_LIST -> Unit
                 else -> decline("top-level ${kindNames[ast.kind(n)]}")
+            }
+        }
+    }
+
+    fun declareCallables() {
+        ast.each(0) { n ->
+            when (ast.kind(n)) {
+                FUNCTION -> functions.add(module.function(this, n, null, scope))
+                PROPERTY -> properties.add(module.property(this, n, null, scope))
             }
         }
     }
@@ -227,7 +235,8 @@ class Module(val name: String, val library: Library) {
             var pack = file.pack
             while (packages.add(pack) && pack.isNotEmpty()) pack = pack.substringBeforeLast('/', "")
         }
-        for (file in files) file.declare()
+        for (file in files) file.declareClassifiers()
+        for (file in files) file.declareCallables()
         for (file in files) {
             for (f in file.functions) functions.getOrPut(file.pack + "/" + f.name) { ArrayList(2) }.add(f)
             for (p in file.properties) properties.getOrPut(file.pack + "/" + p.name) { ArrayList(1) }.add(p)

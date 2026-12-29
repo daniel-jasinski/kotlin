@@ -136,7 +136,18 @@ class ProtoSource(
         return major < 2 || major == 2 && minor <= 5
     }
 
-    /** Annotations that change how a call resolves. They are in the class file, not in the protobuf. */
+    /** A builtin has no class file, so its annotations are in the protobuf. */
+    private fun data(a: ProtoBuf.Annotation) = AnnotationData("L${names.getQualifiedClassName(a.id).replace('.', '$')};").also { data ->
+        for (argument in a.argumentList) data.values[names.getString(argument.nameId)] = argument.value.let { v ->
+            when (v.type) {
+                ProtoBuf.Annotation.Argument.Value.Type.STRING -> names.getString(v.stringValue)
+                ProtoBuf.Annotation.Argument.Value.Type.ENUM -> names.getString(v.enumValueId)
+                else -> null
+            }
+        }
+    }
+
+    /** Annotations that change how a call resolves. */
     private fun annotate(symbol: CallableSymbol, annotations: List<AnnotationData>) {
         for (a in annotations) when (a.desc) {
             "Lkotlin/Deprecated;" -> when (a.values["level"]) {
@@ -188,6 +199,7 @@ class ProtoSource(
             }
         } else {
             if (owner == null) symbol.intrinsic = symbol.name
+            annotate(symbol, f.getExtension(BuiltInSerializerProtocol.functionAnnotation).map(::data))
             if (symbol.returnStatus == ProtoBuf.ReturnValueStatus.EXPLICITLY_IGNORABLE) symbol.notes = listOf(Note("kotlin/IgnorableReturnValue", true, emptyList()))
         }
         return symbol
@@ -215,6 +227,7 @@ class ProtoSource(
         symbol.customGetter = p.hasGetterFlags() && Flags.IS_NOT_DEFAULT.get(p.getterFlags)
         symbol.jvmOwner = owner?.jvmName ?: facade
         if (file == null) {
+            annotate(symbol, p.getExtension(BuiltInSerializerProtocol.propertyAnnotation).map(::data))
             symbol.getter = Accessor(builtinGetter(symbol.name, owner?.id), null)
             if (p.hasExtension(BuiltInSerializerProtocol.compileTimeValue)) {
                 val value = p.getExtension(BuiltInSerializerProtocol.compileTimeValue)
@@ -284,7 +297,7 @@ class ProtoSource(
             val signature = JvmProtoBufUtil.getJvmConstructorSignature(c, names, table)
             symbol.jvmDesc = signature?.desc
             if (signature != null) file.method("<init>", signature.desc)?.let { annotate(symbol, it.annotations) }
-        }
+        } else annotate(symbol, c.getExtension(BuiltInSerializerProtocol.constructorAnnotation).map(::data))
         return symbol
     }
 }
