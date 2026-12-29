@@ -346,7 +346,9 @@ class Infer {
                 val inner = a.type
                 val declared = t.symbol.params[i].variance
                 when {
-                    inner is CapturedType && a.variance == Variance.INV && declared == Variance.INV && !inner.nullable -> inner.arg
+                    // A star says no more than the bound of the parameter, which can be narrower than that of the captured one.
+                    inner is CapturedType && a.variance == Variance.INV && declared == Variance.INV && !inner.nullable ->
+                        if (inner.arg.variance == Variance.STAR && inner.upper == Builtins.anyOrNull && t.symbol.params[i].bounds.any { it != Builtins.anyOrNull }) Arg(Variance.OUT, inner.upper) else inner.arg
                     declared == Variance.OUT || a.variance == Variance.OUT -> Arg(a.variance, approximate(inner, up))
                     declared == Variance.IN || a.variance == Variance.IN -> Arg(a.variance, approximate(inner, !up))
                     else -> Arg(Variance.OUT, approximate(inner, true))

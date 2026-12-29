@@ -427,7 +427,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             val actual = c.receiver ?: return null
             // The receiver of an extension is no integer literal of several types, but an Int or a Long.
             val type = actual.type.let { if (it is LitType) it.default() else it }
-            if (!infer.sub(type, subst(fn.receiver!!))) return null
+            if (!infer.takes(subst(fn.receiver!!), type)) return null
         }
         val paramTypes = params.map { subst(it.type) }
         if (extra == 1 && !infer.sub(c.receiver!!.type, paramTypes[0])) return null
@@ -517,7 +517,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             if (fitting.size > 1 && builders.isNotEmpty() && args.indices.any { i -> builders.any { mentions(infer.zonk(args[i].expr.type), it) } && !fitting.all { takesAll(it, it.slots[i]) } }) decline("overload in builder inference")
             if (fitting.size > 1 && fitting.any { f -> args.indices.any { i -> args[i].expr !is Deferred && f.candidate.fn.params[f.slots[i]].let { it.vararg ?: it.type }.classType?.symbol?.isSuspendFunction == true && !isSuspend(args[i].expr.type) } }) decline("overload on a suspend conversion")
             val normal = fitting.filter { !it.candidate.fn.lowPriority }
-            val best = specific(normal.ifEmpty { fitting }, args)
+            val best = specific(normal.ifEmpty { fitting }, args, types)
             return apply(best.candidate, args, types)!!
         }
         return null
@@ -526,16 +526,85 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     /** Whether the parameter takes values of every type, so that the call applies whatever the argument turns out to be. */
     private fun takesAll(a: Applied, slot: Int): Boolean = a.candidate.fn.params[slot].let { p -> (a.subst(p.vararg ?: p.type) as? VarType)?.v }.let { v -> v != null && v in a.vars && v.bounds == 0 }
 
-    private fun specific(all: List<Applied>, args: List<CallArg>): Applied {
+    private fun specific(all: List<Applied>, args: List<CallArg>, types: List<Type>?): Applied {
         if (all.size == 1) return all[0]
         val distinct = all.distinctBy { it.candidate.fn }
         if (distinct.size == 1) return distinct[0]
         if (args.any { it.expr is Deferred && ast.kind((it.expr as Deferred).node) == CALLABLE_REFERENCE_EXPRESSION }) decline("overload by reference")
         mostSpecific(distinct, args, false)?.let { return it }
         mostSpecific(distinct, args, true)?.let { return it }
-        if (args.any { it.expr is Deferred } && distinct.any { it.candidate.fn.lambdaOverload }) decline("overload by lambda result")
-        decline("ambiguous call: ${distinct[0].candidate.fn.name}")
+        if (distinct.none { it.candidate.fn.lambdaOverload }) decline("ambiguous call: ${distinct[0].candidate.fn.name}")
+        val fitting = byLambdaResult(distinct, args, types)
+        if (fitting.size == 1) return fitting[0]
+        (mostSpecific(fitting, args, false) ?: mostSpecific(fitting, args, true))?.let { return it }
+        return fitting.singleOrNull { !it.candidate.fn.lambdaOverload } ?: decline("overload by lambda result")
     }
+
+    /** The flow after the arguments of the call at hand, where its lambdas start. */
+    protected var afterArguments: Flow? = null
+
+    /**
+     * The candidates that take what the only lambda returns, for functions such
+     * as `sumOf`. The lambda has the same parameters in all of them, so it is
+     * resolved once, and the chosen call gets it as it is.
+     */
+    private fun byLambdaResult(all: List<Applied>, args: List<CallArg>, types: List<Type>?): List<Applied> {
+        val at = args.indices.singleOrNull { args[it].expr is Deferred } ?: decline("overload by lambda result")
+        val e = args[at].expr as Deferred
+        if (ast.kind(e.node) != LAMBDA_EXPRESSION || builders.isNotEmpty()) decline("overload by lambda result")
+        class Shape(val inputs: List<Type>, val ext: Boolean, val suspends: Boolean, val inlined: Boolean, val once: Int) {
+            fun same(o: Shape) = inputs == o.inputs && ext == o.ext && suspends == o.suspends && inlined == o.inlined && once == o.once
+        }
+        fun <T> tried(a: Applied, use: (Applied, ClassType) -> T): T {
+            val m = infer.mark()
+            val fresh = apply(a.candidate, args, types)!!
+            val target = infer.zonk(fresh.paramTypes[fresh.slots[at]]).classType?.takeIf { it.symbol is FunctionClass } ?: decline("overload by lambda result")
+            for (v in target.args.dropLast(1).flatMapTo(LinkedHashSet()) { variables(it.type) }) if (!infer.fix(v, infer.solve(v) ?: decline("overload by lambda result"))) decline("overload by lambda result")
+            return use(fresh, infer.zonk(target) as ClassType).also { infer.rollback(m) }
+        }
+        val shapes = all.map { a ->
+            tried(a) { fresh, target ->
+                val slot = fresh.slots[at]
+                val inputs = target.args.dropLast(1).map { input(it) }
+                if (inputs.any { it.mentionsVar() }) decline("overload by lambda result")
+                Shape(inputs, target.ext, target.symbol.isSuspendFunction, expands(a.candidate.fn, slot), inPlace(a.candidate.fn, slot))
+            }
+        }
+        if (shapes.any { !it.same(shapes[0]) }) decline("overload by lambda result")
+        val shape = shapes[0]
+        val before = flow
+        afterArguments?.let { flow = it }
+        val start = flow
+        if (shape.once == 2) runsOnce(e.node)
+        val lambda = lambda(e.node, shape.inputs, shape.ext, null, shape.inlined && !all[0].candidate.fn.params[all[0].slots[at]].crossinline, shape.once > 0, shape.suspends)
+        e.early = Deferred.Early(lambda, start, flow)
+        flow = before
+        val result = lambda.frame.result!!
+        val literal = lambda.frame.returned.any { infer.zonk(it) is LitType }
+        var other = false
+        var int = false
+        val fitting = all.filter { a ->
+            tried(a) { _, target ->
+                val to = output(target.args.last())
+                if (to == Builtins.unit) decline("overload by lambda result")
+                infer.sub(result, to).also { fits ->
+                    val id = to.classType?.symbol?.id
+                    if (fits && id == "kotlin/Int") int = true
+                    if (!fits && (id in integers || id in unsignedIntegers)) other = true
+                }
+            }
+        }
+        // A literal also fits the other integer types, but Int comes before them.
+        if (literal && result == Builtins.int && other && !int) decline("overload by the type of a literal")
+        return fitting.ifEmpty { decline("overload by lambda result") }
+    }
+
+    private fun variables(t: Type): Set<InferVar> = LinkedHashSet<InferVar>().also { collect(infer.zonk(t), it) }
+
+    /** Whether the call puts the code of a lambda in the place of the parameter. */
+    protected fun expands(fn: FunctionSymbol, slot: Int): Boolean = fn.params[slot].let { p -> fn.isInline && !p.noinline && infer.zonk(p.type).classType?.symbol is FunctionClass && !p.type.nullable }
+    protected abstract fun inPlace(fn: FunctionSymbol, slot: Int): Int
+    protected abstract fun runsOnce(node: Int)
 
     /** The candidate at least as specific as every other. Among equals the one without varargs and with fewer defaults wins. */
     private fun mostSpecific(all: List<Applied>, args: List<CallArg>, preferPlain: Boolean): Applied? {
@@ -750,11 +819,25 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         return inputVars(p).all { it in builders }
     }
 
-    /** Resolves the lambdas of a nested call whose inputs are known, so that their results take part in the outer call. */
-    protected fun advance(firstLambda: Int) {
+    /**
+     * Resolves the lambdas of a nested call whose inputs are known, so that
+     * their results take part in the outer call. An input is also known when
+     * the [result] of the call has nothing to do with it, because then the
+     * outer call cannot say more about it.
+     */
+    protected fun advance(firstLambda: Int, result: Type) {
         while (true) {
-            val ready = (firstLambda until postponed.size).firstOrNull { i -> ast.kind(postponed[i].expr.node) == LAMBDA_EXPRESSION && infer.zonk(postponed[i].wanted) !is VarType && inputsKnown(postponed[i]) } ?: return
-            analyze(postponed.removeAt(ready))
+            val ready = (firstLambda until postponed.size).firstOrNull { i -> ast.kind(postponed[i].expr.node) == LAMBDA_EXPRESSION && infer.zonk(postponed[i].wanted) !is VarType && inputsKnown(postponed[i]) }
+            if (ready != null) {
+                analyze(postponed.removeAt(ready))
+                continue
+            }
+            val outside = variables(result)
+            fun apart(v: InferVar) = v !in outside && proper(v) && outside.none { o -> (o.lowers + o.equals + o.uppers).any { mentions(infer.zonk(it), v) } || (v.lowers + v.equals + v.uppers).any { mentions(infer.zonk(it), o) } }
+            val next = (firstLambda until postponed.size).firstOrNull { i ->
+                ast.kind(postponed[i].expr.node) == LAMBDA_EXPRESSION && infer.zonk(postponed[i].wanted) !is VarType && inputVars(postponed[i]).all { apart(it) && infer.solve(it) != null }
+            } ?: return
+            for (v in inputVars(postponed[next])) if (!infer.fix(v, infer.solve(v)!!)) decline("type mismatch")
         }
     }
 
@@ -773,7 +856,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             p.expr.actual = e
         } else {
             val target = functionType(wanted, null)
-            val lambda = if (target == null) lambda(n, null, false, null, p.inlined, p.inPlace, false)
+            val early = p.expr.early
+            val lambda = if (early != null) resolved(early, target!!) else if (target == null) lambda(n, null, false, null, p.inlined, p.inPlace, false)
             else lambda(n, target.args.dropLast(1).map { input(it) }, target.ext, output(target.args.last()), p.inlined, p.inPlace, target.symbol.isSuspendFunction)
             if (target == null) {
                 if (!infer.sub(lambda.type, wanted)) decline("type mismatch")
@@ -791,6 +875,19 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         frame = savedFrame
         flow = if (p.inPlace) flow else savedFlow
         if (p.inPlace) flow = savedFlow.withAssignments(flow)
+    }
+
+    /** Gives a lambda that was resolved to choose the function the type it has there. */
+    private fun resolved(early: Deferred.Early, target: ClassType): LambdaExpr {
+        val lambda = early.lambda
+        val result = output(target.args.last())
+        if (!infer.sub(lambda.frame.result!!, result)) decline("type mismatch")
+        lambda.frame.result = result
+        val t = lambda.type as ClassType
+        lambda.type = ClassType(t.symbol, t.args.dropLast(1) + Arg(Variance.INV, result), false, t.ext)
+        // What the lambda has assigned, seen from where the call goes on.
+        flow = if (flow === early.before) early.after else decline("overload by lambda result after other lambdas")
+        return lambda
     }
 
     private fun input(a: Arg): Type = when (a.variance) { Variance.STAR -> Builtins.nothing; else -> infer.zonk(a.type) }

@@ -316,18 +316,27 @@ class JavaClass(id: String, private val file: ClassFile, private val library: Li
                 val g = m.symbol
                 val subst = substOf(view(m.owner) as ClassType)
                 if (!overrides(f, Subst.NONE, g, subst)) continue
-                f.params = f.params.mapIndexed { i, p ->
-                    val above = subst(g.params[i].type)
-                    val t = p.type
-                    if (t !is FlexType || above is FlexType || g.params[i].type is FlexType) p else Param(p.name, if (above.nullable) t.lower.with(true) else t.lower, vararg = p.vararg)
-                }
-                (f.result as? FlexType)?.let { r ->
-                    val above = subst(g.result)
-                    if (above !is FlexType && g.result !is FlexType) f.result = if (above.nullable) r.lower.with(true) else r.lower
-                }
+                f.params = f.params.mapIndexed { i, p -> Param(p.name, inherit(p.type, g.params[i].type, subst), vararg = p.vararg) }
+                f.result = inherit(f.result, g.result, subst)
             }
         }
         return f
+    }
+
+    private fun inherit(own: Type, declared: Type, subst: Subst): Type {
+        val plain = if (own is FlexType) own.lower else own
+        val above = if (declared is FlexType) declared.lower else declared
+        val inner = if (plain is ClassType && above is ClassType && plain.args.isNotEmpty() && plain.args.size == above.args.size)
+            ClassType(plain.symbol, plain.args.mapIndexed { i, a -> if (a.variance == Variance.STAR || above.args[i].variance == Variance.STAR) a else Arg(a.variance, inherit(a.type, above.args[i].type, subst)) }, plain.nullable)
+        else plain
+        if (own !is FlexType) return inner
+        val seen = subst(declared)
+        return when {
+            declared is FlexType || seen is FlexType -> if (inner == plain) own else flexible(inner, inner.with(true))
+            seen.nullable -> inner.with(true)
+            declared is ParamType && declared.definite -> definite(inner)
+            else -> inner
+        }
     }
 
     private fun elementOf(array: Type): Type {

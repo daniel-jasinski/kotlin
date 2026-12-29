@@ -52,6 +52,8 @@ class Flow(val facts: Map<Any, List<Type>>, val assigned: Set<Any>, val touched:
     fun withAssignments(from: Flow) = Flow(facts, from.assigned, from.touched, dead, from.written)
 
     companion object {
+        /** Whether the key names one value for as long as it is in sight. */
+        fun fixed(key: Any): Boolean = root(key).let { !(it is Local && it.isVar) }
         val START = Flow(emptyMap(), emptySet(), emptySet())
         private fun root(key: Any): Any? = if (key is PropKey) key.base?.let { root(it) } else key
         private fun dependsOn(key: Any, target: Any): Boolean = key == target || key is PropKey && key.base != null && dependsOn(key.base, target)
@@ -64,20 +66,37 @@ internal fun assignedNames(ast: Ast, n: Int, closuresOnly: Boolean = false): Set
     val names = HashSet<String>()
     fun visit(i: Int, inside: Boolean) {
         val kind = ast.kind(i)
-        if (inside) when (kind) {
-            BINARY_EXPRESSION -> {
-                val op = ast.first(ast.child(i, OPERATION_REFERENCE))
-                if (op >= 0 && ast.kind(op) in assignments) ast.first(i).let { if (ast.kind(it) == REFERENCE_EXPRESSION) names.add(ast.name(it)) }
-            }
-            PREFIX_EXPRESSION, POSTFIX_EXPRESSION -> {
-                val op = ast.first(ast.child(i, OPERATION_REFERENCE))
-                if (ast.kind(op) == PLUSPLUS || ast.kind(op) == MINUSMINUS) ast.each(i) { if (ast.kind(it) == REFERENCE_EXPRESSION) names.add(ast.name(it)) }
-            }
-        }
-        val closure = kind == FUNCTION_LITERAL || kind == FUNCTION || kind == CLASS_BODY
+        if (inside) assignedName(ast, i)?.let(names::add)
+        val closure = i != n && (kind == FUNCTION_LITERAL || kind == FUNCTION || kind == CLASS_BODY)
         ast.each(i) { visit(it, inside || closure) }
     }
     visit(n, !closuresOnly)
+    return names
+}
+
+/** The name that this node assigns, if it is an assignment to a name. */
+private fun assignedName(ast: Ast, n: Int): String? {
+    var target = when (ast.kind(n)) {
+        BINARY_EXPRESSION -> ast.first(ast.child(n, OPERATION_REFERENCE)).let { op -> if (op >= 0 && ast.kind(op) in assignments) ast.first(n) else return null }
+        PREFIX_EXPRESSION, POSTFIX_EXPRESSION -> ast.first(ast.child(n, OPERATION_REFERENCE)).let { op ->
+            if (ast.kind(op) != PLUSPLUS && ast.kind(op) != MINUSMINUS) return null
+            if (ast.kind(n) == PREFIX_EXPRESSION) ast.last(n) else ast.first(n)
+        }
+        else -> return null
+    }
+    while (ast.kind(target) == PARENTHESIZED || ast.kind(target) == LABELED_EXPRESSION || ast.kind(target) == ANNOTATED_EXPRESSION) target = ast.last(target)
+    return if (ast.kind(target) == REFERENCE_EXPRESSION) ast.name(target) else null
+}
+
+/** The names that [root] can assign once control has reached [n], in whatever is after it or in a loop around it. */
+internal fun assignedAfter(ast: Ast, root: Int, n: Int): Set<String> {
+    val names = HashSet<String>()
+    for (i in n until ast.next(root)) assignedName(ast, i)?.let(names::add)
+    var up = n
+    while (up != root) {
+        up = ast.parent(up)
+        if (ast.kind(up) == FOR || ast.kind(up) == WHILE || ast.kind(up) == DO_WHILE) names.addAll(assignedNames(ast, up))
+    }
     return names
 }
 

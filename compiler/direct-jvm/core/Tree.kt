@@ -196,7 +196,13 @@ class ObjectRef(val symbol: ClassSymbol) : Expr() { override var type: Type = sy
 class Qualifier(val symbol: ClassSymbol?, val pack: String?) : Expr() { override var type: Type = Builtins.unit }
 
 /** An argument whose meaning depends on its parameter: a lambda or an overloaded reference. */
-class Deferred(val node: Int, override var type: Type) : Expr() { var actual: Expr? = null }
+class Deferred(val node: Int, override var type: Type) : Expr() {
+    var actual: Expr? = null
+
+    /** A lambda whose result chose the function, with the flow [before] and [after] it. */
+    class Early(val lambda: LambdaExpr, val before: Flow, val after: Flow)
+    var early: Early? = null
+}
 
 /** Visits the expressions directly under this one. Bodies of local functions and classes are not part of it. */
 internal inline fun Expr.children(visit: (Expr) -> Unit) {

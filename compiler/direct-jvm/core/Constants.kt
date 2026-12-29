@@ -23,6 +23,8 @@ internal object Constants {
         is Const -> e.value?.let { typed(it, e.type) }
         is GetProp -> when {
             e.prop.isConst -> if (e.dispatch.let { it == null || it is ObjectRef || it is ThisRef }) e.prop.constantValue()?.let { typed(it, e.prop.type) } else null
+            // A static final field of Java that the class file has a value for.
+            e.prop.origin == Origin.JAVA && e.prop.constant != null -> e.prop.constant
             e.prop.isEnumName -> entryName(e)
             e.prop.name == "name" && e.prop.owner?.id == "kotlin/reflect/KCallable" -> when (val r = e.dispatch) {
                 is FunctionRef -> if (r.bound != null) null else if (r.fn.isConstructor) "<init>" else r.fn.name

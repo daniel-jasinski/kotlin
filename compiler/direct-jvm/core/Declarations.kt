@@ -310,7 +310,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
     }
 
     fun resolveLocal(c: SourceClass, flow: Flow, names: Set<String>, pending: List<(Any) -> Boolean>, reach: Int) {
-        places[c] = Place(flow.forgetVars(), names, pending, reach)
+        places[c] = Place(flow, names, pending, reach)
         checks.header(c)
         for (k in c.nestedList) checks.header(k)
         classBodies(c)

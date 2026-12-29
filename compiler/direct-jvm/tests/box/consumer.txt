@@ -1426,6 +1426,7 @@ compiler/testData/codegen/boxInline/suspend/defaultParameter/defaultValueCrossin
 compiler/testData/codegen/boxInline/suspend/defaultParameter/defaultValueInClass.kt
 compiler/testData/codegen/boxInline/suspend/defaultParameter/defaultValueInline.kt
 compiler/testData/codegen/boxInline/suspend/delegatedPropertiesWithForbidExposingLessVisibleTypesInInline.kt
+compiler/testData/codegen/boxInline/suspend/doubleRegenerationWithNonSuspendingLambda.kt
 compiler/testData/codegen/boxInline/suspend/fileNameInMetadata.kt
 compiler/testData/codegen/boxInline/suspend/inlineClass/kt92303.kt
 compiler/testData/codegen/boxInline/suspend/inlineClass/returnBoxedFromLambda.kt
@@ -1508,6 +1509,7 @@ compiler/testData/codegen/boxInline/tryCatchFinally/tryCatch2.kt
 compiler/testData/codegen/boxInline/tryCatchFinally/tryCatchFinally.kt
 compiler/testData/codegen/boxInline/typeParameters/anonymousObject.kt
 compiler/testData/codegen/boxInline/typeParameters/basic.kt
+compiler/testData/codegen/boxInline/typeParameters/projectionTypeArguments.kt
 compiler/testData/codegen/boxInline/typeParameters/severalUpperBounds.kt
 compiler/testData/codegen/boxInline/typeParameters/typeArgFromGenericBaseClass.kt
 compiler/testData/codegen/boxInline/typeParameters/uncheckedCastToNothing.kt

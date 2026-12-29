@@ -1,5 +1,6 @@
 # Upstream box tests that pass with the direct compiler. box.sh fails when a listed test
 # stops passing or an unlisted test passes; "--update" adds tests and never removes one.
+compiler/direct-jvm/testData/box/overloadByLambdaResult.kt
 compiler/direct-jvm/testData/box/suspendFunctionTypes.kt
 compiler/direct-jvm/testData/box/suspendReferences.kt
 compiler/testData/codegen/box/annotations/annotationWithDefaultArgInDifferentModule.kt
@@ -526,6 +527,7 @@ compiler/testData/codegen/box/callableReference/equality/coercionToUnitWithVarar
 compiler/testData/codegen/box/callableReference/equality/equalsOnNonCallable.kt
 compiler/testData/codegen/box/callableReference/equality/extensionFunctionEquality.kt
 compiler/testData/codegen/box/callableReference/equality/extensionReceiverVsDefault.kt
+compiler/testData/codegen/box/callableReference/equality/kproperty.kt
 compiler/testData/codegen/box/callableReference/equality/kpropertyWithCapturingEquality.kt
 compiler/testData/codegen/box/callableReference/equality/kpropertyWithCapturingInequality.kt
 compiler/testData/codegen/box/callableReference/equality/lambdaNonEquality.kt
@@ -543,6 +545,7 @@ compiler/testData/codegen/box/callableReference/function/argumentTypesNoinline.k
 compiler/testData/codegen/box/callableReference/function/booleanNotIntrinsic.kt
 compiler/testData/codegen/box/callableReference/function/classMemberFromClass.kt
 compiler/testData/codegen/box/callableReference/function/classMemberFromCompanionObject.kt
+compiler/testData/codegen/box/callableReference/function/classMemberFromExtension.kt
 compiler/testData/codegen/box/callableReference/function/classMemberFromTopLevelStringNoArgs.kt
 compiler/testData/codegen/box/callableReference/function/classMemberFromTopLevelStringOneStringArg.kt
 compiler/testData/codegen/box/callableReference/function/classMemberFromTopLevelUnitNoArgs.kt
@@ -710,6 +713,7 @@ compiler/testData/codegen/box/casts/kt58707.kt
 compiler/testData/codegen/box/casts/kt65197.kt
 compiler/testData/codegen/box/casts/kt68509.kt
 compiler/testData/codegen/box/casts/kt80795.kt
+compiler/testData/codegen/box/casts/kt81257.kt
 compiler/testData/codegen/box/casts/kt81617.kt
 compiler/testData/codegen/box/casts/kt83324.kt
 compiler/testData/codegen/box/casts/lambdaToUnitCast.kt
@@ -731,6 +735,7 @@ compiler/testData/codegen/box/casts/parallelHierarchy.kt
 compiler/testData/codegen/box/casts/unitAsAny.kt
 compiler/testData/codegen/box/casts/unitAsSafeAny.kt
 compiler/testData/codegen/box/casts/unitNullableCast.kt
+compiler/testData/codegen/box/checkcastOptimization/kt19128.kt
 compiler/testData/codegen/box/checkcastOptimization/kt19246.kt
 compiler/testData/codegen/box/checkcastOptimization/kt50215.kt
 compiler/testData/codegen/box/classDelegation/delegationToInOutTypeParameters.kt
@@ -995,6 +1000,7 @@ compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/funInterf
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/inlineClassFakeOverrideMangling.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/inlineClassFromBinaryDependencies.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/inlineClassInlineFunctionCall.kt
+compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/oldMangling/useOldMangling.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/privateCompanionObjectValInDifferentModule.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/privateConstructor.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/privateConstructorWithPrivateField.kt
@@ -1202,6 +1208,7 @@ compiler/testData/codegen/box/controlStructures/tryCatchInExpressions/unmatchedI
 compiler/testData/codegen/box/controlStructures/tryFinally.kt
 compiler/testData/codegen/box/controlflow/break.kt
 compiler/testData/codegen/box/controlflow/break1.kt
+compiler/testData/codegen/box/controlflow/callOnSmarcastedNothing.kt
 compiler/testData/codegen/box/controlflow/for_loops.kt
 compiler/testData/codegen/box/controlflow/for_loops_array_break_continue.kt
 compiler/testData/codegen/box/controlflow/for_loops_array_indices.kt
@@ -1229,6 +1236,7 @@ compiler/testData/codegen/box/coroutines/bridges/lambdaWithLongReceiver.kt
 compiler/testData/codegen/box/coroutines/bridges/lambdaWithMultipleParameters.kt
 compiler/testData/codegen/box/coroutines/bridges/mapSuspendAbstractClear.kt
 compiler/testData/codegen/box/coroutines/bridges/mapSuspendClear.kt
+compiler/testData/codegen/box/coroutines/builderInferenceAndGenericArrayAcessCall.kt
 compiler/testData/codegen/box/coroutines/captureInfixFun.kt
 compiler/testData/codegen/box/coroutines/captureMutableLocalVariableInsideCoroutineBlock.kt
 compiler/testData/codegen/box/coroutines/captureUnaryOperator.kt
@@ -1494,6 +1502,7 @@ compiler/testData/codegen/box/coroutines/kt12958.kt
 compiler/testData/codegen/box/coroutines/kt15016.kt
 compiler/testData/codegen/box/coroutines/kt15017.kt
 compiler/testData/codegen/box/coroutines/kt15930.kt
+compiler/testData/codegen/box/coroutines/kt21080.kt
 compiler/testData/codegen/box/coroutines/kt21605.kt
 compiler/testData/codegen/box/coroutines/kt24135.kt
 compiler/testData/codegen/box/coroutines/kt25912.kt
@@ -2047,6 +2056,7 @@ compiler/testData/codegen/box/directInvokeOptimization/simpleAnonymousFun.kt
 compiler/testData/codegen/box/directInvokeOptimization/simpleFunRef.kt
 compiler/testData/codegen/box/directInvokeOptimization/simpleLambda.kt
 compiler/testData/codegen/box/directInvokeOptimization/unboundInnerContructorRef.kt
+compiler/testData/codegen/box/directInvokeOptimization/unboundMemberRef.kt
 compiler/testData/codegen/box/elvis/elvisToCommonType.kt
 compiler/testData/codegen/box/elvis/genericElvisWithNullLHS.kt
 compiler/testData/codegen/box/elvis/genericNull.kt
@@ -2087,6 +2097,8 @@ compiler/testData/codegen/box/enum/enumEntryReferenceFromInnerClassConstructor1.
 compiler/testData/codegen/box/enum/enumEntryReferenceFromInnerClassConstructor2.kt
 compiler/testData/codegen/box/enum/enumEntryReferenceFromInnerClassConstructor3.kt
 compiler/testData/codegen/box/enum/enumInheritedFromTrait.kt
+compiler/testData/codegen/box/enum/enumNestedObjectInit.kt
+compiler/testData/codegen/box/enum/enumNestedObjectInitCrossModule.kt
 compiler/testData/codegen/box/enum/enumShort.kt
 compiler/testData/codegen/box/enum/enumValueOf.kt
 compiler/testData/codegen/box/enum/enumWithFieldlessCompanion.kt
@@ -2469,6 +2481,7 @@ compiler/testData/codegen/box/functions/functionExpression/functionExpressionWit
 compiler/testData/codegen/box/functions/functionExpression/underscoreParameters.kt
 compiler/testData/codegen/box/functions/infixRecursiveCall.kt
 compiler/testData/codegen/box/functions/invoke/castFunctionToExtension.kt
+compiler/testData/codegen/box/functions/invoke/invoke.kt
 compiler/testData/codegen/box/functions/invoke/invokeOnExprByConvention.kt
 compiler/testData/codegen/box/functions/invoke/kt3189.kt
 compiler/testData/codegen/box/functions/invoke/kt3190.kt
@@ -2577,6 +2590,7 @@ compiler/testData/codegen/box/ieee754/whenNullableSmartCast.kt
 compiler/testData/codegen/box/ieee754/when_properIeeeComparisons.kt
 compiler/testData/codegen/box/increment/argumentWithSideEffects.kt
 compiler/testData/codegen/box/increment/arrayElement.kt
+compiler/testData/codegen/box/increment/assignPlusOnSmartCast.kt
 compiler/testData/codegen/box/increment/augmentedAssignmentWithComplexRhs.kt
 compiler/testData/codegen/box/increment/classNaryGetSet.kt
 compiler/testData/codegen/box/increment/classVarargGetSet.kt
@@ -2587,10 +2601,17 @@ compiler/testData/codegen/box/increment/genericClassWithGetSet.kt
 compiler/testData/codegen/box/increment/kt36956.kt
 compiler/testData/codegen/box/increment/memberExtOnLong.kt
 compiler/testData/codegen/box/increment/mutableListElement.kt
+compiler/testData/codegen/box/increment/nullable.kt
+compiler/testData/codegen/box/increment/postfixIncrementDoubleSmartCast.kt
 compiler/testData/codegen/box/increment/postfixIncrementOnClass.kt
+compiler/testData/codegen/box/increment/postfixIncrementOnClassSmartCast.kt
+compiler/testData/codegen/box/increment/postfixIncrementOnShortSmartCast.kt
+compiler/testData/codegen/box/increment/postfixIncrementOnSmartCast.kt
 compiler/testData/codegen/box/increment/postfixNullableClassIncrement.kt
 compiler/testData/codegen/box/increment/postfixNullableIncrement.kt
 compiler/testData/codegen/box/increment/prefixIncrementOnClass.kt
+compiler/testData/codegen/box/increment/prefixIncrementOnClassSmartCast.kt
+compiler/testData/codegen/box/increment/prefixIncrementOnSmartCast.kt
 compiler/testData/codegen/box/increment/prefixNullableClassIncrement.kt
 compiler/testData/codegen/box/increment/prefixNullableIncrement.kt
 compiler/testData/codegen/box/inference/approximateNonTopLevelCapturedTypes.kt
@@ -2715,6 +2736,7 @@ compiler/testData/codegen/box/inference/recursiveConstraintInsideTypeArgumentWit
 compiler/testData/codegen/box/inference/referenceToCatchParameterFromLambdaExpression.kt
 compiler/testData/codegen/box/inference/safeCastWithElvis.kt
 compiler/testData/codegen/box/inference/substituteIntersectionTypeInsideCapType.kt
+compiler/testData/codegen/box/inference/sumOfOverloads.kt
 compiler/testData/codegen/box/inference/suspendExtensionRecevierFromConstraint.kt
 compiler/testData/codegen/box/inference/tryCatchAtAssignment.kt
 compiler/testData/codegen/box/inference/tryCatchAtAssignmentWithSmartCast.kt
@@ -3730,8 +3752,12 @@ compiler/testData/codegen/box/interfaceCallsNCasts/finalMethod.kt
 compiler/testData/codegen/box/interfaceCallsNCasts/interface0.kt
 compiler/testData/codegen/box/intrinsics/charToInt.kt
 compiler/testData/codegen/box/intrinsics/ea35953.kt
+compiler/testData/codegen/box/intrinsics/kt10131.kt
+compiler/testData/codegen/box/intrinsics/kt10131a.kt
 compiler/testData/codegen/box/intrinsics/kt12125.kt
+compiler/testData/codegen/box/intrinsics/kt12125_2.kt
 compiler/testData/codegen/box/intrinsics/kt12125_inc.kt
+compiler/testData/codegen/box/intrinsics/kt12125_inc_2.kt
 compiler/testData/codegen/box/intrinsics/kt52163_boolean.kt
 compiler/testData/codegen/box/intrinsics/kt52163_doubleCompareToInt.kt
 compiler/testData/codegen/box/intrinsics/longRangeWithExplicitDot.kt
@@ -3881,6 +3907,8 @@ compiler/testData/codegen/box/lazyCodegen/optimizations/negateObjectComp2.kt
 compiler/testData/codegen/box/lazyCodegen/optimizations/negateTrue.kt
 compiler/testData/codegen/box/lazyCodegen/optimizations/negateTrueVar.kt
 compiler/testData/codegen/box/lazyCodegen/optimizations/noOptimization.kt
+compiler/testData/codegen/box/lazyCodegen/safeAssign.kt
+compiler/testData/codegen/box/lazyCodegen/safeAssignComplex.kt
 compiler/testData/codegen/box/lazyCodegen/safeCallAndArray.kt
 compiler/testData/codegen/box/lazyCodegen/toString.kt
 compiler/testData/codegen/box/lazyCodegen/tryCatchExpression.kt
@@ -3935,8 +3963,13 @@ compiler/testData/codegen/box/localClasses/recaptureVarCapturedInLocalClass3.kt
 compiler/testData/codegen/box/localClasses/subclassingExtensionReceiverClass.kt
 compiler/testData/codegen/box/localClasses/withclosure.kt
 compiler/testData/codegen/box/localEscapeAnalysis/arraysFieldWrite.kt
+compiler/testData/codegen/box/lower/forLoopsLowering/arrays.kt
+compiler/testData/codegen/box/lower/forLoopsLowering/lists.kt
 compiler/testData/codegen/box/lower/forLoopsLowering/listsCME.kt
+compiler/testData/codegen/box/lower/forLoopsLowering/nested.kt
+compiler/testData/codegen/box/lower/forLoopsLowering/progressions.kt
 compiler/testData/codegen/box/lower/forLoopsLowering/reversedCharProgression.kt
+compiler/testData/codegen/box/lower/forLoopsLowering/sequences.kt
 compiler/testData/codegen/box/lower/forLoopsLowering/vars.kt
 compiler/testData/codegen/box/lower/localDelegatedProperty.kt
 compiler/testData/codegen/box/mangling/internalOverride.kt
@@ -4425,6 +4458,7 @@ compiler/testData/codegen/box/ranges/contains/intInIntRangeWithPossibleOverflow.
 compiler/testData/codegen/box/ranges/contains/intInShortRangeWithPossibleOverflow.kt
 compiler/testData/codegen/box/ranges/contains/kt20106.kt
 compiler/testData/codegen/box/ranges/contains/longInLongRangeWithPossibleOverflow.kt
+compiler/testData/codegen/box/ranges/contains/nullableInPrimitiveRange.kt
 compiler/testData/codegen/box/ranges/contains/rangeContainsString.kt
 compiler/testData/codegen/box/ranges/contains/smartCastOnBothEnds.kt
 compiler/testData/codegen/box/ranges/contains/uintInUByteRangeWithPossibleOverflow.kt
@@ -5217,6 +5251,7 @@ compiler/testData/codegen/box/regressions/kt1528.kt
 compiler/testData/codegen/box/regressions/kt1779.kt
 compiler/testData/codegen/box/regressions/kt1800.kt
 compiler/testData/codegen/box/regressions/kt1845.kt
+compiler/testData/codegen/box/regressions/kt18779.kt
 compiler/testData/codegen/box/regressions/kt2017.kt
 compiler/testData/codegen/box/regressions/kt2060.kt
 compiler/testData/codegen/box/regressions/kt2210.kt
@@ -5386,7 +5421,9 @@ compiler/testData/codegen/box/smartCasts/implicitToGrandSon.kt
 compiler/testData/codegen/box/smartCasts/invokeRecieverSmartcastK2.kt
 compiler/testData/codegen/box/smartCasts/kt17725.kt
 compiler/testData/codegen/box/smartCasts/kt19100.kt
+compiler/testData/codegen/box/smartCasts/kt44804.kt
 compiler/testData/codegen/box/smartCasts/kt44814.kt
+compiler/testData/codegen/box/smartCasts/kt44932.kt
 compiler/testData/codegen/box/smartCasts/kt44942.kt
 compiler/testData/codegen/box/smartCasts/kt72391.kt
 compiler/testData/codegen/box/smartCasts/lambdaArgumentWithoutType.kt
@@ -5685,6 +5722,7 @@ compiler/testData/codegen/box/unit/ifElse.kt
 compiler/testData/codegen/box/unit/kt3634.kt
 compiler/testData/codegen/box/unit/kt4212.kt
 compiler/testData/codegen/box/unit/kt4265.kt
+compiler/testData/codegen/box/unit/kt56723.kt
 compiler/testData/codegen/box/unit/nullableUnit.kt
 compiler/testData/codegen/box/unit/nullableUnitInWhen1.kt
 compiler/testData/codegen/box/unit/nullableUnitInWhen2.kt

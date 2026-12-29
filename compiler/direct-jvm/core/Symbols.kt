@@ -157,6 +157,7 @@ private fun recursive(t: Type): Boolean = when (t) {
 internal fun overrides(f: FunctionSymbol, fs: Subst, g: FunctionSymbol, gs: Subst): Boolean {
     if (f.params.size != g.params.size || f.typeParams.size != g.typeParams.size || (f.receiver == null) != (g.receiver == null)) return false
     if (f.contexts != g.contexts) return false
+    if (f.origin == Origin.JAVA && g.origin == Origin.JAVA && f.jvmDesc != null && f.jvmDesc == g.jvmDesc && f.isStatic == g.isStatic && f.owner !== g.owner) return true
     val generic = if (g.typeParams.isEmpty()) gs else Subst.of(g.typeParams, f.typeParams.map { it.type }).then(gs)
     if (f.receiver != null && !sameParam(fs(f.receiver!!), generic(g.receiver!!))) return false
     return f.params.indices.all { sameParam(fs(f.params[it].type), generic(g.params[it].type)) }
