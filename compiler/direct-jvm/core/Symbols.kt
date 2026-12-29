@@ -417,6 +417,8 @@ class Accessor(val base: String, val desc: String?, private val mangled: (() -> 
 
 /** A local variable, parameter or temporary. */
 class Local(val name: String, var type: Type, val isVar: Boolean) {
+    /** Whether some code needs the value. */
+    var used = false
 
     /** Used by a method other than the one that declares it. */
     var crossed = false

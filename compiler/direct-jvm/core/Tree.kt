@@ -168,6 +168,9 @@ class Frame(val parent: Frame?, val owner: ClassSymbol?, val name: String) {
 
     /** The code runs in a coroutine: it is that of a suspend function or lambda. */
     var suspends = false
+
+    /** Whether the code calls a suspend function. */
+    var awaits = false
     val boundary: Boolean get() = !isLambda && !isLocalFunction
 
     /** The lambda is an argument of an inline function, so it can return from the functions around it. */
@@ -191,6 +194,9 @@ class Frame(val parent: Frame?, val owner: ClassSymbol?, val name: String) {
     /** The types of the values in `return@label value`, and whether some `return@label` has none. */
     val explicit = ArrayList<Type>()
     var bare = false
+
+    /** What the code of a lambda gives. The place of the lambda can ask for less than the `Unit` of the code. */
+    val given: Type get() = if ((returned + explicit).map(::settled).filter { !it.isClass("kotlin/Nothing") || it.nullable }.let { all -> all.isNotEmpty() && all.all { it == Builtins.unit } }) Builtins.unit else settled(result!!)
 
     /** The type variables that an early result leaves open. */
     val held = ArrayList<InferVar>()

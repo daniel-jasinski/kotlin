@@ -741,6 +741,10 @@ compiler/testData/codegen/box/reflection/typeOf/arrayOfNullableReified.kt
 compiler/testData/codegen/box/reflection/typeOf/inNestedInline.kt
 compiler/testData/codegen/box/reflection/typeOf/multiModuleNullCheck.kt
 compiler/testData/codegen/box/reflection/typeOf/noReflect/typeReferenceEqualsHashCode.kt
+compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/insideInlineLambda_class.kt
+compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/insideInlineLambda_indy.kt
+compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/insideNonInlineLambda_class.kt
+compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/insideNonInlineLambda_indy.kt
 compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/recursiveBoundWithInline.kt
 compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/typeParameterFlags.kt
 compiler/testData/codegen/box/regressions/internalTopLevelOtherPackage.kt
@@ -1042,6 +1046,20 @@ compiler/testData/codegen/boxInline/arrayConvention/simpleAccessWithDefault.kt
 compiler/testData/codegen/boxInline/arrayConvention/simpleAccessWithDefaultInClass.kt
 compiler/testData/codegen/boxInline/arrayConvention/simpleAccessWithLambda.kt
 compiler/testData/codegen/boxInline/arrayConvention/simpleAccessWithLambdaInClass.kt
+compiler/testData/codegen/boxInline/assert/jvmAssertInlineFunctionAssertionsDisabled.kt
+compiler/testData/codegen/boxInline/assert/jvmAssertInlineFunctionAssertionsEnabled.kt
+compiler/testData/codegen/boxInline/assert/jvmAssertInlineLambda.kt
+compiler/testData/codegen/boxInline/assert/jvmClassInitializer.kt
+compiler/testData/codegen/boxInline/assert/jvmCompanion.kt
+compiler/testData/codegen/boxInline/assert/jvmCrossinlineLambda.kt
+compiler/testData/codegen/boxInline/assert/jvmCrossinlineLambda2.kt
+compiler/testData/codegen/boxInline/assert/jvmCrossinlineLambdaDeclarationSite.kt
+compiler/testData/codegen/boxInline/assert/jvmCrossinlineLambdaDeclarationSiteOnly.kt
+compiler/testData/codegen/boxInline/assert/jvmCrossinlineRedundant.kt
+compiler/testData/codegen/boxInline/assert/jvmCrossinlineSAMDeclarationSite.kt
+compiler/testData/codegen/boxInline/assert/jvmDoubleInline.kt
+compiler/testData/codegen/boxInline/assert/jvmInlineIntoTwoMethods.kt
+compiler/testData/codegen/boxInline/assert/jvmInlineUsedAsNoinline.kt
 compiler/testData/codegen/boxInline/builders/builders.kt
 compiler/testData/codegen/boxInline/builders/buildersAndLambdaCapturing.kt
 compiler/testData/codegen/boxInline/callableReference/adapted.kt
@@ -1206,6 +1224,7 @@ compiler/testData/codegen/boxInline/dontReify/localObjectProperty.kt
 compiler/testData/codegen/boxInline/dontReify/localVariable.kt
 compiler/testData/codegen/boxInline/dontReify/methodReturnType.kt
 compiler/testData/codegen/boxInline/dontReify/parameterInLocalObject.kt
+compiler/testData/codegen/boxInline/enclosingInfo/anonymousInLambda.kt
 compiler/testData/codegen/boxInline/enclosingInfo/inlineChain.kt
 compiler/testData/codegen/boxInline/enclosingInfo/inlineChain2.kt
 compiler/testData/codegen/boxInline/enclosingInfo/objectInInlineFun.kt
@@ -1431,6 +1450,7 @@ compiler/testData/codegen/boxInline/reified/packages.kt
 compiler/testData/codegen/boxInline/reified/reifiedGetInIndexedIncrement.kt
 compiler/testData/codegen/boxInline/reified/singletonLambda.kt
 compiler/testData/codegen/boxInline/signature/recursion.kt
+compiler/testData/codegen/boxInline/signature/typeParameterInLambda.kt
 compiler/testData/codegen/boxInline/signatureMangling/flexibleType.kt
 compiler/testData/codegen/boxInline/signatureMangling/indices.kt
 compiler/testData/codegen/boxInline/signatureMangling/inheritFromJava.kt

@@ -45,6 +45,9 @@ internal object K2Reference {
     private val compiler = File(K2JVMCompiler::class.java.protectionDomain.codeSource.location.toURI())
     private val jars = ConcurrentHashMap<File, ByteArray>()
 
+    /** The options for K2, which takes no option for some features even when it has them anyway. */
+    private fun options(input: DirectInput) = input.options.filter { !it.startsWith("-XXLanguage:") }
+
     /** The first error K2 reports, or null when it compiles the module. */
     fun rejection(input: DirectInput): String? {
         val known = File(verdicts, key(input))
@@ -67,7 +70,7 @@ internal object K2Reference {
             else if (file.isFile) add(file.name, jars.computeIfAbsent(file) { MessageDigest.getInstance("SHA-256").digest(it.readBytes()) })
         }
         add(compiler)
-        add("flags", (flags + input.module.name).joinToString(" ").toByteArray())
+        add("flags", (flags + options(input) + input.module.name).joinToString(" ").toByteArray())
         input.classpath.forEach(::add)
         for (source in input.sources) add(source.name, source.readBytes())
         return hash.digest().joinToString("") { "%02x".format(it) }
@@ -76,7 +79,7 @@ internal object K2Reference {
     private fun compile(input: DirectInput): String? {
         val output = Files.createTempDirectory("k2-reference").toFile()
         try {
-            val arguments = flags + listOf(
+            val arguments = flags + options(input) + listOf(
                 "-module-name", input.module.name,
                 "-classpath", input.classpath.joinToString(File.pathSeparator) { it.absolutePath },
                 "-d", output.path,

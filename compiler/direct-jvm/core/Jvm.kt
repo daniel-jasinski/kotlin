@@ -226,6 +226,9 @@ internal fun FunctionSymbol.binaryName(): String {
 }
 
 /** What ends the parameters of a synthetic constructor. */
+/** The superclass of the classes of lambdas that reflection can look at. */
+internal const val LAMBDA = "kotlin/jvm/internal/Lambda"
+internal const val ASSERTIONS_DISABLED = "${'$'}assertionsDisabled"
 internal const val MARKER = "Lkotlin/jvm/internal/DefaultConstructorMarker;"
 
 /** The name of the instance method of a value class that stands for the static one, for what sees only the box. */

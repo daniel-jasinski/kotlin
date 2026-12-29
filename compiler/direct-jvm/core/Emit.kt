@@ -868,6 +868,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun call(e: Call): String? {
         e.tail?.let { return again(e, it) }
         intrinsic(e)?.let { return it }
+        if (e.fn.name == "assert" && e.fn.pack == "kotlin" && e.fn.origin == Origin.KOTLIN && out.module.options.assertions != Assertions.LEGACY) return assertion(e)
         if (e.fn.isPolymorphic) return polymorphic(e, OBJECT)
         if (e.fn.isTypeOf) {
             if (env.vague) decline("typeOf of an array of a type parameter")
@@ -2127,8 +2128,12 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     // ---- lambdas ----
 
-    private val lambdaFactory = Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/LambdaMetafactory", "metafactory",
-        "(Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;", false)
+    /** Lets the JVM make the object that implements [method] of the interface [t] by the static method [name] of this class. */
+    private fun implement(t: ClassType, method: String, erased: String, captured: String, name: String, impl: String, instance: String) {
+        val made = Implemented(method, "($captured)L${t.symbol.jvmName};", raw(erased), Handle(Opcodes.H_INVOKESTATIC, cls.name, name, raw(impl), cls.isInterface), raw(instance), t.symbol.ancestry.keys.any { it.id == "java/io/Serializable" })
+        if (made.serializable) cls.serialized.add(made)
+        made.write(mv)
+    }
 
     /** What a functional interface asks of its implementation: the interface, the method name and its erased descriptor. */
     private fun shape(t: ClassType): Triple<String, String, FunctionSymbol> {
@@ -2166,12 +2171,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val erasedParams = paramDescs(erased)
         // The interface passes an object where its own type is a type parameter. A value class arrives in its box.
         val own = params.indices.map { i -> descOf(params[i].type, env.types).let { if (isMarked(it) && !isMarked(erasedParams[i])) boxed(it) else it } }
-        if (travels) {
+        val heavy = e.sam == null && out.module.options.lambdaClasses
+        if (travels || heavy || e.sam != null && out.module.options.samClasses) {
             val spec = "(${own.joinToString("")})" + if (isUnit(result)) NONE else if (e.sam == null) boxed(back) else back
             val outer = if (body.usesThis) body.cls ?: env.self!!.cls else null
             val fields = body.captures.map { travel(it) }
-            val signature = if (e.sam == null) SignatureWriter().functionClass("java/lang/Object", settled(e.type) as ClassType) else null
-            val name = out.lambdaClass(cls, this, owner, method, erased, spec, e, body, outer, signature)
+            val signature = if (e.sam == null) SignatureWriter().functionClass(if (heavy) LAMBDA else "java/lang/Object", (settled(e.type) as ClassType).let { t -> if (isUnit(f.given)) ClassType(t.symbol, t.args.dropLast(1) + Arg(Variance.INV, Builtins.unit), t.nullable) else t }) else null
+            val name = out.lambdaClass(cls, this, if (heavy) LAMBDA else "java/lang/Object", owner, method, erased, spec, e, body, outer, signature)
             reify(name)
             if (outer == null && fields.isEmpty()) mv.visitFieldInsn(Opcodes.GETSTATIC, name, "INSTANCE", "L$name;")
             else {
@@ -2191,8 +2197,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val instance = "(" + params.indices.joinToString("") { i -> if (isBare(erasedParams[i])) erasedParams[i] else reference(params[i].type) } + ")" +
             erased.substringAfter(')').let { r -> if (r == NONE || isBare(r)) r else if (back == UNIT) UNIT else if (isPrimitive(back)) "L${boxOf(back)};" else back }
         // An override with a narrower result needs the interface's own bridges.
-        mv.visitInvokeDynamicInsn(method, "($captured)L$owner;", lambdaFactory, AsmType.getType(raw(erased)),
-            Handle(Opcodes.H_INVOKESTATIC, cls.name, name, raw(impl), cls.isInterface), AsmType.getType(raw(instance)))
+        implement(target, method, erased, captured.toString(), name, impl, instance)
         return "L$owner;"
     }
 
@@ -2205,19 +2210,22 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val function = "kotlin/jvm/functions/Function$arity"
         if (admitsNull(settled(value.type))) decline("nullable functional interface argument")
         // Two wrappers of one function are equal, which the runtime's own wrappers are not.
-        if (t.symbol.origin != Origin.JAVA || travels) {
-            val wrapper = cls.samClass(t.symbol, function, method, arity, erased, this)
+        if (t.symbol.origin != Origin.JAVA || travels || out.module.options.samClasses) {
+            val wrapper = out.samClass(t.symbol, function, method, arity, erased, cls, this)
+            // The inliner of K2 takes no code between the start of an instance and its constructor call.
+            val slot = alloc("L$function;")
+            gen(value, "L$function;")
+            store("L$function;", slot)
             type(Opcodes.NEW, wrapper)
             op(Opcodes.DUP)
-            hold(OBJECT) { hold(OBJECT) { gen(value, "L$function;") } }
+            load("L$function;", slot)
             special(wrapper, "<init>", "(L$function;)V")
             return "L$wrapper;"
         }
         gen(value, "L$function;")
         val name = cls.samMethod(function, arity, erased)
         val impl = "(L$function;" + erased.substring(1)
-        mv.visitInvokeDynamicInsn(method, "(L$function;)L$owner;", lambdaFactory, AsmType.getType(raw(erased)),
-            Handle(Opcodes.H_INVOKESTATIC, cls.name, name, raw(impl), cls.isInterface), AsmType.getType(raw(erased)))
+        implement(t, method, erased, "L$function;", name, impl, erased)
         return "L$owner;"
     }
 
@@ -2576,7 +2584,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                     } else mv.visitLdcInsn(insn.cst)
                 }
                 is JumpInsnNode -> mv.visitJumpInsn(insn.opcode, label(insn.label))
-                is FieldInsnNode -> mv.visitFieldInsn(insn.opcode, copies[insn.owner] ?: insn.owner, insn.name, copies[insn.desc.removeSurrounding("L", ";")]?.let { "L$it;" } ?: insn.desc)
+                is FieldInsnNode -> if (insn.name == ASSERTIONS_DISABLED && insn.opcode == Opcodes.GETSTATIC) cls.assertionsDisabled(mv) else mv.visitFieldInsn(insn.opcode, copies[insn.owner] ?: insn.owner, insn.name, copies[insn.desc.removeSurrounding("L", ";")]?.let { "L$it;" } ?: insn.desc)
                 is IntInsnNode -> mv.visitIntInsn(insn.opcode, insn.operand)
                 is InvokeDynamicInsnNode -> mv.visitInvokeDynamicInsn(insn.name, insn.desc, insn.bsm, *insn.bsmArgs)
                 is TableSwitchInsnNode -> mv.visitTableSwitchInsn(insn.min, insn.max, label(insn.dflt), *insn.labels.map { label(it) }.toTypedArray())
@@ -2644,6 +2652,34 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val d = lambdaBody(f, inner)
         env = saved
         return d
+    }
+
+    /** An `assert` that does not ask the library whether to check. */
+    private fun assertion(e: Call): String {
+        val mode = out.module.options.assertions
+        if (mode == Assertions.ALWAYS_DISABLE) return NONE
+        val done = Mark()
+        if (mode == Assertions.JVM) {
+            cls.assertionsDisabled(mv)
+            mv.visitJumpInsn(Opcodes.IFNE, done)
+        }
+        val text = e.args.getOrNull(1)?.real
+        val literal = if (text is LambdaExpr) InlineLambda(text, env) else (text as? GetLocal)?.let { env.lambda(it.local) }
+        val function = "Lkotlin/jvm/functions/Function0;"
+        val held = if (text == null || literal != null) -1 else alloc(function).also { gen(text, function); store(function, it) }
+        branch(e.args[0]!!, done, true)
+        if (text == null) mv.visitLdcInsn("Assertion failed")
+        else if (literal != null) invokeExpanded(literal, 0)
+        else { load(function, held); iface("kotlin/jvm/functions/Function0", "invoke", "()$OBJECT") }
+        val message = alloc(OBJECT)
+        store(OBJECT, message)
+        type(Opcodes.NEW, "java/lang/AssertionError")
+        op(Opcodes.DUP)
+        load(OBJECT, message)
+        special("java/lang/AssertionError", "<init>", "($OBJECT)V")
+        op(Opcodes.ATHROW)
+        mv.visitLabel(done)
+        return NONE
     }
 
     // ---- intrinsics ----

@@ -136,7 +136,7 @@ private fun refuse(marker: String): Nothing = decline(if (marker == FORBIDDEN) "
  */
 private fun Module.optedIn(file: SourceFile, marker: String, n: Int, whole: Boolean): Boolean {
     if (marker == FORBIDDEN) return false
-    if (marker.replace('/', '.').replace('$', '.') in optIn) return true
+    if (marker.replace('/', '.').replace('$', '.') in options.optIn) return true
     val ast = file.ast
     fun holds(list: Int) = ast.children(list, ANNOTATION_ENTRY).any { a -> opens(file, a, marker) }
     var found = false

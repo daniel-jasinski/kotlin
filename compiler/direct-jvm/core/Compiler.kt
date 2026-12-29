@@ -18,15 +18,15 @@ class DirectCompiler {
     /** Forgets the libraries, for a classpath whose content can change. */
     fun forget() = libraries.clear()
 
-    /** The [sources] are Kotlin and Java files. The latter only tell their declarations. The markers in [optIn] need no opt-in in the module, as with the option `-opt-in`. */
+    /** The [sources] are Kotlin and Java files. The latter only tell their declarations. */
     @JvmOverloads
-    fun compile(classpath: List<Path>, moduleName: String, sources: List<Path>, optIn: Set<String> = emptySet()): Map<String, ByteArray> = try {
-        run(classpath, moduleName, sources, optIn)
+    fun compile(classpath: List<Path>, moduleName: String, sources: List<Path>, options: Options = Options()): Map<String, ByteArray> = try {
+        run(classpath, moduleName, sources, options)
     } catch (_: StackOverflowError) {
         decline("nested too deeply")
     }
 
-    private fun run(classpath: List<Path>, moduleName: String, sources: List<Path>, optIn: Set<String>): Map<String, ByteArray> {
+    private fun run(classpath: List<Path>, moduleName: String, sources: List<Path>, options: Options): Map<String, ByteArray> {
         val library = libraries.getOrPut(classpath) {
             val (standard, others) = classpath.partition { it.fileName.toString().startsWith("kotlin-stdlib") }
             if (standard.isEmpty()) decline("no standard library")
@@ -42,7 +42,7 @@ class DirectCompiler {
                 throw Decline("syntax: ${e.message}")
             }
         }
-        val module = Module(moduleName, library, optIn, java.map { JavaFile(Files.readString(it).removePrefix("\uFEFF")) })
+        val module = Module(moduleName, library, options, java.map { JavaFile(Files.readString(it).removePrefix("\uFEFF")) })
         module.bodies = ModuleBodies(module)
         module.add(trees)
         module.bodies.resolveAll()

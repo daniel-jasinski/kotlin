@@ -28,11 +28,13 @@ check" tests the rule for `core`. The older compiler does not follow it.
 
 ## The core compiler
 
-`DirectCompiler.compile` takes a classpath, a module name, sources and the
-opt-in markers that the module accepts, and returns the class files. It
-throws `Decline` with a reason when it does not support or cannot prove
-something. One such place declines the whole module. It supports modules
-under the default language flags of Kotlin 2.5. Java files among the
+`DirectCompiler.compile` takes a classpath, a module name, sources and
+options, and returns the class files. It throws `Decline` with a reason
+when it does not support or cannot prove something. One such place
+declines the whole module. `Options` reads the arguments of the K2 command
+line: `-opt-in`, `-Xlambdas`, `-Xsam-conversions`, `-Xassertions` and
+`-XXLanguage`, the last only for what Kotlin 2.5 has by default. It
+declines every other option. Java files among the
 sources only tell their declarations, as with K2: the caller compiles
 them with `javac`. The steps are:
 
@@ -81,10 +83,8 @@ but not its exact bytes. The known differences are:
   public `clone`.
 * Rare classes that extend a Java collection or join two builtin
   collections get other bridges.
-* A lambda is a class only in code that other modules can copy, which is
-  the code of an inline function. It then extends `kotlin.jvm.internal.Lambda`.
-  All other lambdas use `invokedynamic`. Some callable references are
-  classes where K2 uses `invokedynamic`.
+* Some callable references are classes where K2 uses `invokedynamic`.
+* With `-Xlambdas=class` the fields of captured values have no generic type.
 * Metadata leaves out the parameter names in the inferred type of a
   callable reference.
 * A `when` over an enum with an annotated condition has no `WhenMappings` class.
@@ -204,9 +204,9 @@ Each test ends in one of five states.
 
 * `PASS`: the compiler accepted every module and `box()` returned `OK`.
 * `DECLINED`: the compiler or the facade refused a module. The facade
-  refuses scripts, multiplatform modules, code generation flags and a
-  specific JDK, because the compiler supports none of them.
-  It refuses a language flag too, unless Kotlin 2.5 has that default.
+  refuses scripts, multiplatform modules, a specific JDK and the settings
+  that no option of the compiler stands for. The rest of what a test asks
+  for reaches the compiler as options, which declines those it does not know.
 * `SKIPPED`: the test is not for the JVM, upstream mutes it there, or it
   fails with K2 alone too.
 * `DIFFERS`: the test looks at the class files, finds one of the known

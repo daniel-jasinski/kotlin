@@ -1,7 +1,9 @@
 package org.jetbrains.kotlin.direct
 
+import java.lang.invoke.LambdaMetafactory
 import org.jetbrains.org.objectweb.asm.ClassWriter
 import org.jetbrains.org.objectweb.asm.FieldVisitor
+import org.jetbrains.org.objectweb.asm.Handle
 import org.jetbrains.org.objectweb.asm.Label
 import org.jetbrains.org.objectweb.asm.MethodTooLargeException
 import org.jetbrains.org.objectweb.asm.MethodVisitor
@@ -211,7 +213,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     // ---- classes ----
 
     /** The method each local class is declared in. */
-    private val homeMethods = HashMap<SourceClass, Pair<String, String>>()
+    private val homeMethods = HashMap<SourceClass, Triple<String?, String, String>>()
 
     /** Local classes of inline functions. */
     private val travelling = HashSet<SourceClass>()
@@ -222,7 +224,8 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
         val all = c.within
         if (from.travels) travelling.addAll(all)
         all.forEach(::header)
-        homeMethods[c] = from.cls.around[from.name + from.desc] ?: (from.name to from.desc)
+        val (method, desc) = from.cls.around[from.name + from.desc] ?: (from.name to from.desc)
+        homeMethods[c] = Triple(from.cls.name.takeIf { from.cls.symbol == null && !from.cls.isFacade }, method, desc)
         all.forEach(::sourceClass)
     }
 
@@ -270,11 +273,13 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     private fun innerClasses(gen: ClassGen, c: SourceClass) {
         if (c.home != null && c.outer == null) {
             val top = generateSequence(c.home) { it.parent }.last()
-            val (method, desc) = homeMethods[c]?.takeIf { it.first != "<clinit>" } ?: (null to null)
-            gen.cw.visitOuterClass((top.owner as? SourceClass)?.jvmName ?: c.file.facade, method, desc?.let(::raw))
+            val (own, method, desc) = homeMethods[c]?.takeIf { it.second != "<clinit>" } ?: Triple(null, null, null)
+            // The code of a lambda can be in a class of its own.
+            val around = own ?: (top.owner as? SourceClass)?.jvmName ?: c.file.facade
+            gen.cw.visitOuterClass(around, method, desc?.let(::raw))
             val flags = access(c) and Opcodes.ACC_SUPER.inv() or STATIC
             gen.cw.visitInnerClass(c.jvmName, null, c.localName?.ifEmpty { null }, flags)
-            gens[(top.owner as? SourceClass)?.jvmName ?: c.file.facade]?.cw?.visitInnerClass(c.jvmName, null, c.localName?.ifEmpty { null }, flags)
+            gens[around]?.cw?.visitInnerClass(c.jvmName, null, c.localName?.ifEmpty { null }, flags)
         }
         // The class of the code around a local class can itself be nested.
         generateSequence(c.home?.owner as SourceClass?) { it.outer as SourceClass? }.filter { it.outer != null }.forEach { nested(gen, it) }
@@ -365,19 +370,30 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
      * could call a private method of this one. [spec] is what the lambda
      * itself takes and returns, [erased] what the interface asks for.
      */
-    fun lambdaClass(beside: ClassGen, from: MethodGen, iface: String, method: String, erased: String, spec: String, e: LambdaExpr, b: Body, outer: ClassSymbol?, signature: String?): String {
+    fun lambdaClass(beside: ClassGen, from: MethodGen, parent: String, iface: String, method: String, erased: String, spec: String, e: LambdaExpr, b: Body, outer: ClassSymbol?, signature: String?): String {
         val base = if (beside.symbol == null && !beside.isFacade) beside.name else beside.name + "$" + sanitize(from.plainName.removeSuffix("\$default"))
-        val gen = synthetic(beside, from, base, "java/lang/Object", listOf(iface), e.name?.takeIf { it.startsWith("$base$") }, access = 0, signature = signature)
+        val gen = synthetic(beside, from, base, parent, listOf(iface), sourceName(e, beside, from, base), access = 0, signature = signature)
         gen.inside(beside, from.name, from.desc)
-        gen.lambda(method, erased, spec, e, b, outer, from.env)
+        if (parent == LAMBDA || e.sam != null && module.options.samClasses) gen.literal = Literal(e.frame, method, spec)
+        gen.lambda(parent, method, erased, spec, e, b, outer, from.env)
         return gen.name
+    }
+
+    /** The name that the place of a lambda in the source gives its class, unless the code is a copy at some other place. */
+    private fun sourceName(e: LambdaExpr, beside: ClassGen, from: MethodGen, base: String): String? {
+        val around = if (module.options.lambdaClasses && (from.name == "<init>" || from.name == "<clinit>")) beside.name else base
+        val name = e.name?.takeIf { it.startsWith("$around$") }
+        // K2 has the arguments of its superclass constructor in the code around an anonymous object.
+        if (name == null && module.options.lambdaClasses && from.name == "<init>" && beside.symbol?.nameless == true) decline("lambda in the constructor of an anonymous object")
+        return name
     }
 
     fun suspendLambda(beside: ClassGen, from: MethodGen, e: LambdaExpr, b: Body, outer: ClassSymbol?): String {
         val base = if (beside.symbol == null && !beside.isFacade) beside.name else beside.name + "$" + sanitize(from.plainName)
         val parent = suspendLambdaParent(e.frame)
-        val gen = synthetic(beside, from, base, parent, listOf((e.type as ClassType).symbol.jvmName), access = 0, signature = SignatureWriter().functionClass(parent, settled(e.type) as ClassType))
+        val gen = synthetic(beside, from, base, parent, listOf((e.type as ClassType).symbol.jvmName), if (module.options.lambdaClasses) sourceName(e, beside, from, base) else null, access = 0, signature = SignatureWriter().functionClass(parent, settled(e.type) as ClassType))
         gen.inside(beside, from.name, from.desc)
+        if (module.options.lambdaClasses) gen.literal = Literal(e.frame, "invokeSuspend", "($OBJECT)$OBJECT")
         gen.suspendLambda(e, b, outer, from.env)
         return gen.name
     }
@@ -418,8 +434,28 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     /** Tells Java the method that a class without a name of its own is in. */
     private fun ClassGen.inside(beside: ClassGen, method: String, desc: String) {
         val (around, full) = beside.around[method + desc] ?: (method to desc)
-        cw.visitOuterClass(beside.name, around, raw(full))
-        for (g in listOf(beside, this)) g.cw.visitInnerClass(name, null, null, PUBLIC or STATIC or FINAL)
+        if (around == "<clinit>") cw.visitOuterClass(beside.name, null, null) else cw.visitOuterClass(beside.name, around, raw(full))
+        for (g in listOf(beside, this)) g.cw.visitInnerClass(name, null, null, STATIC or FINAL or if (travels) PUBLIC else 0)
+    }
+
+    /** The top-level class of the source that the code of a class is in. */
+    fun outermost(gen: ClassGen): String {
+        var c = gen.symbol ?: gen.within ?: return gen.file.facade
+        while (true) c = (if (c.outer != null) c.outer else if (c.home == null) return c.jvmName else generateSequence(c.home) { it.parent }.last().owner) as SourceClass? ?: return gen.file.facade
+    }
+
+    private val samClasses = HashMap<Triple<SourceFile, ClassSymbol, Boolean>, String>()
+
+    /** The class in the file of [beside] that implements an interface by a function object. */
+    fun samClass(c: ClassSymbol, function: String, method: String, arity: Int, erased: String, beside: ClassGen, from: MethodGen): String {
+        return samClasses.getOrPut(Triple(beside.file, c, from.travels)) {
+            val home = gens[beside.file.facade] ?: gen(outermost(beside))
+            val name = home.name + "\$sam\$" + (if (from.travels) "i\$" else "") + c.id.replace('/', '_').replace('.', '_')
+            val gen = synthetic(home, from, name, "java/lang/Object", if (c.origin == Origin.JAVA) listOf(c.jvmName) else listOf(c.jvmName, ADAPTER), "$name$0")
+            gen.inside(home, "<clinit>", "()V")
+            gen.adapter(c, function, method, arity, erased)
+            gen.name
+        }
     }
 
     /** A class for `C::p` or `x::p` that reads and writes without reflection. Null for the argument of a delegate. */
@@ -464,11 +500,28 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     }
 }
 
+private const val ADAPTER = "kotlin/jvm/internal/FunctionAdapter"
+private const val SERIALIZED = "java/lang/invoke/SerializedLambda"
+
 /** Stands in the class initializer for the code that makes the array of delegated properties. */
 private const val PROPERTIES = "$\$properties"
 
 /** An instruction that another class runs for the one that needs it, in a method with the descriptor [full]. */
 internal data class Access(val opcode: Int, val holder: String, val name: String, val desc: String, val full: String, val itf: Boolean = false, val suffix: String = "")
+
+/** What the class of a lambda tells reflection: the lambda and the JVM method that has its code. */
+internal class Literal(val frame: Frame, val method: String, val desc: String)
+
+/** An implementation of a functional interface that the JVM makes. [desc] takes what it captures and returns the interface. */
+internal class Implemented(val method: String, val desc: String, val erased: String, val code: Handle, val instance: String, val serializable: Boolean) {
+    fun write(mv: MethodVisitor) {
+        val arguments = if (serializable) "[Ljava/lang/Object;" else "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;"
+        val factory = Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/LambdaMetafactory", if (serializable) "altMetafactory" else "metafactory",
+            "(Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;$arguments)Ljava/lang/invoke/CallSite;", false)
+        val shape = listOf<Any>(AsmType.getType(erased), code, AsmType.getType(instance))
+        mv.visitInvokeDynamicInsn(method, desc, factory, *(if (serializable) shape + LambdaMetafactory.FLAG_SERIALIZABLE else shape).toTypedArray())
+    }
+}
 
 /** One class file in the making. */
 internal class ClassGen(val module: ModuleEmitter, val name: String, val file: SourceFile, val symbol: SourceClass?, val isInterface: Boolean) {
@@ -524,10 +577,82 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
     /** The class that tells reflection about the code in this one. */
     private val declaring: ClassGen get() = if (symbol != null || isFacade) this else module.gen(within?.jvmName ?: file.facade)
 
+    /** The lambda that this class tells reflection about. */
+    var literal: Literal? = null
+
+    /** Whether the class remembers if the JVM leaves its assertions out. */
+    private var asserts = false
+
+    /** Reads whether the JVM leaves the assertions of this class out. */
+    fun assertionsDisabled(mv: MethodVisitor) {
+        if (!asserts) declareField(STATIC or FINAL or SYNTHETIC or if (isInterface) PUBLIC else 0, ASSERTIONS_DISABLED, "Z", null, null).visitEnd()
+        asserts = true
+        mv.visitFieldInsn(Opcodes.GETSTATIC, name, ASSERTIONS_DISABLED, "Z")
+    }
+
+    /** Asks the JVM about the assertions, before any other initializer of the class can have some. */
+    private fun assertionsInit(m: MethodNode) {
+        val code = MethodNode(Opcodes.API_VERSION)
+        val enabled = Label()
+        val done = Label()
+        code.visitLdcInsn(AsmType.getObjectType(module.outermost(this)))
+        code.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Class", "desiredAssertionStatus", "()Z", false)
+        code.visitJumpInsn(Opcodes.IFNE, enabled)
+        code.visitInsn(Opcodes.ICONST_1)
+        code.visitJumpInsn(Opcodes.GOTO, done)
+        code.visitLabel(enabled)
+        code.visitInsn(Opcodes.ICONST_0)
+        code.visitLabel(done)
+        code.visitFieldInsn(Opcodes.PUTSTATIC, name, ASSERTIONS_DISABLED, "Z")
+        m.instructions.insert(code.instructions)
+    }
+
     /** Set for a copy of a library class, which has its own metadata. */
     var copy = false
 
+    val serialized = ArrayList<Implemented>()
+
+    /** The method by which the runtime makes the serializable lambdas of this class again. */
+    private fun deserializer() = method(Opcodes.ACC_PRIVATE or STATIC or FINAL or SYNTHETIC, "\$deserializeLambda$", "(L$SERIALIZED;)$OBJECT", null) { g ->
+        fun MethodGen.told(what: String, desc: String) { load(OBJECT, 0); virtual(SERIALIZED, "get$what", "()$desc") }
+        val invalid = Label()
+        for (made in serialized) {
+            val next = Label()
+            fun MethodGen.expect(what: String, value: String, otherwise: Label) {
+                told(what, "Ljava/lang/String;")
+                mv.visitLdcInsn(value)
+                virtual("java/lang/Object", "equals", "($OBJECT)Z")
+                mv.visitJumpInsn(Opcodes.IFEQ, otherwise)
+            }
+            g.expect("ImplMethodName", made.code.name, next)
+            g.told("ImplMethodKind", "I")
+            g.int(Opcodes.H_INVOKESTATIC)
+            g.mv.visitJumpInsn(Opcodes.IF_ICMPNE, invalid)
+            g.expect("FunctionalInterfaceClass", made.desc.substringAfter(')').removeSurrounding("L", ";"), invalid)
+            g.expect("FunctionalInterfaceMethodName", made.method, invalid)
+            g.expect("FunctionalInterfaceMethodSignature", made.erased, invalid)
+            g.expect("ImplClass", made.code.owner, invalid)
+            g.expect("ImplMethodSignature", made.code.desc, invalid)
+            for ((i, d) in paramDescs(made.desc).withIndex()) {
+                g.load(OBJECT, 0)
+                g.int(i)
+                g.virtual(SERIALIZED, "getCapturedArg", "(I)$OBJECT")
+                g.coerce(OBJECT, d)
+            }
+            made.write(g.mv)
+            g.ret(OBJECT)
+            g.mv.visitLabel(next)
+        }
+        g.mv.visitLabel(invalid)
+        g.type(Opcodes.NEW, "java/lang/IllegalArgumentException")
+        g.op(Opcodes.DUP)
+        g.mv.visitLdcInsn("Invalid lambda deserialization")
+        g.special("java/lang/IllegalArgumentException", "<init>", "(Ljava/lang/String;)V")
+        g.op(Opcodes.ATHROW)
+    }
+
     fun finish(): ByteArray {
+        if (serialized.isNotEmpty()) deserializer()
         for (m in module.nests[name].orEmpty()) cw.visitNestMember(m)
         if (!copy) MetadataWriter(module, this).write()
         cw.visitEnd()
@@ -570,7 +695,9 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
      * the nest, so it reaches private members through public static methods.
      */
     fun openUp() {
+        if (asserts && initializer == null) clinit { }
         initializer?.let { m ->
+            if (asserts) assertionsInit(m)
             if (delegates) {
                 val array = MethodNode(Opcodes.API_VERSION)
                 delegatedArray(MethodGen(this, Code(array), Env(null, null, Subst.NONE), 0, "()V", "<clinit>"))
@@ -583,6 +710,8 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         for (m in copied) {
             for (insn in m.instructions.toArray()) when (insn) {
                 is FieldInsnNode -> {
+                    // Each class has its own.
+                    if (insn.name == ASSERTIONS_DISABLED) continue
                     val gen = module.shut(insn.owner, insn.name, insn.desc, this) ?: continue
                     val read = insn.opcode == Opcodes.GETFIELD || insn.opcode == Opcodes.GETSTATIC
                     val static = insn.opcode == Opcodes.GETSTATIC || insn.opcode == Opcodes.PUTSTATIC
@@ -660,14 +789,14 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         for (l in b.captures) g.env.slots[l] = Slot(-1, slotDesc(l.type, from.types), module.closures.isCell(l), b.captureNames.getValue(l))
     }
 
-    fun lambda(method: String, erased: String, spec: String, e: LambdaExpr, b: Body, outer: ClassSymbol?, from: Env) {
+    fun lambda(parent: String, method: String, erased: String, spec: String, e: LambdaExpr, b: Body, outer: ClassSymbol?, from: Env) {
         val fields = capturedFields(b, outer)
         for ((n, d) in fields) declareField(FINAL or SYNTHETIC, n, d, null, null).visitEnd()
-        method(PUBLIC, "<init>", "(" + fields.joinToString("") { it.second } + ")V", null) { g ->
+        method(if (travels) PUBLIC else 0, "<init>", "(" + fields.joinToString("") { it.second } + ")V", null) { g ->
             var at = 1
             for ((n, d) in fields) { g.load(OBJECT, 0); g.load(d, at); g.mv.visitFieldInsn(Opcodes.PUTFIELD, name, n, d); at += sizeOf(d) }
             g.load(OBJECT, 0)
-            g.special("java/lang/Object", "<init>", "()V")
+            if (parent != LAMBDA) g.special(parent, "<init>", "()V") else { g.int(e.frame.inputs.size); g.special(LAMBDA, "<init>", "(I)V") }
             g.ret(NONE)
         }
         val back = spec.substringAfter(')')
@@ -1179,13 +1308,10 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         }
     }
 
-    private val samClasses = HashMap<String, String>()
-
-    /** A class that implements an interface by a function object, equal to every other wrapper of that function. */
-    fun samClass(c: ClassSymbol, function: String, method: String, arity: Int, erased: String, from: MethodGen): String = samClasses.getOrPut(c.jvmName + if (from.travels) "$" else "") {
-        val adapter = "kotlin/jvm/internal/FunctionAdapter"
+    /** Implements the interface [c] by a function object. For an interface in Kotlin it is equal to every other wrapper of that function. */
+    fun adapter(c: ClassSymbol, function: String, method: String, arity: Int, erased: String) {
         val delegate = "getFunctionDelegate"
-        val gen = module.synthetic(this, from, "$name\$sam$" + c.jvmName.replace('/', '_'), "java/lang/Object", listOf(c.jvmName, adapter))
+        val gen = this
         gen.declareField(Opcodes.ACC_PRIVATE or FINAL or SYNTHETIC, "function", "L$function;", null, null).visitEnd()
         gen.method(if (gen.travels) PUBLIC else 0, "<init>", "(L$function;)V", null) { g ->
             check(g, 1, "function")
@@ -1201,6 +1327,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             g.mv.visitFieldInsn(Opcodes.GETFIELD, gen.name, "function", "L$function;")
             g.wrapped(function, arity, erased)
         }
+        if (c.origin == Origin.JAVA) return
         gen.method(PUBLIC or FINAL, delegate, "()Lkotlin/Function;", null) { g ->
             g.load(OBJECT, 0)
             g.mv.visitFieldInsn(Opcodes.GETFIELD, gen.name, "function", "L$function;")
@@ -1208,7 +1335,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         }
         gen.method(PUBLIC or FINAL, "equals", "($OBJECT)Z", null) { g ->
             val different = Label()
-            for (t in listOf(c.jvmName, adapter)) {
+            for (t in listOf(c.jvmName, ADAPTER)) {
                 g.load(OBJECT, 1)
                 g.type(Opcodes.INSTANCEOF, t)
                 g.mv.visitJumpInsn(Opcodes.IFEQ, different)
@@ -1216,8 +1343,8 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             g.load(OBJECT, 0)
             g.virtual(gen.name, delegate, "()Lkotlin/Function;")
             g.load(OBJECT, 1)
-            g.type(Opcodes.CHECKCAST, adapter)
-            g.iface(adapter, delegate, "()Lkotlin/Function;")
+            g.type(Opcodes.CHECKCAST, ADAPTER)
+            g.iface(ADAPTER, delegate, "()Lkotlin/Function;")
             g.static("kotlin/jvm/internal/Intrinsics", "areEqual", "($OBJECT$OBJECT)Z")
             g.ret("Z")
             g.mv.visitLabel(different)
@@ -1230,7 +1357,6 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             g.virtual("java/lang/Object", "hashCode", "()I")
             g.ret("I")
         }
-        gen.name
     }
 
     /** Calls the function object on the stack with the parameters of this method, which start at slot 1. */

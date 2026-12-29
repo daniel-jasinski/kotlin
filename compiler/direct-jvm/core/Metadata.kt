@@ -455,10 +455,27 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         return result
     }
 
+    /** A lambda as a function without a name. */
+    private fun lambdaProto(literal: Literal): ProtoBuf.Function {
+        val frame = literal.frame
+        val f = FunctionSymbol(if (frame.isAnonymousFunction) "<no name provided>" else "<anonymous>")
+        f.origin = Origin.SOURCE
+        f.visibility = Visibility.LOCAL
+        f.contexts = frame.contexts
+        f.receiver = frame.receiver?.type
+        f.params = frame.params.map { Param(it.name, it.type) }
+        f.result = frame.given
+        f.isSuspend = frame.suspends
+        // Nothing around the lambda declares the type parameters for it.
+        f.typeParams = (listOfNotNull(f.result, f.receiver) + f.params.map { it.type }).flatMap { mentioned(settled(it)) }.distinct()
+        return Level(emptyList(), Interner()).function(f, literal.method, literal.desc).build()
+    }
+
     fun write() {
         val symbol = gen.symbol
         when {
             symbol != null -> annotation(gen.cw, CLASS_KIND, if (gen.travels) STABLE or PUBLIC_ABI else STABLE, JvmProtoBufUtil.writeData(classProto(symbol), strings))
+            gen.literal != null -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or (if (gen.travels) PUBLIC_ABI or (ProtoBuf.Visibility.PUBLIC_VALUE shl 8) else ProtoBuf.Visibility.LOCAL_VALUE shl 8), JvmProtoBufUtil.writeData(lambdaProto(gen.literal!!), strings))
             gen.isFacade -> annotation(gen.cw, FILE_KIND, STABLE, JvmProtoBufUtil.writeData(fileProto(gen.file), strings))
             gen.travels -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or PUBLIC_ABI or (ProtoBuf.Visibility.PUBLIC_VALUE shl 8), null)
             else -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or ((if (gen.known) ProtoBuf.Visibility.PUBLIC_VALUE else ProtoBuf.Visibility.LOCAL_VALUE) shl 8), null)

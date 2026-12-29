@@ -218,7 +218,7 @@ internal fun SourceFile.sees(s: CallableSymbol): Boolean = !s.hidden && when (s.
     else -> true
 }
 
-class Module(val name: String, library: Library, val optIn: Set<String>, javaFiles: List<JavaFile> = emptyList()) {
+class Module(val name: String, library: Library, val options: Options, javaFiles: List<JavaFile> = emptyList()) {
     /** The Java sources of the module, null without any. */
     val java: JavaSources? = if (javaFiles.isEmpty()) null else JavaSources(this, library, javaFiles)
     val library: Library = java ?: library

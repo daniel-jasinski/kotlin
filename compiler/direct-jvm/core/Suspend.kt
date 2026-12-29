@@ -44,6 +44,7 @@ internal class Suspension(private val frame: Frame?) {
 
     fun check(receivers: List<Expr>) {
         if (frame == null) decline("suspend call outside a coroutine")
+        frame.awaits = true
         val own = frame.receiver
         fun isOwn(e: Expr): Boolean = e.real.let { it is GetLocal && it.local === own || it is ThisRef && !frame.isLambda && it.owner === frame.symbol?.owner }
         for (r in receivers) if (restricts(r.type) && !isOwn(r)) decline("restricted suspend call")
@@ -122,7 +123,9 @@ internal fun ClassGen.suspendLambda(e: LambdaExpr, b: Body, outer: ClassSymbol?,
     // Parameters share the names of the fields that later keep variables.
     val counts = HashMap<AsmType, Int>()
     val descs = params.map { slotDesc(it.type, from.types) }
-    val fields = descs.map { d ->
+    // One that no code needs is not kept over a suspension.
+    val fields = descs.mapIndexed { n, d ->
+        if (!params[n].used && (f.awaits || params[n].name.let { it == "_" || it.startsWith("$") })) return@mapIndexed null
         val t = if (isPrimitive(raw(d))) raw(d) else OBJECT
         val i = counts.merge(AsmType.getType(t), 0) { old, _ -> old + 1 }!!
         ("${t[0]}$$i" to t).also { cw.visitField(Opcodes.ACC_SYNTHETIC, it.first, t, null, null).visitEnd() }
@@ -141,7 +144,7 @@ internal fun ClassGen.suspendLambda(e: LambdaExpr, b: Body, outer: ClassSymbol?,
         g.continuation = 0
         lambdaEnv(g, b, outer, from)
         for ((i, l) in params.withIndex()) {
-            val (field, d) = fields[i]
+            val (field, d) = fields[i] ?: continue
             g.load(OBJECT, 0)
             g.mv.visitFieldInsn(Opcodes.GETFIELD, name, field, d)
             if (d == OBJECT) g.coerce(OBJECT, descs[i].let { if (isMarked(it)) raw(it) else it })
@@ -164,11 +167,14 @@ internal fun ClassGen.suspendLambda(e: LambdaExpr, b: Body, outer: ClassSymbol?,
         g.store(OBJECT, made)
         var slot = 1
         for ((i, d) in given.withIndex()) {
-            g.load(OBJECT, made)
-            g.load(d, slot)
-            // The field holds the plain value, and the argument is the box.
-            if (fields[i].second != OBJECT || isMarked(descs[i])) g.coerce(d, descs[i])
-            g.mv.visitFieldInsn(Opcodes.PUTFIELD, name, fields[i].first, fields[i].second)
+            val field = fields[i]
+            if (field != null) {
+                g.load(OBJECT, made)
+                g.load(d, slot)
+                // The field holds the plain value, and the argument is the box.
+                if (field.second != OBJECT || isMarked(descs[i])) g.coerce(d, descs[i])
+                g.mv.visitFieldInsn(Opcodes.PUTFIELD, name, field.first, field.second)
+            }
             slot += sizeOf(d)
         }
         g.load(OBJECT, made)

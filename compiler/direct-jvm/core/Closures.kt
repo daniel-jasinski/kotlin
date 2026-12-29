@@ -102,6 +102,7 @@ internal class Closures(private val module: Module, private val inliner: InlineP
     private fun use(l: Local, from: Body) {
         outerOf[l]?.let { return useOuter(it, from) }
         val home = homes[l] ?: decline("variable without a home")
+        l.used = true
         var b = from
         while (b !== home) {
             l.crossed = true

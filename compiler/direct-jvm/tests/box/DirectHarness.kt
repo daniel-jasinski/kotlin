@@ -6,10 +6,9 @@ import java.util.concurrent.Executors
 import org.jetbrains.kotlin.cli.jvm.config.jvmClasspathRoots
 import org.jetbrains.kotlin.cli.jvm.config.jvmModularRoots
 import org.jetbrains.kotlin.config.AnalysisFlags
+import org.jetbrains.kotlin.config.ApiVersion
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.config.JvmDefaultMode
-import org.jetbrains.kotlin.config.LanguageFeature
-import org.jetbrains.kotlin.config.LanguageVersionSettingsImpl
 import org.jetbrains.kotlin.config.languageVersionSettings
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.ASSERTIONS_MODE
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.JDK_KIND
@@ -49,8 +48,7 @@ internal object DirectCompiler {
     private val entry: Method by lazy { bridge.javaClass.getMethod("compile", Array<String>::class.java) }
 
     fun compile(input: DirectInput): Map<String, ByteArray> {
-        val optIn = input.configuration.languageVersionSettings.getFlag(AnalysisFlags.optIn)
-        val request = listOf(input.classpath.joinToString(File.pathSeparator) { it.absolutePath }, input.module.name, optIn.joinToString(" ")) +
+        val request = listOf(input.classpath.joinToString(File.pathSeparator) { it.absolutePath }, input.module.name, input.options.joinToString("\n")) +
             input.sources.map { it.absolutePath }
         val result = try {
             entry.invoke(bridge, request.toTypedArray())
@@ -71,12 +69,16 @@ internal class DirectInput(
     val sources: List<File>,
     val classpath: List<File>,
     val configuration: CompilerConfiguration,
-)
-
-/** Whether every flag in [flags], such as `+A -B`, is what the language version has anyway. */
-private fun isDefault(flags: String): Boolean = flags.split(' ', ',').filter { it.isNotEmpty() }.all { flag ->
-    val feature = LanguageFeature.fromString(flag.substring(1))
-    feature != null && LanguageVersionSettingsImpl.DEFAULT.supportsFeature(feature) == (flag[0] == '+')
+) {
+    /** What the module asks for, as options on the K2 command line. */
+    val options: List<String> = buildList {
+        val directives = module.directives
+        for (marker in configuration.languageVersionSettings.getFlag(AnalysisFlags.optIn)) add("-opt-in=$marker")
+        for (flags in directives[LanguageSettingsDirectives.LANGUAGE]) for (flag in flags.split(' ', ',')) if (flag.isNotEmpty()) add("-XXLanguage:$flag")
+        for (mode in directives[ASSERTIONS_MODE]) add("-Xassertions=${mode.description}")
+        for (scheme in directives[LAMBDAS]) add("-Xlambdas=${scheme.description}")
+        for (scheme in directives[SAM_CONVERSIONS]) add("-Xsam-conversions=${scheme.description}")
+    }
 }
 
 /**
@@ -98,13 +100,9 @@ internal fun directInput(testServices: TestServices, module: TestModule): Direct
     if (module.files.any { it.isKtsFile }) throw DirectDeclined("setup", "script")
     if (module.dependsOnDependencies.isNotEmpty()) throw DirectDeclined("setup", "multiplatform module")
     if (directives[JDK_KIND].isNotEmpty()) throw DirectDeclined("setup", "specific JDK")
-    val flags = directives[LanguageSettingsDirectives.LANGUAGE].any { !isDefault(it) } ||
-        directives[LanguageSettingsDirectives.API_VERSION].isNotEmpty() ||
-        directives[LanguageSettingsDirectives.LANGUAGE_VERSION].isNotEmpty()
-    if (flags) throw DirectDeclined("setup", "language flags")
+    val versions = directives[LanguageSettingsDirectives.API_VERSION].any { it != ApiVersion.LATEST } || directives[LanguageSettingsDirectives.LANGUAGE_VERSION].isNotEmpty()
+    if (versions) throw DirectDeclined("setup", "language or API version")
     if (LanguageSettingsDirectives.JVM_EXPOSE_BOXED in directives) throw DirectDeclined("setup", "code generation flags")
-    val shapes = directives[ASSERTIONS_MODE].isNotEmpty() || directives[LAMBDAS].isNotEmpty() || directives[SAM_CONVERSIONS].isNotEmpty()
-    if (shapes) throw DirectDeclined("setup", "code generation flags")
     val configuration = try {
         testServices.compilerConfigurationProvider.getCompilerConfiguration(module, CompilationStage.FIRST)
     } catch (e: Exception) {
