@@ -116,8 +116,8 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
                 else {
                     // Neither overrides the other when both are inherited. The one from the subtype wins, then an implementation, then the narrower result.
                     val known = result[at]
-                    if (known.symbol.owner !== this && (m.symbol.owner !== known.symbol.owner && m.symbol.owner!!.ancestry.containsKey(known.symbol.owner!!) ||
-                        known.symbol.modality == Modality.ABSTRACT && (m.symbol.modality != Modality.ABSTRACT || !known.symbol.owner!!.ancestry.containsKey(m.symbol.owner!!) && narrower(Member(m.symbol, view), known) < 0))
+                    if (known.symbol.owner !== this && !(known.symbol.owner !== m.symbol.owner && known.symbol.owner!!.ancestry.containsKey(m.symbol.owner!!)) && (m.symbol.owner !== known.symbol.owner && m.symbol.owner!!.ancestry.containsKey(known.symbol.owner!!) ||
+                        known.symbol.modality == Modality.ABSTRACT && (m.symbol.modality != Modality.ABSTRACT || narrower(Member(m.symbol, view), known) < 0))
                     ) result[at] = Member(m.symbol, view)
                 }
             }

@@ -59,7 +59,8 @@ internal class Shape(private val ast: Ast) {
         val holder = ast.parent(n)
         val unused = end - start == 1 && when (ast.kind(holder)) {
             DESTRUCTURING_DECLARATION_ENTRY -> true
-            VALUE_PARAMETER -> ast.kind(ast.parent(holder)) == CONTEXT_PARAMETER_LIST || ast.kind(ast.parent(ast.parent(holder))).let { it == FUNCTION_LITERAL || it == CATCH || it == PROPERTY_ACCESSOR || it == FUNCTION && !ast.has(ast.parent(ast.parent(holder)), IDENTIFIER) }
+            PROPERTY -> ast.kind(ast.parent(holder)).let { it == BLOCK || it == WHEN } && ast.has(holder, KW_VAL) && ast.has(holder, EQ) && !ast.has(holder, PROPERTY_DELEGATE)
+            VALUE_PARAMETER -> ast.kind(ast.parent(holder)).let { it == CONTEXT_PARAMETER_LIST || it == FOR } || ast.kind(ast.parent(ast.parent(holder))).let { it == FUNCTION_LITERAL || it == CATCH || it == PROPERTY_ACCESSOR || it == FUNCTION && !ast.has(ast.parent(ast.parent(holder)), IDENTIFIER) }
             else -> false
         }
         if (!unused) decline("reserved name")

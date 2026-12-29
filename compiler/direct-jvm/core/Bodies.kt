@@ -2022,7 +2022,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if ((e.prop.javaGetter?.modality ?: e.prop.modality) == Modality.ABSTRACT && !hasJavaBody(parent.symbol, e.prop)) decline("abstract super member")
             return GetProp(e.prop, self, null, e.type, true).also { it.declared = e.declared; it.owner = e.owner }
         }
-        return callWith(right, sequenceOf(memberFunctions(self, name, true).filter { it.fn.modality != Modality.ABSTRACT || hasJavaBody(parent.symbol, it.fn) || decline("abstract super member") }), expected, dependent)
+        return callWith(right, sequenceOf(memberFunctions(self, name, true)), expected, dependent)
     }
 
     private fun arguments(n: Int): List<CallArg> {
@@ -2093,6 +2093,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     /** Builds the tree of a chosen call, then completes it unless the call around it will. */
     private fun finish(a: Applied, args: List<CallArg>, expected: Type?, dependent: Boolean, vars: Int, lambdas: Int, types: List<Type>?): Expr {
         val fn = a.candidate.fn
+        if (a.candidate.viaSuper && fn.modality == Modality.ABSTRACT && !hasJavaBody((a.candidate.dispatch!!.type as ClassType).symbol, fn)) decline("abstract super member")
         if (expected != null && expected === casting && !learnsFromCast(fn)) return finish(a, args, null, dependent, vars, lambdas, types)
         checkUse(fn)
         existing(a.candidate.dispatch)
@@ -2122,9 +2123,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (slot !in written) written.add(slot)
             val e = arg.expr
             var wanted = a.paramTypes[slot]
-            if (p.vararg != null && arg.name == null) {
+            if (p.vararg != null) {
                 varargs.getOrPut(slot) { ArrayList() }.add(arg)
-                if (!arg.spread) wanted = a.subst(p.vararg)
+                if (!arg.spreads(p)) wanted = a.subst(p.vararg)
             }
             if (e is GetLocal && e.local.inlineable && e.local.param?.crossinline == false && p.crossinline && fn.isInline) decline("inline parameter passed as crossinline")
             if (e is LambdaExpr && infer.zonk(wanted).let { it is VarType && it.v.uppers.any { u -> u is ClassType && u.symbol is FunctionClass } }) decline("anonymous function for a bounded parameter")
@@ -2134,10 +2135,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 if (once == 2) onceNodes.add(e.node)
                 postponed.add(Postponed(e, wanted, scope, flow, inlined && !p.crossinline, once > 0, a))
             } else if (!infer.check { infer.takes(wanted, e.type) }) {
-                val suspended = suspended(e, wanted, if (p.vararg != null && !arg.spread) p.vararg else p.type)
+                val suspended = suspended(e, wanted, if (p.vararg != null && !arg.spreads(p)) p.vararg else p.type)
                 if (suspended != null) {
                     arg.expr = SuspendWrap(e, suspended, frame.conversions++)
-                    if (p.vararg == null || arg.name != null) values[slot] = arg.expr
+                    if (p.vararg == null) values[slot] = arg.expr
                     continue
                 }
                 val c = infer.zonk(wanted).classType ?: decline("type mismatch")
@@ -2145,11 +2146,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 if (p.vararg != null) decline("functional interface vararg")
                 continue
             }
-            if (p.vararg == null || arg.name != null) values[slot] = e
+            if (p.vararg == null) values[slot] = e
         }
         for ((slot, items) in varargs) {
-            val element = a.subst(fn.params[slot].vararg!!)
-            values[slot] = ArrayOf(element, items.map { it.expr }, BooleanArray(items.size) { items[it].spread }, a.paramTypes[slot])
+            val p = fn.params[slot]
+            val element = a.subst(p.vararg!!)
+            values[slot] = ArrayOf(element, items.map { it.expr }, BooleanArray(items.size) { items[it].spreads(p) }, a.paramTypes[slot])
         }
         val inOrder = written.indices.all { it == 0 || written[it] > written[it - 1] }
         val order = if (inOrder) null else (a.contexts.indices + written).toIntArray()
@@ -2743,8 +2745,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun bound(e: Expr, kClass: ClassSymbol): Expr {
         settle(e)
-        if (admitsNull(e.type)) decline("class literal of a nullable value")
-        val t = if (e.type is LitType) (e.type as LitType).default() else e.type
+        if (admitsNull((infer.zonk(e.type) as? FlexType)?.lower ?: e.type)) decline("class literal of a nullable value")
+        val t = infer.zonk(e.type).let { if (it is LitType) it.default() else if (it is FlexType) it.lower else it }
         e.type = t
         return ClassLit(null, e, ClassType(kClass, listOf(Arg(Variance.OUT, t)), false))
     }
@@ -2960,7 +2962,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val id = "kotlin/reflect/K" + (if (mutable) "Mutable" else "") + "Property${inputs.size}"
         val t = ClassType(library.classOrNull(id)!!, (inputs + subst(p.type)).map { Arg(Variance.INV, it) }, false)
         if (wanted != null && !infer.sub(t, wanted)) {
-            if (wanted.classType?.let { it.symbol !is FunctionClass && samType(it) != null } == true) decline("property reference as a functional interface")
+            val sam = wanted.classType?.takeIf { it.symbol !is FunctionClass }?.let { samType(it) }
+            if (sam != null && infer.check { infer.sub(t, sam) }) decline("property reference as a functional interface")
             return null
         }
         return PropertyRef(p, r.bound, t).also { it.owner = r.view; it.holder = r.holder }

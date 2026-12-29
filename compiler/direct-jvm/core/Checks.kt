@@ -72,7 +72,7 @@ class Checks(private val module: Module) {
         inconsistentSupertypes(c)
         variance(c)
         valueClass(c, m)
-        if (c.functional) single(c) ?: decline("functional interface without one method")
+        if (c.functional && (single(c) ?: decline("functional interface without one method")).symbol.typeParams.isNotEmpty()) decline("generic method of a functional interface")
         if (c.functional && (c.allProperties("functionDelegate").isNotEmpty() || c.allFunctions("getFunctionDelegate").isNotEmpty())) decline("functional interface member name")
         val names = HashSet<String>()
         for (k in c.nestedList) if (!names.add(k.name)) decline("redeclaration")
@@ -420,7 +420,7 @@ class Checks(private val module: Module) {
         for (i in s.typeParams.indices) {
             val x = s.typeParams[i].bounds.map { ss(it) }
             val y = o.typeParams[i].bounds.map { generic(it) }
-            if (x.size != y.size || x.any { it !in y }) decline("override type parameter bounds")
+            if (x.size != y.size || x.any { b -> y.none { it == b || it is FlexType && (it.lower == b || it.upper == b) } }) decline("override type parameter bounds")
         }
     }
 

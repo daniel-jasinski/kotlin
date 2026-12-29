@@ -304,7 +304,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 val t = kotlin(e.type)
                 if (to != NONE && !isUnit(t) && !(t is ClassType && t.symbol === Builtins.nothing.symbol)) {
                     val own = desc(t)
-                    if (own != to && !isPrimitive(to) && (isBare(own) || unboxedOf(own) != null)) {
+                    if (own != to && !isPrimitive(to) && !(t is LitType && (unboxedOf(to) != null || isMarked(boxless(to)))) && (isBare(own) || unboxedOf(own) != null)) {
                         joined(e, own)
                         return coerce(own, to)
                     }
@@ -404,6 +404,15 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun boxedByJava(e: Expr): Boolean = isPrimitive(desc(e.type)) && when (e) {
         is Call -> e.fn.origin == Origin.JAVA && !isBare(e.fn.desc().substringAfter(')'))
         is GetProp -> e.prop.origin == Origin.JAVA && !isBare(e.prop.javaGetter?.desc()?.substringAfter(')') ?: fieldDesc(e.prop))
+        else -> false
+    }
+
+    /** Whether a primitive comes as an object, so that the class of the value is that of the object. */
+    private fun comesBoxed(e: Expr): Boolean = isPrimitive(desc(e.type)) && when (e) {
+        is NotNull, is Cast -> true
+        is GetLocal -> !isPrimitive(desc(e.local.type))
+        is GetProp -> e.declared?.let { !isPrimitive(desc(it)) } == true || boxedByJava(e)
+        is Call -> settled(e.fn.result) is ParamType || boxedByJava(e)
         else -> false
     }
 
@@ -1589,7 +1598,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 push(d)
             }
         } else {
-            val d = physical(e.value!!.real).let { if (isMarked(it)) boxed(it) else it }
+            val value = e.value!!.real
+            val d = desc(value.type).let { if (isMarked(it) || comesBoxed(value)) boxed(it) else it }
             if (isPrimitive(d) || box && unboxedOf(d) != null) { gen(e.value, NONE); push(d) }
             else { gen(e.value, if (isUnit(kotlin(e.value.type))) UNIT else d); virtual("java/lang/Object", "getClass", "()Ljava/lang/Class;") }
         }
@@ -1600,7 +1610,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val receiver = e.receiver?.real ?: return null
         val result = "Ljava/lang/Class;"
         if (e.prop.name == "javaClass") {
-            val d = desc(receiver.type).let { if (isMarked(it)) boxed(it) else it }
+            val d = desc(receiver.type).let { if (isMarked(it) || comesBoxed(receiver)) boxed(it) else it }
             if (isPrimitive(d)) { gen(receiver, NONE); mv.visitFieldInsn(Opcodes.GETSTATIC, boxOf(d), "TYPE", result) }
             else { gen(receiver, if (isUnit(kotlin(receiver.type))) UNIT else d); virtual("java/lang/Object", "getClass", "()$result") }
             return result

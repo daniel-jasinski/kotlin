@@ -429,8 +429,7 @@ class Module(val name: String, val library: Library) {
         is AliasSymbol -> {
             if (found.visibility == Visibility.PRIVATE && found.file !== file) decline("invisible type")
             if (args.size != found.params.size) decline("type argument count")
-            if (args.any { it.variance != Variance.INV }) decline("projection in alias")
-            val target = Subst.of(found.params, args.map { it.type })(found.target)
+            val target = if (args.all { it.variance == Variance.INV }) Subst.of(found.params, args.map { it.type })(found.target) else project(found.target, found.params.zip(args).toMap())
             // The alias of the alias is no longer of interest.
             if (target is ClassType) ClassType(target.symbol, target.args, target.nullable, target.ext, Written(found, args, false), target.contexts) else target
         }
@@ -443,14 +442,33 @@ class Module(val name: String, val library: Library) {
                 full = args + outer.params.map { Arg(Variance.INV, it.type) }
             }
             if (full.size != found.params.size) decline("type argument count")
-            for (i in full.indices) {
-                val declared = found.params[i].variance
-                val use = full[i].variance
-                if (use == Variance.IN && declared == Variance.OUT || use == Variance.OUT && declared == Variance.IN) decline("conflicting projection")
-            }
+            for (i in full.indices) checkProjection(found.params[i], full[i])
             if (full.isEmpty()) found.plain(false) else ClassType(found, full, false)
         }
         else -> decline("classifier")
+    }
+
+    private fun checkProjection(p: TypeParam, a: Arg) {
+        if (a.variance == Variance.IN && p.variance == Variance.OUT || a.variance == Variance.OUT && p.variance == Variance.IN) decline("conflicting projection")
+    }
+
+    /** What an alias stands for whose arguments are projections. Its parameters have to be type arguments then. */
+    private fun project(t: Type, given: Map<TypeParam, Arg>): Type = when (t) {
+        is ClassType -> if (t.args.isEmpty()) t else ClassType(t.symbol, t.args.mapIndexed { i, a ->
+            val p = (a.type as? ParamType)?.takeIf { a.variance != Variance.STAR && it.param in given }
+            val g = p?.let { given.getValue(it.param) }
+            when {
+                a.variance == Variance.STAR -> a
+                g == null -> Arg(a.variance, project(a.type, given), a.name)
+                p.definite || p.nullable && g.variance == Variance.STAR -> decline("projection in alias")
+                g.variance == Variance.STAR -> g
+                g.variance == Variance.INV || g.variance == a.variance -> Arg(a.variance, g.type.let { if (p.nullable) it.with(true) else it }, a.name)
+                a.variance == Variance.INV -> Arg(g.variance, g.type.let { if (p.nullable) it.with(true) else it }, a.name)
+                else -> decline("projection in alias")
+            }.also { checkProjection(t.symbol.params[i], it) }
+        }, t.nullable, t.ext, t.written, t.contexts)
+        is ParamType -> if (t.param in given) decline("projection in alias") else t
+        else -> decline("projection in alias")
     }
 
     private fun within(outer: ClassSymbol, scope: Scope): Boolean {

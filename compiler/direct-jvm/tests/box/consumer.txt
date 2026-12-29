@@ -191,6 +191,7 @@ compiler/testData/codegen/box/coroutines/coroutineContextInInlinedLambda.kt
 compiler/testData/codegen/box/coroutines/crossInlineWithCapturedOuterReceiver.kt
 compiler/testData/codegen/box/coroutines/defaultParameterLambdaInSuspend.kt
 compiler/testData/codegen/box/coroutines/defaultSuspendLambdaWithCallSiteInAnotherFile.kt
+compiler/testData/codegen/box/coroutines/deserializedSuspendFunctionProperty.kt
 compiler/testData/codegen/box/coroutines/emptyCommonConstraintSystemForCoroutineInferenceCall.kt
 compiler/testData/codegen/box/coroutines/epam.kt
 compiler/testData/codegen/box/coroutines/featureIntersection/callableReference/function/genericCallableReferencesWithNullableTypes.kt

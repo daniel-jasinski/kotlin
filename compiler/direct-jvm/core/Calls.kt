@@ -13,7 +13,10 @@ class ReceiverScope(val local: Local, val label: String?, parent: Scope) : Scope
 /** The context parameters of a function or lambda. A receiver of the same function has the scope around this one. */
 class ContextScope(val locals: List<Local>, parent: Scope) : Scope(parent)
 
-class CallArg(val name: String?, val spread: Boolean, var expr: Expr, val trailing: Boolean = false, val node: Int = -1)
+class CallArg(val name: String?, val spread: Boolean, var expr: Expr, val trailing: Boolean = false, val node: Int = -1) {
+    /** Whether this is an array with elements for [p]. After a name the star can be left out. */
+    fun spreads(p: Param): Boolean = p.vararg != null && (spread || name != null)
+}
 
 class Candidate(
     val fn: FunctionSymbol, val owner: ClassType?, val dispatch: Expr?, val receiver: Expr?, val viaSuper: Boolean = false,
@@ -422,7 +425,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         if (t.symbol is FunctionClass || !t.symbol.functional) return null
         val method = single(t.symbol) ?: return null
         val f = method.symbol
-        if (f.typeParams.isNotEmpty() || f.isSuspend) return null
+        if (f.typeParams.isNotEmpty()) return null
+        if (f.isSuspend) decline("functional interface with a suspend function")
         if (f.contexts > 0) decline("functional interface with context parameters")
         val subst = (substOf(method.owner)).then(parameterOf(t))
         val inputs = listOfNotNull(f.receiver).plus(f.params.map { it.type }).map { Arg(Variance.INV, subst(it)) }
@@ -455,7 +459,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 }
                 else -> {
                     // Positional arguments can follow named ones that stand in their own position.
-                    if (named) { while (at < params.size && used[at]) at++; if (i > 0 && args[i - 1].name != null && slots[i - 1] != at - 1) return null }
+                    if (named) { while (at < params.size && used[at] && !(i > 0 && args[i - 1].name == null && slots[i - 1] == at)) at++; if (i > 0 && args[i - 1].name != null && slots[i - 1] != at - 1) return null }
                     if (at >= params.size) return null
                     if (params[at].vararg != null) at else at++
                 }
@@ -492,8 +496,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         if (extra == 1 && !infer.sub(c.receiver!!.type, paramTypes[contexts])) return null
         for ((i, a) in args.withIndex()) {
             val p = params[slots[i]]
-            val wanted = if (p.vararg != null && !a.spread && a.name == null) subst(p.vararg) else if (p.vararg != null && a.name != null && !a.spread) return null else paramTypes[slots[i]]
-            if (!accepts(a.expr, wanted, fn, if (p.vararg != null && !a.spread) p.vararg else p.type)) return null
+            val wanted = if (p.vararg != null && !a.spreads(p)) subst(p.vararg) else paramTypes[slots[i]]
+            if (!accepts(a.expr, wanted, fn, if (p.vararg != null && !a.spreads(p)) p.vararg else p.type)) return null
         }
         val values = (0 until contexts).map { contextValue(paramTypes[it]) ?: return null }
         val result = subst(fn.result).let { if (c.alias != null && it is ClassType) ClassType(it.symbol, it.args, it.nullable, it.ext, Written(c.alias, it.args, false), it.contexts) else it }
@@ -596,8 +600,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     private fun samArgument(e: Expr, wanted: Type, fn: FunctionSymbol): Boolean {
         val t = infer.zonk(wanted).classType ?: return false
         if (memberTypes(infer.zonk(e.type).let { if (it is VarType || it is FlexType && it.lower is VarType) return false else it }).none { it.symbol is FunctionClass || it.symbol.ancestry.keys.any { a -> a is FunctionClass } }) return false
-        val target = functionType(t, fn) ?: return false
         if (t.symbol is FunctionClass) return false
+        val target = functionType(t, fn) ?: return false
         return infer.sub(e.type, target)
     }
 
@@ -664,7 +668,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     private fun isReference(a: CallArg): Boolean = a.expr.let { it is Deferred && ast.kind(it.node) == CALLABLE_REFERENCE_EXPRESSION }
 
     /** The type that the argument [i] has to have. */
-    private fun given(a: Applied, i: Int, arg: CallArg): Type = a.candidate.fn.params[a.slots[i]].vararg?.takeIf { arg.name == null && !arg.spread }?.let { a.subst(it) } ?: a.paramTypes[a.slots[i]]
+    private fun given(a: Applied, i: Int, arg: CallArg): Type = a.candidate.fn.params[a.slots[i]].let { p -> p.vararg?.takeIf { !arg.spreads(p) } }?.let { a.subst(it) } ?: a.paramTypes[a.slots[i]]
 
     private fun specific(all: List<Applied>, args: List<CallArg>, types: List<Type>?): Applied {
         if (all.size == 1) return all[0]
@@ -776,8 +780,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         return infer.check {
             own.indices.all { i -> own[i].bounds.all { it == Builtins.anyOrNull || infer.sub(vars[i].type, gs(it)) } } &&
                 (f.receiver == null || g.receiver == null || infer.sub(fs(f.receiver!!), gs(g.receiver!!))) && args.indices.all { i ->
-                val p = f.params[a.slots[i]].let { if (it.vararg != null && !args[i].spread) it.vararg else it.type }
-                val q = g.params[b.slots[i]].let { if (it.vararg != null && !args[i].spread) it.vararg else it.type }
+                val p = f.params[a.slots[i]].let { if (it.vararg != null && !args[i].spreads(it)) it.vararg else it.type }
+                val q = g.params[b.slots[i]].let { if (it.vararg != null && !args[i].spreads(it)) it.vararg else it.type }
                 moreSpecific(fs(p), gs(q), args[i].expr)
             }
         }
@@ -840,6 +844,12 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             fun known(v: InferVar) = infer.solve(v) != null
             val next = pool.firstOrNull { proper(it) && known(it) } ?: pool.firstOrNull { known(it) } ?: vars.firstOrNull { proper(it) && known(it) } ?: vars.firstOrNull { postponed.size == firstLambda && related(it, vars) != null }
             if (next == null) {
+                // A reference says what its inputs are, if nothing else does.
+                val reference = (firstLambda until postponed.size).firstOrNull { ast.kind(postponed[it].expr.node) == CALLABLE_REFERENCE_EXPRESSION }
+                if (reference != null) {
+                    analyze(postponed.removeAt(reference))
+                    continue
+                }
                 if (postponed.size > firstLambda) {
                     // K2 settles this one first, without what the lambda will tell.
                     if (vars.any { infer.solve(it) != null }) decline("builder inference")

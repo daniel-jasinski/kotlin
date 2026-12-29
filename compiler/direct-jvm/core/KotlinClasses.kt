@@ -418,7 +418,21 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
             }
         }
     }
-    override fun staticProperties(name: String): List<PropertySymbol> = if (name in entryNames) entries.filter { it.name == name } else emptyList()
+    override fun staticProperties(name: String): List<PropertySymbol> =
+        if (name in entryNames) entries.filter { it.name == name } else if (name == "entries") listOfNotNull(allEntries) else emptyList()
+
+    /** The list of an enum class whose compiler already wrote one. */
+    private val allEntries: PropertySymbol? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (!Flags.HAS_ENUM_ENTRIES.get(proto.flags) || source.file?.method("getEntries", "()Lkotlin/enums/EnumEntries;") == null) null
+        else PropertySymbol("entries").also {
+            it.owner = this
+            it.origin = origin
+            it.type = ClassType(library.classOrNull("kotlin/enums/EnumEntries")!!, listOf(Arg(Variance.INV, self)), false)
+            it.isStatic = true
+            it.jvmOwner = jvmName
+            it.getter = Accessor("getEntries", "()Lkotlin/enums/EnumEntries;")
+        }
+    }
     override val sealedInheritors: List<ClassSymbol>? by lazy(LazyThreadSafetyMode.PUBLICATION) {
         if (modality != Modality.SEALED) null
         else proto.sealedSubclassFqNameList.map { library.classOrNull(source.names.getQualifiedClassName(it)) ?: decline("missing sealed subclass") }

@@ -251,10 +251,18 @@ class JavaClass(id: String, private val file: ClassFile, private val library: Li
         if (annotations == null || type !is FlexType) return type
         for (a in annotations) {
             val name = a.desc.substringAfterLast('/').removeSuffix(";")
-            if (name in notNullNames) return type.lower
+            if (name in notNullNames) return within(type, type.lower)
             if (name == "Nullable" || name == "CheckForNull") return flexible(type.lower.with(true), type.upper)
         }
         return type
+    }
+
+    /** The type that is known to be [inner] at least, but can still be what the read-only type of [outer] allows. */
+    private fun within(outer: Type, inner: Type): Type {
+        val upper = (outer as? FlexType)?.upper as? ClassType
+        if (upper == null || inner !is ClassType || upper.args.size != inner.args.size) return inner
+        val args = inner.args.mapIndexed { i, a -> if (upper.args[i].variance == a.variance) a else Arg(upper.args[i].variance, a.type) }
+        return flexible(inner, ClassType(upper.symbol, args, inner.nullable))
     }
 
     private fun method(m: ClassFileMethod): FunctionSymbol {
@@ -306,9 +314,9 @@ class JavaClass(id: String, private val file: ClassFile, private val library: Li
             val plain = (t as? FlexType)?.lower ?: t
             val inner = if (plain is ClassType && plain.args.isNotEmpty()) ClassType(plain.symbol, plain.args.map { if (it.variance == Variance.STAR) { next++; it } else Arg(it.variance, visit(it.type)) }, false) else plain
             return when (q?.nullability) {
-                NullabilityQualifier.NOT_NULL -> if (q.definitelyNotNull) definite(inner) else inner
-                NullabilityQualifier.NULLABLE -> inner.with(true)
-                else -> if (t is FlexType && inner !== plain) flexible(inner, inner.with(true)) else t
+                NullabilityQualifier.NOT_NULL -> if (q.definitelyNotNull) definite(inner) else within(t, inner)
+                NullabilityQualifier.NULLABLE -> within(t, inner.with(true))
+                else -> if (t is FlexType && inner !== plain) flexible(inner, within(t, inner).let { if (it is FlexType) it.upper else it }.with(true)) else t
             }
         }
         return visit(type)
@@ -339,12 +347,18 @@ class JavaClass(id: String, private val file: ClassFile, private val library: Li
         if (own !is FlexType) return inner
         val seen = subst(declared)
         return when {
-            declared is FlexType || seen is FlexType -> if (inner == plain) own else flexible(inner, inner.with(true))
-            seen.nullable -> inner.with(true)
+            declared is FlexType && !strict(declared) || seen is FlexType && !strict(seen) -> if (inner == plain) own else flexible(inner, within(own, inner).let { if (it is FlexType) it.upper else it }.with(true))
             declared is ParamType && declared.definite -> definite(inner)
-            else -> inner
+            else -> {
+                val open = within(own, inner.with(seen.nullable))
+                // A Kotlin declaration also says whether the collection is read-only.
+                if (open !is FlexType || declared !is ClassType) open else if ((open.upper as ClassType).symbol === declared.symbol) open.upper else open.lower
+            }
         }
     }
+
+    /** Whether only the mutability of the type is open. */
+    private fun strict(t: FlexType) = !t.upper.nullable || t.lower.nullable
 
     private fun elementOf(array: Type): Type {
         val type = array.classType!!
