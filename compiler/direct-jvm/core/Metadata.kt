@@ -82,6 +82,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
             }
             is FlexType -> {
                 val lower = type(t.lower)
+                if (t.lower == t.upper) return lower
                 val bound = type(t.upper)
                 lower.flexibleTypeCapabilitiesId = id(JvmProtoBufUtil.PLATFORM_TYPE_ID)
                 lower.setFlexibleUpperBound(bound)

@@ -31,15 +31,19 @@ check" tests the rule for `core`. The older compiler does not follow it.
 `DirectCompiler.compile` takes a classpath, a module name, sources and the
 opt-in markers that the module accepts, and returns the class files. It
 throws `Decline` with a reason when it does not support or cannot prove
-something. One such place declines the whole module. It supports only
-modules without Java sources, under the default language flags of Kotlin
-2.5. The steps are:
+something. One such place declines the whole module. It supports modules
+under the default language flags of Kotlin 2.5. Java files among the
+sources only tell their declarations, as with K2: the caller compiles
+them with `javac`. The steps are:
 
 1. `Syntax.kt` packs the parsed files into arrays, and `Shape.kt` declines
    syntax that the compiler does not know.
 2. `Library.kt`, `KotlinClasses.kt` and `JavaClasses.kt` load symbols from
    the classpath on first use. The JDK and the standard library stay
-   loaded between compilations.
+   loaded between compilations. `JavaSyntax.kt` reads the declarations
+   of Java sources and skips bodies. `JavaSources.kt` gives them the
+   shape of class files, so that `JavaClasses.kt` reads both alike, and
+   `JavaConstants.kt` computes constants and annotation arguments.
 3. `Source.kt` and `SourceClass.kt` declare the symbols of the module.
 4. `Bodies.kt`, `Calls.kt`, `Inference.kt` and `Flow.kt` resolve bodies
    into the typed tree of `Tree.kt`. `Checks.kt` looks for programs that
@@ -200,8 +204,8 @@ Each test ends in one of five states.
 
 * `PASS`: the compiler accepted every module and `box()` returned `OK`.
 * `DECLINED`: the compiler or the facade refused a module. The facade
-  refuses Java sources, scripts, multiplatform modules, code generation
-  flags and a specific JDK, because the compiler supports none of them.
+  refuses scripts, multiplatform modules, code generation flags and a
+  specific JDK, because the compiler supports none of them.
   It refuses a language flag too, unless Kotlin 2.5 has that default.
 * `SKIPPED`: the test is not for the JVM, upstream mutes it there, or it
   fails with K2 alone too.

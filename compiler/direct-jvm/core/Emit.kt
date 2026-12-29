@@ -368,9 +368,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             is If -> conditional(e, to)
             is Block -> scoped {
                 val saved = env
+                val t = inside
+                inside = null
                 env = Env(env, env.self, env.types)
                 val unit = isUnit(kotlin(e.type)) || e.body.isEmpty()
-                for ((i, s) in e.body.withIndex()) gen(s, if (i == e.body.lastIndex && !unit) to else NONE)
+                for ((i, s) in e.body.withIndex()) if (i == e.body.lastIndex && !unit) part(s, t, to) else gen(s, NONE)
                 env = saved
                 if (unit) coerce(NONE, to)
             }
@@ -378,19 +380,26 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
     }
 
-    /** Evaluates an argument for a parameter of the Kotlin type [t] whose JVM type is [phys]. */
-    fun arg(e: Expr, t: Type, phys: String) {
+    /**
+     * Evaluates an argument for a parameter of the Kotlin type [t] whose JVM
+     * type is [phys]. A null from Java gets through when the type admits it as
+     * it is [declared], before the call replaced its type parameters.
+     */
+    fun arg(e: Expr, t: Type, phys: String, declared: Type = t) {
         val wanted = kotlin(t)
+        val x = e.real
+        val strict = !isBare(phys) && !admitsNull(wanted) && wanted !is FlexType && (declared === t || !admitsNull(declared))
+        if (strict && (x is If && x.asked || x is Try && x.asked || x is Block && x.body.lastOrNull()?.real.let { it is If && it.asked || it is Try && it.asked }) && foreign(x)) { inside = t; return gen(e, phys) }
+        val checked = strict && kotlin(e.type) is FlexType
         if (!isPrimitive(phys) && isPrimitive(desc(wanted)) && boxedByJava(e.real)) return gen(e, phys)
         val own = if (isUnit(wanted)) UNIT else desc(wanted)
         if (!isPrimitive(phys) && (isPrimitive(own) || unboxedOf(own) != null || boxless(own).let { isMarked(it) && it != phys })) { gen(e, own); coerce(own, phys) }
         else gen(e, phys)
-        if (!isBare(phys) && !admitsNull(wanted) && wanted !is FlexType && kotlin(e.type) is FlexType) {
+        if (checked) {
             op(Opcodes.DUP)
-            val x = e.real
             val text = when (x) {
                 is Call -> x.fn.name + "(...)"
-                is GetProp -> x.prop.javaGetter?.let { it.name + "(...)" } ?: if (x.prop.getter != null) "<get-${x.prop.name}>(...)" else x.prop.name
+                is GetProp -> x.prop.javaGetter?.let { it.name + "(...)" } ?: if (x.prop.getter != null && !(x.prop.hasField && x.prop.closed && !x.prop.customGetter && x.prop.fieldOwner == cls.name)) "<get-${x.prop.name}>(...)" else x.prop.name
                 else -> null
             }
             if (text == null) intrinsics("checkNotNull", "($OBJECT)V") else {
@@ -399,6 +408,20 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             }
         }
     }
+
+    /** The type that the branches of the next expression have to have, see [If.asked]. */
+    private var inside: Type? = null
+
+    /** Whether Java gives the value or that of a branch. */
+    private fun foreign(e: Expr): Boolean = when (val x = e.real) {
+        is If -> x.asked && (foreign(x.then) || x.otherwise?.let(::foreign) == true)
+        is Try -> x.asked && (foreign(x.body) || x.catches.any { foreign(it.body) })
+        is Block -> x.body.lastOrNull()?.let(::foreign) == true
+        else -> kotlin(x.type) is FlexType
+    }
+
+    /** A branch of an expression of which the place around it asks for a value of the type [t]. */
+    private fun part(e: Expr, t: Type?, to: String) = if (t == null || to == NONE) gen(e, to) else arg(e, t, to)
 
     /** Whether a Java method gives an object for what the program takes for a primitive. It stays one until the code needs the primitive, and can be null. */
     private fun boxedByJava(e: Expr): Boolean = isPrimitive(desc(e.type)) && when (e) {
@@ -1009,7 +1032,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             fresh.slots[l] = Slot(alloc(d).also { store(d, it) }, d, false)
         }
         frame.receiver?.let { r -> keep(r) { d -> arg(e.receiver!!, e.receiverType ?: r.type, d) } }
-        for (i in e.order?.takeIf { it.isNotEmpty() } ?: params.indices.toList().toIntArray()) e.args[i]?.let { a -> keep(params[i]) { d -> arg(a, e.paramTypes.getOrNull(i) ?: params[i].type, d) } }
+        for (i in e.order?.takeIf { it.isNotEmpty() } ?: params.indices.toList().toIntArray()) e.args[i]?.let { a -> keep(params[i]) { d -> arg(a, e.paramTypes.getOrNull(i) ?: params[i].type, d, params[i].type) } }
         val here = env
         env = fresh
         for ((i, l) in params.withIndex()) if (e.args[i] == null) {
@@ -1048,7 +1071,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             val saved = IntArray(args.size) { -1 }
             for (i in order) {
                 val a = if (i < from) continue else args[i] ?: continue
-                arg(a, types[i], descs[i])
+                arg(a, types[i], descs[i], symbols[i].type)
                 saved[i] = alloc(descs[i])
                 store(descs[i], saved[i])
             }
@@ -1057,14 +1080,14 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         for (i in from until args.size) {
             val a = args[i]
-            if (a == null) omitted(symbols[i], null, types.getOrNull(i), descs[i]) else arg(a, types.getOrNull(i) ?: symbols[i].type, descs[i])
+            if (a == null) omitted(symbols[i], null, types.getOrNull(i), descs[i]) else arg(a, types.getOrNull(i) ?: symbols[i].type, descs[i], symbols[i].type)
             held.add(Held(descs[i]))
         }
         while (held.size > start) held.removeLast()
     }
 
     private fun omitted(p: Param, a: Expr?, type: Type?, desc: String) {
-        if (a != null) return arg(a, type ?: p.type, desc)
+        if (a != null) return arg(a, type ?: p.type, desc, p.type)
         if (p.vararg != null && !p.default) {
             int(0)
             newArray(raw(type?.let { desc(it) } ?: desc).substring(1))
@@ -1131,9 +1154,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         // Context arguments stand before the receiver. They are values at hand, so nothing can tell when they are read.
         val before = if (receiver != null) f.contexts else 0
-        for (i in 0 until before) { arg(args[i]!!, types[i], descs[i]); held.add(Held(descs[i])) }
+        for (i in 0 until before) { arg(args[i]!!, types[i], descs[i], f.params[i].type); held.add(Held(descs[i])) }
         if (receiver != null) { arg(receiver, receiverType ?: f.receiver!!, descs[before]); held.add(Held(descs[before])) }
         val own = if (receiver == null) descs else descs.take(before) + descs.drop(before + 1)
+        if (args.any { it != null && it.type is FlexType } && f.origin == Origin.SOURCE && f.owner != null && cls.asked(f)) decline("value of Java for a member that Java asks about any object")
         arguments(args, order, types, if (defaults) carried(own, 0, f) else own, f.params, before)
         while (held.size > start) held.removeLast()
         back(at)
@@ -1397,7 +1421,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             for ((i, x) in e.items.withIndex()) {
                 dup(OBJECT)
                 int(i)
-                hold(OBJECT) { hold(OBJECT) { hold("I") { arg(x, e.element, item) } } }
+                hold(OBJECT) { hold(OBJECT) { hold("I") { arg(x, e.element, item, e.taken) } } }
                 arrayStore(element)
             }
             return d
@@ -1417,7 +1441,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         special(builder, "<init>", "(I)V")
         for ((i, x) in e.items.withIndex()) {
             op(Opcodes.DUP)
-            hold(OBJECT) { hold(OBJECT) { if (e.spread[i]) gen(x, if (isMarked(d)) d else OBJECT) else arg(x, e.element, if (isPrimitive(element)) item else OBJECT) } }
+            hold(OBJECT) { hold(OBJECT) { if (e.spread[i]) gen(x, if (isMarked(d)) d else OBJECT) else arg(x, e.element, if (isPrimitive(element)) item else OBJECT, e.taken) } }
             virtual(builder, if (e.spread[i]) "addSpread" else "add", if (e.spread[i] || !isPrimitive(element)) "($OBJECT)V" else "($element)V")
         }
         if (isPrimitive(element)) { virtual(builder, "toArray", "()$d"); return d }
@@ -1544,7 +1568,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             val result = if (isUnit(t)) NONE else descOf(t, env.types)
             return polymorphic(call, result)
         }
-        if (boxed(own) == d) gen(e.value, d) else gen(e.value, OBJECT)
+        // The value of a generic call can be anything until the test.
+        if (boxed(own) == d && !(e.safe && own == d)) gen(e.value, d) else gen(e.value, OBJECT)
         if (e.safe) {
             val fine = Mark()
             op(Opcodes.DUP)
@@ -1643,6 +1668,12 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun concat(e: Expr): String {
         val parts = ArrayList<Expr>()
         flatten(e, parts)
+        if (e is Concat && e.parts.size == 1 && parts.size == 1 && Constants.value(parts[0]) == null && desc(parts[0].type).let { !isBare(it) && !isMarked(it) && unboxedOf(it) == null }) {
+            // Only Java has an object whose text is null, and this keeps the null.
+            gen(parts[0], OBJECT)
+            static("java/lang/String", "valueOf", "($OBJECT)Ljava/lang/String;")
+            return "Ljava/lang/String;"
+        }
         val text = StringBuilder()
         val recipe = StringBuilder()
         val constants = ArrayList<Any>()
@@ -1868,12 +1899,14 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun conditional(e: If, to: String) {
         val otherwise = Mark()
         val end = Mark()
+        val t = inside
+        inside = null
         branch(e.condition, otherwise, false)
         val value = if (e.otherwise == null) NONE else to
-        scoped { gen(e.then, value) }
+        scoped { part(e.then, t, value) }
         if (e.otherwise != null) mv.visitJumpInsn(Opcodes.GOTO, end)
         mv.visitLabel(otherwise)
-        e.otherwise?.let { scoped { gen(it, value) } }
+        e.otherwise?.let { scoped { part(it, t, value) } }
         mv.visitLabel(end)
         if (e.otherwise == null) coerce(NONE, to)
     }
@@ -2018,12 +2051,14 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val slot = if (to == NONE) -1 else alloc(to)
         val done = Mark()
         val scope = TryScope(e.finally, env)
+        val t = inside
+        inside = null
         val start = Mark()
         val bodyEnd = Mark()
         tries.add(scope)
         mv.visitLabel(start)
         op(Opcodes.NOP)
-        scoped { gen(e.body, to) }
+        scoped { part(e.body, t, to) }
         if (to != NONE) store(to, slot)
         mv.visitLabel(bodyEnd)
         val bodyGaps = scope.gaps.size
@@ -2048,7 +2083,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             env = Env(env, env.self, env.types)
             scoped {
                 define(c.local, "L$type;")
-                gen(c.body, to)
+                part(c.body, t, to)
                 if (to != NONE) store(to, slot)
             }
             env = outer
@@ -2253,7 +2288,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val descs = f.inputs.map { descOf(it.type, lambda.env.types) }
         val start = held.size
         for (i in descs.indices) {
-            arg(e.args[i]!!, e.paramTypes.getOrNull(i) ?: e.fn.params[i].type, descs[i])
+            arg(e.args[i]!!, e.paramTypes.getOrNull(i) ?: e.fn.params[i].type, descs[i], e.fn.params[i].type)
             held.add(Held(descs[i]))
         }
         while (held.size > start) held.removeLast()
@@ -2301,13 +2336,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         // Only reified arguments are substituted. The rest of the body is erased as in its own method.
         val reified = f.typeParams.indices.filter { f.typeParams[it].reified }
-        val types = Subst.of(reified.map { f.typeParams[it] }, reified.map { kotlin(e.typeArgs[it]) })
+        val types = Subst.of(reified.map { f.typeParams[it] }, reified.map { kotlin(settled(e.typeArgs[it]).let { t -> if (t is FlexType && t.lower is ParamType) t.lower else t }) })
         val inner = Env(null, self, types)
         inner.only = f.typeParams.singleOrNull()?.let { it to told(e.typeArgs[0]) } ?: NO_PARAMETER
         inner.vague = env.vague || reified.any { hidesElements(e.typeArgs[it]) }
-        fun place(l: Local, a: Expr, t: Type) {
+        fun place(l: Local, a: Expr, t: Type, declared: Type = t) {
             val d = descOf(l.type, types)
-            arg(a, t, d)
+            arg(a, t, d, declared)
             val slot = alloc(d)
             store(d, slot)
             inner.slots[l] = Slot(slot, d, false)
@@ -2329,10 +2364,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             }
             if (plan.inlined[i]) {
                 if (a is LambdaExpr) { inner.lambdas[l] = InlineLambda(a, saved); continue }
-                env.lambda((a as GetLocal).local)?.let { inner.lambdas[l] = it; return@let } ?: place(l, a, e.paramTypes[i])
+                env.lambda((a as GetLocal).local)?.let { inner.lambdas[l] = it; return@let } ?: place(l, a, e.paramTypes[i], f.params[i].type)
                 continue
             }
-            place(l, a, e.paramTypes[i])
+            place(l, a, e.paramTypes[i], f.params[i].type)
         }
         env = inner
         for ((i, l) in frame.params.withIndex()) if (l !in inner.slots && l !in inner.lambdas) {
@@ -2406,13 +2441,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             }
             if (a is GetLocal && a.local.inlineable) handed.add(offsets[i])
             val t = types[i]
-            if (t == null) gen(a, descs[i]) else arg(a, t, descs[i])
+            if (t == null) gen(a, descs[i]) else arg(a, t, descs[i], symbols.getOrNull(i - shift)?.type ?: t)
             store(descs[i], base + offsets[i])
         }
         if (order != null) for (i in arguments.indices) if (i !in order) {
             val a = arguments[i] ?: continue
             val t = types[i]
-            if (t == null) gen(a, descs[i]) else arg(a, t, descs[i])
+            if (t == null) gen(a, descs[i]) else arg(a, t, descs[i], symbols.getOrNull(i - shift)?.type ?: t)
             store(descs[i], base + offsets[i])
         }
         for (i in arguments.indices) if (arguments[i] == null) {
@@ -2685,7 +2720,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 gen(e.dispatch, d)
                 hold(d) {
                     gen(e.args[0]!!, "I")
-                    hold("I") { arg(e.args[1]!!, e.paramTypes.getOrNull(1) ?: e.fn.params[1].type, element) }
+                    hold("I") { arg(e.args[1]!!, e.paramTypes.getOrNull(1) ?: e.fn.params[1].type, element, e.fn.params[1].type) }
                 }
                 arrayStore(element)
                 return NONE

@@ -146,6 +146,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 t
             }
         }
+        is FlexType -> t.map { denoted(it) }
         else -> t
     }
 
@@ -153,7 +154,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     fun inferredType(e: Expr): Type {
         val t = infer.approximate(infer.zonk(e.type), true)
         if (t is LitType) return t.default()
-        return t
+        // The promise of a Java annotation is about the value, which is checked on its way into the declaration.
+        return if (t is FlexType && t.lower === t.upper) t.lower else t
     }
 
     /** Whether the statement is the last of a lambda, directly or in a branch. */
@@ -1131,8 +1133,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         is ThisRef -> e.owner
         is GetProp -> {
             val p = e.prop
-            val fixed = !p.isVar && !p.customGetter && !p.delegated && p.receiver == null && p.closed && p.origin == Origin.SOURCE
-            if (!fixed || p.owner?.let { it is SourceClass } == false) null
+            val fixed = !p.isVar && !p.customGetter && !p.delegated && p.receiver == null && (p.closed && p.origin == Origin.SOURCE || p.origin == Origin.JAVA && p.javaGetter == null)
+            if (!fixed || p.owner?.let { it is SourceClass || it is JavaClass && it.fromSource } == false) null
             else if (e.dispatch == null) PropKey(null, p) else key(e.dispatch)?.takeIf { it !is Local || it.raced.isEmpty() }?.let { PropKey(it, p) }
         }
         is ObjectRef -> e.symbol
@@ -1147,6 +1149,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val facts = flow.facts[key ?: return declared] ?: return declared
         var t = declared
         for (learned in facts) {
+            // A value of Java that is null has the type that says so.
+            if (t is FlexType && learned == t.upper) { t = learned; continue }
             val fact = if (admitsNull(t) || learned == Builtins.any) learned else definite(learned)
             t = when {
                 fact == Builtins.any -> definite(t)
@@ -1252,7 +1256,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             }
             is SelfStep -> selectOrNull(valueOf(step), name, forWrite)?.let { return it }
             is StaticStep -> {
-                step.owner.staticProperties(name).firstOrNull { canSee(it, null) }?.let { return readProperty(it, null, null, null) }
+                staticProperties(step.owner, name).firstOrNull()?.let { return readProperty(it, null, null, null) }
                 step.owner.nested(name)?.let { return Qualifier(target(it), null) }
             }
             is FileStep -> {
@@ -1300,7 +1304,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val nested = c.nested(name)
         // A nested object named `entries` hides the list of entries.
         if (nested != null && name == "entries") return Qualifier(target(nested), null)
-        for (up in c.ancestry.keys) up.staticProperties(name).firstOrNull { canSee(it, null) }?.let { return readProperty(it, null, null, null) }
+        staticProperties(c, name).firstOrNull()?.let { return readProperty(it, null, null, null) }
         if (nested != null) return Qualifier(target(nested), null)
         c.companion?.let { k -> if (privateTo(k)) decline("invisible companion"); selectOrNull(ObjectRef(k), name, forWrite)?.let { return it } }
         decline("unresolved reference: $name")
@@ -1366,19 +1370,36 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return Equals(GetField(p, receiver.bound, p.type.with(true)), Const(null, Builtins.nothingOrNull), false, true)
     }
 
+    /** Whether a class of Java was the first to declare the getter [name]. */
+    private fun fromJava(c: ClassSymbol, name: String): Boolean {
+        val declaring = c.ancestry.keys.filter { a -> a.functions(name).any { it.params.isEmpty() && it.receiver == null } }
+        return declaring.all { it.origin == Origin.JAVA } || declaring.any { a -> a.origin == Origin.JAVA && declaring.none { it !== a && a.ancestry.containsKey(it) } }
+    }
+
+    /** A property of the class that hides the field of Java from other code. */
+    private fun shadowed(p: PropertySymbol, dispatch: Expr?) {
+        if (p.origin != Origin.JAVA || p.isStatic || p.javaGetter != null || dispatch == null || !p.hasField) return
+        for (t in memberTypes(infer.zonk(dispatch.type))) if (t.symbol.origin != Origin.JAVA) {
+            if (t.symbol.companion?.allProperties(p.name)?.isNotEmpty() == true || t.symbol.ancestry.keys.any { it.origin != Origin.JAVA && it.properties(p.name).isNotEmpty() }) decline("Java field shadowed by a property")
+        }
+    }
+
     /** `x.name` for a Java method `getName`. */
     private fun synthetic(receiver: Expr, name: String): Expr? {
         val t = infer.zonk(receiver.type)
-        if (admitsNull(t) && t !is FlexType || name.isEmpty()) return null
+        if (mayBeNull(t) || name.isEmpty() || !Character.isJavaIdentifierStart(name[0])) return null
         val capital = name.replaceFirstChar { it.uppercaseChar() }
-        for (getterName in if (name.startsWith("is") && name.length > 2 && !name[2].isLowerCase()) listOf(name, "get$capital") else listOf("get$capital")) {
+        // A getter comes before the component of a record.
+        val component = memberTypes(t).any { m -> m.symbol.ancestry.keys.any { it is JavaClass && name in it.components } } && members(t, "get$capital") { c, n -> c.allFunctions(n) }.none { (f) -> f.params.isEmpty() }
+        for (getterName in if (component) listOf(name) else if (name.startsWith("is") && name.length > 2 && !name[2].isLowerCase()) listOf(name, "get$capital") else listOf("get$capital")) {
             val getter = members(t, getterName) { c, n -> c.allFunctions(n) }.firstOrNull { (f, _) ->
                 f.origin == Origin.JAVA && f.params.isEmpty() && f.typeParams.isEmpty() && !f.isStatic && f.result != Builtins.unit && canSee(f, receiver)
             } ?: continue
-            if (name[0].isUpperCase()) continue
+            if (name[0].isUpperCase() && !component) continue
+            if (!fromJava(getter.second.symbol, getterName)) continue
             val type = infer.approximate(substOf(getter.second)(getter.first.result), true)
-            if (getterName == name && type.classType?.symbol !== Builtins.boolean.symbol) continue
-            val setterName = "set" + if (getterName == name) name.drop(2) else capital
+            if (getterName == name && !component && type.classType?.symbol !== Builtins.boolean.symbol) continue
+            val setterName = if (component) "" else "set" + if (getterName == name) name.drop(2) else capital
             val setter = members(t, setterName) { c, n -> c.allFunctions(n) }.firstOrNull { (f, _) ->
                 f.origin == Origin.JAVA && f.params.size == 1 && !f.isStatic && canSee(f, receiver) && f.params[0].type.classType?.symbol === getter.first.result.classType?.symbol
             }
@@ -1415,6 +1436,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     override fun readProperty(p: PropertySymbol, owner: ClassType?, dispatch: Expr?, receiver: Expr?): Expr {
         checkUse(p)
         checkAccessor(p, setter = false)
+        shadowed(p, dispatch)
         existing(dispatch)
         reached(p, dispatch, receiver)
         if (reach() > 0) copied(p)
@@ -1716,7 +1738,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val b = if (otherwise) branch(ast.first(other), expected, asValue, dependent) else null
         flow = afterA.join(flow)
         val type = if (!asValue) (if (flow.dead) Builtins.nothing else Builtins.unit) else joined(listOf(a, b!!), expected)
-        val e = If(condition, a, b, type)
+        val e = If(condition, a, b, type).also { it.asked = expected != null && !expected.mentionsVar() }
         return if (statement || otherwise || flow.dead) e else Block(listOf(e), Builtins.unit)
     }
 
@@ -1755,8 +1777,16 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         } else {
             val first = ast.first(n)
             if (first >= 0 && ast.kind(first) != WHEN_ENTRY) {
-                val value = full(first, null)
+                var value = full(first, null)
+                // K2 compares the hash of a string that Java promises, and so finds a null at once.
+                if (value.type.let { it is FlexType && !admitsNull(it) && it.lower == Builtins.string }) {
+                    val conditions = ast.children(n, WHEN_ENTRY).filter { !ast.has(it, KW_ELSE) }.flatMap { ast.children(it, WHEN_CONDITION_WITH_EXPRESSION) + ast.children(it, WHEN_CONDITION_IS_PATTERN) + ast.children(it, WHEN_CONDITION_IN_RANGE) }
+                    if (conditions.any { ast.kind(it) != WHEN_CONDITION_WITH_EXPRESSION || ast.kind(ast.last(it)) != STRING_TEMPLATE || ast.children(ast.last(it), LONG_STRING_TEMPLATE_ENTRY).isNotEmpty() || ast.children(ast.last(it), SHORT_STRING_TEMPLATE_ENTRY).isNotEmpty() }) decline("when over a string of Java")
+                    if (conditions.isNotEmpty()) value = NotNull(value, Builtins.string)
+                }
                 subject = temp(value, out)
+                // Nothing checks a value that Java promises before a condition looks at it.
+                (subject as? GetLocal)?.let { if (it !== value && value.type is FlexType) { it.local.type = value.type; it.type = value.type } }
                 (subject as? GetLocal)?.let { if (it !== value) implies(it.local, value, true) }
             }
         }
@@ -1824,7 +1854,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         var result: Expr? = if (hasElse) null else if (exhaustive) NoMatch(subject?.let { if (it is GetLocal) GetLocal(it.local, it.type) else it }) else null
         for (i in entries.indices.reversed()) {
             val c = conditions[i]
-            result = if (c == null) bodies[i] else If(c, bodies[i], result, type).also { it.line = ast.line(ast.start(entries[i])) }
+            result = if (c == null) bodies[i] else If(c, bodies[i], result, type).also {
+                it.line = ast.line(ast.start(entries[i]))
+                it.asked = expected != null && !expected.mentionsVar()
+            }
         }
         if (result is If) result.type = type
         return result ?: Block(emptyList(), Builtins.unit)
@@ -1885,11 +1918,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 }
             }
         }
-        if (admitsNull(t) && null !in values && t !is FlexType) return false
+        if (admitsNull(t) && null !in values && (t !is FlexType || mayBeNull(t))) return false
         fun covers(c: ClassSymbol): Boolean = when {
             c.ancestry.keys.any { it in types } -> true
             c.kind == ClassKind.ENUM && c.entries.isNotEmpty() -> c.entries.all { it in values }
-            c.modality == Modality.SEALED -> c.sealedInheritors!!.let { it.isNotEmpty() && it.all(::covers) }
+            c.modality == Modality.SEALED -> c.sealedInheritors?.let { it.isNotEmpty() && it.all(::covers) } == true
             c === Builtins.boolean.symbol -> true in values && false in values
             else -> false
         }
@@ -1948,7 +1981,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (last >= 0 && out.touched.any { it is Local && !it.isVar && it !in before.touched }) decline("value assigned in try")
         flow = out
         val type = if (asValue) joined(listOf(body) + catches.map { it.body }, expected) else if (flow.dead) Builtins.nothing else Builtins.unit
-        return Try(body, catches, finally, type)
+        return Try(body, catches, finally, type).also { it.asked = expected != null && !expected.mentionsVar() }
     }
 
     // ---- selection and calls ----
@@ -2072,9 +2105,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             yield(module.properties(q.pack, name).filter { it.receiver == null && file.sees(it) }.flatMap { invokeOn(readProperty(it, null, null, null), null) })
             return@sequence
         }
-        for (up in c.ancestry.keys) yield(up.staticFunctions(name).filter { canSee(it, null) }.map { Candidate(it, null, null, null) })
+        yield(staticFunctions(c, name).map { Candidate(it, null, null, null) })
         c.nested(name)?.let { if (!it.inner) yield(constructors(it.also { k -> if (!module.visible(k, scope, file)) decline("invisible class") })) }
-        for (up in c.ancestry.keys) for (p in up.staticProperties(name)) yield(invokeOn(readProperty(p, null, null, null), null))
+        for (p in staticProperties(c, name)) yield(invokeOn(readProperty(p, null, null, null), null))
         val self = if (c.isObject) c else c.companion
         if (self != null && privateTo(self)) decline("invisible companion")
         if (self != null) yieldAll(levels(name, ObjectRef(self)))
@@ -2104,12 +2137,37 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return finish(applied, args, expected, dependent, vars, lambdas, types)
     }
 
+    /** Java can write to the collection that it gets, so the elements have to fit, unless it gets one that is read-only anyway. */
+    private fun checkWrites(given: Type, wanted: Type) {
+        if (wanted !is FlexType) return
+        val lower = infer.approximate(wanted.lower, true) as? ClassType ?: return
+        val upper = wanted.upper as? ClassType ?: return
+        if (lower.args.isEmpty() || lower.symbol === upper.symbol || isRaw(wanted)) return
+        fun open(t: Type): Type = when (t) {
+            is ClassType -> ClassType(t.symbol, t.args.map { if (it.variance == Variance.OUT) Arg(Variance.INV, it.type) else if (it.variance == Variance.STAR) Arg(Variance.INV, Builtins.anyOrNull) else it }, t.nullable, t.ext, contexts = t.contexts)
+            is FlexType -> open(t.lower)
+            is InterType -> InterType(t.parts.map { open(it) })
+            else -> t
+        }
+        val t = infer.approximate(given, true).let { if (it is FlexType) it.lower else it }
+        if (memberTypesOf(t).none { it.symbol.ancestry.containsKey(lower.symbol) }) return
+        if (!infer.check { infer.sub(open(t), lower.with(true)) }) decline("elements that Java could replace")
+    }
+
+    /** Whether Java names a generic class without arguments. */
+    private fun isRaw(t: Type): Boolean {
+        val lower = (t as? FlexType)?.lower as? ClassType ?: return false
+        val upper = t.upper as? ClassType ?: return false
+        return upper.args.isNotEmpty() && upper.args.all { it.variance == Variance.STAR } && lower.args.none { it.variance == Variance.STAR }
+    }
+
     /** Builds the tree of a chosen call, then completes it unless the call around it will. */
     private fun finish(a: Applied, args: List<CallArg>, expected: Type?, dependent: Boolean, vars: Int, lambdas: Int, types: List<Type>?): Expr {
         val fn = a.candidate.fn
         if (a.candidate.viaSuper && fn.modality == Modality.ABSTRACT && !hasJavaBody((a.candidate.dispatch!!.type as ClassType).symbol, fn)) decline("abstract super member")
         if (expected != null && expected === casting && !learnsFromCast(fn)) return finish(a, args, null, dependent, vars, lambdas, types)
         checkUse(fn)
+        if (fn.origin == Origin.JAVA && fn.typeParams.isNotEmpty() && a.candidate.dispatch?.let { isRaw(infer.zonk(it.type)) } == true) decline("generic method of a raw type")
         existing(a.candidate.dispatch)
         existing(a.candidate.receiver)
         reached(fn, a.candidate.dispatch, a.candidate.receiver)
@@ -2150,7 +2208,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 val once = inPlace(fn, slot)
                 if (once == 2) onceNodes.add(e.node)
                 postponed.add(Postponed(e, wanted, scope, flow, inlined && !p.crossinline, once > 0, a))
-            } else if (!infer.check { infer.takes(wanted, e.type) }) {
+            } else if (fn.origin == Origin.JAVA && (p.vararg == null || !arg.spreads(p)) && infer.check { infer.takes(wanted, e.type) }) later { checkWrites(infer.zonk(e.type), infer.zonk(wanted)) }
+            else if (!infer.check { infer.takes(wanted, e.type) }) {
                 val suspended = suspended(e, wanted, if (p.vararg != null && !arg.spreads(p)) p.vararg else p.type)
                 if (suspended != null) {
                     arg.expr = SuspendWrap(e, suspended, frame.conversions++)
@@ -2167,7 +2226,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         for ((slot, items) in varargs) {
             val p = fn.params[slot]
             val element = a.subst(p.vararg!!)
-            values[slot] = ArrayOf(element, items.map { it.expr }, BooleanArray(items.size) { items[it].spreads(p) }, a.paramTypes[slot])
+            for (i in items) if (i.spreads(p) && i.expr !is Deferred) later { if (mayBeNull(infer.zonk(i.expr.type))) decline("spread of null") }
+            values[slot] = ArrayOf(element, items.map { it.expr }, BooleanArray(items.size) { items[it].spreads(p) }, a.paramTypes[slot]).also { it.taken = p.vararg }
         }
         val inOrder = written.indices.all { it == 0 || written[it] > written[it - 1] }
         val order = if (inOrder) null else (a.contexts.indices + written).toIntArray()
@@ -2417,7 +2477,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val e = nullSafeEquality(a, b, negated)?.takeIf { !identity } ?: Equals(a, b, identity, negated)
         var same = flow
         var different = flow
-        if (isNull(b)) different = nonNull(a, different) else if (isNull(a)) different = nonNull(b, different)
+        fun none(e: Expr, f: Flow): Flow = (infer.zonk(e.type) as? FlexType)?.upper?.takeIf { admitsNull(it) }?.let { f.learn(key(e), it) } ?: f
+        if (isNull(b)) { different = nonNull(a, different); same = none(a, same) } else if (isNull(a)) { different = nonNull(b, different); same = none(b, same) }
         else {
             if (!admitsNull(q)) same = nonNull(a, same)
             if (!admitsNull(p)) same = nonNull(b, same)
@@ -2692,7 +2753,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     /** The value of a lambda is its last expression. When Unit is wanted the last expression is a statement. */
     private fun lambdaBody(block: Int, f: Frame, result: Type?): Expr {
-        val wanted = result?.let { infer.zonk(it) }
+        fun unit(t: Type) = t is FlexType && t.lower == Builtins.unit
+        val wanted = result?.let { infer.zonk(it) }?.let { if (unit(it)) Builtins.unit else it }
+        val loose = wanted is VarType && wanted.v.let { it.equals + it.lowers + it.uppers }.any { infer.zonk(it).let { t -> unit(t) || t.isClass("kotlin/Unit") && t.nullable } }
         if (block < 0 || ast.first(block) < 0) {
             if (wanted != null && !infer.sub(Builtins.unit, wanted)) decline("type mismatch")
             f.returned.add(Builtins.unit)
@@ -2708,6 +2771,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             f.returned.add(Builtins.unit)
             return e
         }
+        if (loose && e.type != Builtins.unit) decline("lambda for the Unit of a Java type")
         if (wanted != null) { if (!infer.sub(e.type, wanted)) decline("type mismatch") }
         f.returned.add(e.type)
         val body = (e as Block).body
@@ -2954,7 +3018,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun namedStatic(c: ClassSymbol, name: String): List<Named> =
-        (c.staticFunctions(name) + c.staticProperties(name)).filter { canSee(it, null) }.map { Named(it, null, null, null) } + created(c.nested(name)?.takeIf { !it.inner })
+        (staticFunctions(c, name) + staticProperties(c, name)).map { Named(it, null, null, null, if (c.origin == Origin.JAVA) c else null) } + created(c.nested(name)?.takeIf { !it.inner })
 
     /** A function imported from an object is bound to the object. */
     private fun topLevel(s: CallableSymbol): Named = s.owner?.takeIf { it.isObject }.let { o -> Named(s, o?.plain(false), o?.let { objectRef(it) }, null) }
@@ -2997,11 +3061,13 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (sam != null && infer.check { infer.sub(t, sam) }) decline("property reference as a functional interface")
             return null
         }
+        shadowed(p, r.bound)
         return PropertyRef(p, r.bound, t).also { it.owner = r.view; it.holder = r.holder }
     }
 
     private fun functionReference(f: FunctionSymbol, r: Named, subst: Subst, typeArgs: List<Type>, wanted: Type?): Expr? {
         if (f.contexts > 0) decline("reference to a function with context parameters")
+        if (f.origin == Origin.BUILTIN && listOfNotNull(r.view, r.self, r.bound?.type).any { t -> memberTypesOf(infer.zonk(t)).any { javaMethod(it.symbol, f) != null } }) decline("reference to a Java method for a builtin member")
         if (f.intrinsic != null && f.origin != Origin.SOURCE && f.owner == null) decline("reference to an intrinsic")
         if (f.isConstructor && f.owner!!.modality.let { it == Modality.ABSTRACT || it == Modality.SEALED }) decline("instance of an abstract class")
         val self = listOfNotNull(r.self)

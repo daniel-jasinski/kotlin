@@ -471,6 +471,8 @@ class ModuleBodies(private val module: Module) : BodyInference {
             val type = module.typeOf(c.file, ast.child(entry, TYPE_REFERENCE), c.header) as ClassType
             if (!type.symbol.isInterface) decline("delegation to a class")
             val e = r.convertOrDecline(r.full(ast.last(entry), type), type)
+            for (k in type.symbol.ancestry.keys) for (n in k.memberNames) for (f in k.functions(n)) if (f.owner !== Builtins.any.symbol)
+                for (v in r.memberTypes(r.inferredType(e))) if (v.symbol.allFunctions(n).any { g -> g.symbol.origin == Origin.JAVA && g.symbol.params.size == f.params.size && g.symbol.typeParams.size != f.typeParams.size }) decline("delegate with another generic signature")
             if (c.data && type.symbol.ancestry.keys.any { it !== Builtins.any.symbol && it.isInterface && it.memberNames.any { n -> n == "equals" || n == "hashCode" || n == "toString" } }) decline("data class with a delegate for a generated member")
             val same = (e.real as? GetLocal)?.local?.let { l -> c.allDeclaredProperties.find { it.param != null && it.param!!.local === l && it.hasField && !it.isVar } }
             if (same != null) { c.delegates.add(type to same); continue }

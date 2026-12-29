@@ -324,7 +324,9 @@ internal fun ClassGen.mutators(c: SourceClass): List<String> {
     for (id in chosen) for (f in mutating(id)) {
         val copy = stub(c, id, f)
         if (!present.add(copy.name + copy.desc())) continue
-        val own = c.allFunctions(f.name).filter { has(c, it, copy) }
+        val named = c.allFunctions(f.name)
+        if (named.any { it.symbol.visibility == Visibility.INTERNAL && it.symbol.params.size == copy.params.size }) decline("internal member with the name of one of a Java collection")
+        val own = named.filter { has(c, it, copy) }
         if (own.isNotEmpty()) {
             if (superclass(c).let { k -> k == null || readOnlyViews(k).isEmpty() || own.none { it.symbol.owner!! in k.ancestry } }) needed.add((if (f.name == "removeAt") "remove" else copy.jvmName) + raw(f.desc()))
             continue
@@ -546,7 +548,7 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
         val java = special.method
         var k = parent
         while (k != null) {
-            if (k.origin == Origin.KOTLIN) for (m in gen.module.classFile(k.jvmName)?.methods.orEmpty()) if (m.name == java.name && m.access and FINAL != 0) result.add(m.name + m.desc)
+            if (k.origin != Origin.SOURCE) for (m in gen.module.classFile(k.jvmName)?.methods.orEmpty()) if (m.name == java.name && m.access and FINAL != 0) result.add(m.name + m.desc)
             if (k is SourceClass && k.ancestry.containsKey(java.symbol.owner!!)) {
                 val there = members(k, s.name).firstOrNull { m -> m.symbol::class == s::class && (m.symbol !is FunctionSymbol || m.symbol.params.size == (s as FunctionSymbol).params.size) && reaches(m, java.symbol, k) }
                 if (there != null) {
@@ -577,6 +579,9 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
                 if (k.delegates.any { (t, _) -> t.symbol.ancestry.containsKey(s.owner!!) }) return methods(copyInto(k, s, k.ancestry.getValue(s.owner!!))).first { it.setter == m.setter }.let { it.name to it.desc }
             } else {
                 val file = gen.module.classFile(k.jvmName)
+                // A method of Java can have a narrower result. Its bridge would lead back here.
+                for ((n, d) in listOf(special.method.name to raw(special.method.desc), m.name to raw(m.desc))) if (k.origin == Origin.JAVA)
+                    file?.methods?.find { it.name == n && it.access and (STATIC or BRIDGE) == 0 && it.desc != d && it.desc.substringBefore(')') == d.substringBefore(')') }?.let { return if (it.access and ABSTRACT != 0) null else n to it.desc }
                 for ((n, d) in listOf(special.method.name to special.method.desc, m.name to m.desc)) file?.method(n, raw(d))?.let { return if (it.access and ABSTRACT != 0) null else n to d }
             }
             k = superclass(k)

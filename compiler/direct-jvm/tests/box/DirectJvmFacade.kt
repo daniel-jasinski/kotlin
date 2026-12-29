@@ -9,6 +9,7 @@ import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.storage.LockBasedStorageManager
 import org.jetbrains.kotlin.test.backend.codegenSuppressionChecker
+import org.jetbrains.kotlin.test.java.JavaCompilerFacade
 import org.jetbrains.kotlin.test.model.AbstractTestFacade
 import org.jetbrains.kotlin.test.model.ArtifactKinds
 import org.jetbrains.kotlin.test.model.BinaryArtifacts
@@ -49,7 +50,8 @@ class DirectRun {
  * Compiles a test module from source to class files with the direct compiler,
  * in place of the four K2 steps. The result is an ordinary
  * [JvmClassFileArtifact], so the framework's JVM handlers and its handling of
- * dependencies between test modules work unchanged.
+ * dependencies between test modules work unchanged. The Java sources of the
+ * module are compiled against it afterwards, as upstream does it.
  */
 class DirectJvmFacade(private val testServices: TestServices, private val share: Share) : AbstractTestFacade<ResultingArtifact.Source, BinaryArtifacts.Jvm>() {
     override val inputKind: TestArtifactKind<ResultingArtifact.Source> get() = SourcesKind
@@ -76,6 +78,7 @@ class DirectJvmFacade(private val testServices: TestServices, private val share:
         )
         // The only public way to put finished bytes into a ClassFileFactory. The name describes its first use.
         for ((path, bytes) in output) state.factory.addSerializedBuiltinsPackageMetadata(path, bytes)
+        JavaCompilerFacade(testServices).compileJavaFiles(module, input.configuration, state.factory)
         return JvmClassFileArtifact(state.factory, facadeInfos(input.kotlinFiles, output.keys))
     }
 

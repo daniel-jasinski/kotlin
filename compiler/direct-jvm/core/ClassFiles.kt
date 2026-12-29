@@ -11,11 +11,15 @@ import org.jetbrains.org.objectweb.asm.ClassVisitor
 import org.jetbrains.org.objectweb.asm.FieldVisitor
 import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
+import org.jetbrains.org.objectweb.asm.RecordComponentVisitor
+import org.jetbrains.org.objectweb.asm.TypePath
+import org.jetbrains.org.objectweb.asm.TypeReference
 
 /** The class files a compilation can see: jars and directories after those of [parent], or after the running JDK. */
 class ClassPath(entries: List<Path>, private val parent: ClassPath? = null) {
     private abstract class Entry {
         abstract fun read(name: String): ByteArray?
+        abstract fun has(name: String): Boolean
         abstract val packages: Set<String>
         abstract val resources: List<String>
     }
@@ -38,6 +42,8 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null) {
             val entry = zip.getEntry(name) ?: return null
             return zip.getInputStream(entry).use { it.readAllBytes() }
         }
+
+        override fun has(name: String): Boolean = name.substringBeforeLast('/', "") in packages && zip.getEntry(name) != null
     }
 
     private class Dir(private val root: Path) : Entry() {
@@ -50,6 +56,7 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null) {
         override val packages = files.filter { it.endsWith(".class") }.mapTo(HashSet()) { it.substringBeforeLast('/', "") }
         override val resources = files.filter { it.endsWith(".kotlin_module") }
         override fun read(name: String): ByteArray? = if (name in files) Files.readAllBytes(root.resolve(name)) else null
+        override fun has(name: String): Boolean = name in files
     }
 
     private object Jdk : Entry() {
@@ -68,13 +75,9 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null) {
 
         override val packages: Set<String> get() = modules.keys
         override val resources: List<String> get() = emptyList()
-        override fun read(name: String): ByteArray? {
-            for (module in modules[name.substringBeforeLast('/', "")] ?: return null) {
-                val file = module.resolve(name)
-                if (Files.exists(file)) return Files.readAllBytes(file)
-            }
-            return null
-        }
+        override fun read(name: String): ByteArray? = find(name)?.let(Files::readAllBytes)
+        override fun has(name: String): Boolean = find(name) != null
+        private fun find(name: String): Path? = modules[name.substringBeforeLast('/', "")]?.map { it.resolve(name) }?.find { Files.exists(it) }
     }
 
     private val entries: List<Entry> = entries.map { if (Files.isDirectory(it)) Dir(it) else Jar(it) } + if (parent == null) listOf(Jdk) else emptyList()
@@ -87,6 +90,7 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null) {
     }
 
     fun hasPackage(name: String): Boolean = name in packages || parent != null && parent.hasPackage(name)
+    fun has(name: String): Boolean = parent != null && parent.has(name) || entries.any { it.has(name) }
     fun read(name: String): ByteArray? = parent?.read(name) ?: entries.firstNotNullOfOrNull { it.read(name) }
 
     /** The files of this layer alone. */
@@ -99,42 +103,81 @@ class ClassFileMethod(val access: Int, val name: String, val desc: String, val s
     val paramAnnotations = HashMap<Int, ArrayList<AnnotationData>>(0)
     var names: List<String>? = null
     var hasDefault = false
+    var typeNotes: List<TypeNote> = emptyList()
 }
 
-class ClassFileField(val access: Int, val name: String, val desc: String, val signature: String?, val value: Any?) {
+open class ClassFileField(val access: Int, val name: String, val desc: String, val signature: String?, open val value: Any?) {
     val annotations = ArrayList<AnnotationData>(0)
+    var typeNotes: List<TypeNote> = emptyList()
 }
 
-class AnnotationData(val desc: String, val visible: Boolean = true) {
+/**
+ * An annotation inside the type of a parameter, or of the result or field
+ * when [index] is negative. The [path] leads to the place as in a class file:
+ * `[` for an element, `*` for a bound and `1;` for an argument.
+ */
+class TypeNote(val index: Int, val path: String, val note: AnnotationData)
+
+open class AnnotationData(val desc: String, val visible: Boolean = true) {
     /** The arguments. An enum entry is there by its name, and the class of it is in [enums]. */
-    val values = LinkedHashMap<String, Any?>(2)
+    open val values: Map<String, Any?> get() = read
+    internal val read = LinkedHashMap<String, Any?>(2)
     val enums = HashMap<String, String>(0)
 
     /** The JVM name of the annotation class. */
     val name: String get() = desc.substring(1, desc.length - 1)
 }
 
+/** What a class file says about its class, or would say about one in a Java source. */
+interface ClassInfo {
+    val access: Int
+    val name: String
+    val signature: String?
+    val superName: String?
+    val interfaces: List<String>
+    val outerName: String?
+    val isLocal: Boolean
+    val permitted: List<String>?
+    val methods: List<ClassFileMethod>
+    val fields: List<ClassFileField>
+    val annotations: List<AnnotationData>
+    val nested: List<String>
+
+    /** The names of the components, for a record. */
+    val components: List<String>?
+}
+
+internal fun ClassInfo.method(name: String, desc: String): ClassFileMethod? = methods.find { it.name == name && it.desc == desc }
+
+/** The [TypeNote.index] of what stands on a type parameter. */
+internal const val BOUNDS = -2
+
+private const val ON_TYPE_PARAMETER = 0x01
+private const val ON_BOUND = 0x12
+private const val ON_RESULT = 0x14
+private const val ON_PARAMETER = 0x16
+
 /** A class file without its code. */
-class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION) {
-    var access = 0
-    var name = ""
-    var signature: String? = null
-    var superName: String? = null
-    var interfaces: List<String> = emptyList()
-    var outerName: String? = null
-    var isLocal = false
-    val methods = ArrayList<ClassFileMethod>()
-    val fields = ArrayList<ClassFileField>()
-    val annotations = ArrayList<AnnotationData>()
-    val nested = ArrayList<String>()
-    var permitted: ArrayList<String>? = null
+class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION), ClassInfo {
+    override var access = 0
+    override var name = ""
+    override var signature: String? = null
+    override var superName: String? = null
+    override var interfaces: List<String> = emptyList()
+    override var outerName: String? = null
+    override var isLocal = false
+    override var permitted: ArrayList<String>? = null
+    override val methods = ArrayList<ClassFileMethod>()
+    override val fields = ArrayList<ClassFileField>()
+    override val annotations = ArrayList<AnnotationData>()
+    override val nested = ArrayList<String>()
+    override var components: ArrayList<String>? = null
 
     init {
         ClassReader(bytes).accept(this, ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
     }
 
     val metadata: AnnotationData? get() = annotations.find { it.desc == "Lkotlin/Metadata;" }
-    fun method(name: String, desc: String): ClassFileMethod? = methods.find { it.name == name && it.desc == desc }
 
     override fun visit(version: Int, access: Int, name: String, signature: String?, superName: String?, interfaces: Array<out String>?) {
         this.access = access
@@ -142,12 +185,12 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION) {
         this.signature = signature
         this.superName = superName
         this.interfaces = interfaces?.toList().orEmpty()
+        if (superName == "java/lang/Record") components = ArrayList()
     }
 
     override fun visitOuterClass(owner: String, name: String?, descriptor: String?) { isLocal = true }
-    override fun visitPermittedSubclass(permittedSubclass: String) {
-        (permitted ?: ArrayList<String>().also { permitted = it }).add(permittedSubclass)
-    }
+    override fun visitPermittedSubclass(permittedSubclass: String) { (permitted ?: ArrayList<String>().also { permitted = it }).add(permittedSubclass) }
+    override fun visitRecordComponent(name: String, descriptor: String, signature: String?): RecordComponentVisitor? { components?.add(name); return null }
 
     override fun visitInnerClass(name: String, outerName: String?, innerName: String?, access: Int) {
         if (name == this.name) {
@@ -164,6 +207,11 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION) {
         fields.add(field)
         return object : FieldVisitor(Opcodes.API_VERSION) {
             override fun visitAnnotation(descriptor: String, visible: Boolean): AnnotationVisitor = AnnotationData(descriptor).let { field.annotations.add(it); Values(it) }
+            override fun visitTypeAnnotation(typeRef: Int, typePath: TypePath?, descriptor: String, visible: Boolean): AnnotationVisitor {
+                val data = AnnotationData(descriptor)
+                field.typeNotes = field.typeNotes + TypeNote(-1, typePath?.toString().orEmpty(), data)
+                return Values(data)
+            }
         }
     }
 
@@ -177,6 +225,18 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION) {
                 method.paramAnnotations.getOrPut(parameter) { ArrayList(1) }.add(data)
                 return Values(data)
             }
+            override fun visitTypeAnnotation(typeRef: Int, typePath: TypePath?, descriptor: String, visible: Boolean): AnnotationVisitor? {
+                val at = TypeReference(typeRef)
+                val index = when (at.sort) {
+                    ON_RESULT -> -1
+                    ON_PARAMETER -> at.formalParameterIndex
+                    ON_TYPE_PARAMETER, ON_BOUND -> BOUNDS
+                    else -> return null
+                }
+                val data = AnnotationData(descriptor)
+                method.typeNotes = method.typeNotes + TypeNote(index, typePath?.toString().orEmpty(), data)
+                return Values(data)
+            }
             override fun visitParameter(name: String?, access: Int) {
                 if (name != null) method.names = method.names.orEmpty() + name
             }
@@ -185,17 +245,17 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION) {
     }
 
     internal class Values(private val data: AnnotationData) : AnnotationVisitor(Opcodes.API_VERSION) {
-        override fun visit(name: String?, value: Any?) { data.values[name ?: "value"] = value }
-        override fun visitEnum(name: String?, descriptor: String, value: String) { data.values[name ?: "value"] = value; data.enums[name ?: "value"] = descriptor }
+        override fun visit(name: String?, value: Any?) { data.read[name ?: "value"] = value }
+        override fun visitEnum(name: String?, descriptor: String, value: String) { data.read[name ?: "value"] = value; data.enums[name ?: "value"] = descriptor }
         override fun visitArray(name: String?): AnnotationVisitor {
             val list = ArrayList<Any?>()
-            data.values[name ?: "value"] = list
+            data.read[name ?: "value"] = list
             return object : AnnotationVisitor(Opcodes.API_VERSION) {
                 override fun visit(name: String?, value: Any?) { list.add(value) }
                 override fun visitEnum(at: String?, descriptor: String, value: String) { list.add(value); data.enums[name ?: "value"] = descriptor }
                 override fun visitAnnotation(at: String?, descriptor: String): AnnotationVisitor = AnnotationData(descriptor).let { list.add(it); Values(it) }
             }
         }
-        override fun visitAnnotation(name: String?, descriptor: String): AnnotationVisitor = AnnotationData(descriptor).let { data.values[name ?: "value"] = it; Values(it) }
+        override fun visitAnnotation(name: String?, descriptor: String): AnnotationVisitor = AnnotationData(descriptor).let { data.read[name ?: "value"] = it; Values(it) }
     }
 }

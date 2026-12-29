@@ -51,12 +51,7 @@ class Infer {
             }
             changed?.let { t.with(it, ::zonk) } ?: t
         }
-        is FlexType -> {
-            val lower = zonk(t.lower)
-            val upper = zonk(t.upper)
-            if (lower === t.lower && upper === t.upper) t
-            else flexible(if (lower is FlexType) lower.lower else lower, if (upper is FlexType) upper.upper else upper)
-        }
+        is FlexType -> t.map { zonk(it) }
         is InterType -> InterType(t.parts.map { zonk(it) })
         is CapturedType -> if (t.arg.variance != Variance.STAR && t.arg.type.mentionsVar()) CapturedType(Arg(t.arg.variance, zonk(t.arg.type)), zonk(t.upper), t.nullable) else t
         is ParamType, is LitType -> t
@@ -267,7 +262,8 @@ class Infer {
     fun join(types: List<Type>): Type {
         val distinct = types.distinct()
         if (distinct.size == 1) return distinct[0]
-        val flexible = distinct.any { it is FlexType }
+        val flexible = distinct.any { it is FlexType && admitsNull(it.upper) }
+        val promised = distinct.all { it is FlexType && !admitsNull(it.upper) }
         val nullable = distinct.any { it.nullable }
         val nothing = Builtins.nothing.symbol
         val rest = distinct.filter { it.symbol !== nothing }
@@ -286,7 +282,7 @@ class Infer {
         val best = plain.firstOrNull { u -> plain.all { it === u || check { sub(it, u) } } }
         val result = best ?: joinClasses(plain.map { if (it is FlexType) it.lower else it })
         val full = if (nullable) result.with(true) else result
-        return if (flexible && full !is FlexType && !nullable) FlexType(full, full.with(true)) else full
+        return if (flexible && full !is FlexType && !nullable) FlexType(full, full.with(true)) else if (promised) promised(full) else if (full is FlexType && !flexible) flexible(definite(full), full.upper) else full
     }
 
     private fun joinClasses(types: List<Type>): Type {
@@ -362,7 +358,7 @@ class Infer {
                     else -> Arg(Variance.OUT, approximate(inner, true))
                 }
             }, t.nullable, t.ext, contexts = t.contexts)
-            is FlexType -> flexible(approximate(t.lower, up), approximate(t.upper, up))
+            is FlexType -> t.map { approximate(it, up) }
             is InterType -> InterType(t.parts.map { approximate(it, up) })
             else -> t
         }

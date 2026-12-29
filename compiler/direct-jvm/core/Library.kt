@@ -46,7 +46,7 @@ class AliasSymbol(val id: String, val params: List<TypeParam>, expand: () -> Typ
  * compilations. The JDK and the standard library form the [parent] of every
  * other library, so that their symbols are the same objects everywhere.
  */
-class Library(val path: ClassPath, private val parent: Library? = null) {
+open class Library(val path: ClassPath, private val parent: Library? = null) {
     private val classes = ConcurrentHashMap<String, Any>()
     private val packages = ConcurrentHashMap<String, PackageScope>()
     private val parts = HashMap<String, MutableList<Pair<String, String>>>()
@@ -76,7 +76,10 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
         }
     }
 
-    fun hasPackage(name: String): Boolean = path.hasPackage(name) || name in parts || name in builtins || parent != null && parent.hasPackage(name)
+    /** The library without the sources of a module, whose classes stay the same. */
+    open val base: Library get() = this
+
+    open fun hasPackage(name: String): Boolean = path.hasPackage(name) || name in parts || name in builtins || parent != null && parent.hasPackage(name)
 
     /** A class of the language itself, which hides one of the same name from a star import. */
     fun builtin(name: String): ClassSymbol? =
@@ -89,7 +92,13 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
     /** The class [name] of an expression in an inline function. */
     internal fun copied(name: String): Copied? = copies[name] ?: path.read("$name.class")?.let { bytes -> Copied(name, bytes).also { copies[name] = it } }
 
-    fun classOrNull(id: String): ClassSymbol? = when (val known = classes[id]) {
+    open fun classFile(name: String): ClassInfo? = path.read("$name.class")?.let { ClassFile(it) }
+    private val present = ConcurrentHashMap<String, Boolean>()
+
+    /** Whether there is a class file of this JVM name. */
+    open fun hasClass(name: String): Boolean = present.getOrPut(name) { path.has("$name.class") }
+
+    open fun classOrNull(id: String): ClassSymbol? = when (val known = classes[id]) {
         // Two threads can load a class at once. Only one of the symbols may survive.
         null -> (parent?.classOrNull(id) ?: load(id) ?: Missing).let { classes.putIfAbsent(id, it) ?: it } as? ClassSymbol
         is ClassSymbol -> known
@@ -146,7 +155,7 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
     }
 
     /** The class a Java or JVM name denotes, as Kotlin sees it. */
-    fun classByJavaName(internal: String): ClassSymbol? {
+    open fun classByJavaName(internal: String): ClassSymbol? {
         val mapped = JavaToKotlinClassMap.mapJavaToKotlin(FqName(internal.replace('/', '.').replace('$', '.')))
         if (mapped != null) return classOrNull(idOf(mapped))
         return classOrNull(sourceId(internal))
@@ -171,18 +180,36 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
     fun isOptInMarker(desc: String): Boolean = markerLevel(desc.substring(1, desc.length - 1)) == "ERROR"
 
     /** Whether an annotation is one of those that keep the receivers of nested scopes apart. */
-    fun isScopeMarker(desc: String): Boolean = desc !in common && scopeMarkers.getOrPut(desc) {
-        path.read(desc.substring(1, desc.length - 1) + ".class")?.let { ClassFile(it) }?.annotations?.any { it.desc == "Lkotlin/DslMarker;" } == true
+    open fun isScopeMarker(desc: String): Boolean = desc !in common && scopeMarkers.getOrPut(desc) {
+        classFile(desc.substring(1, desc.length - 1))?.annotations?.any { it.desc == "Lkotlin/DslMarker;" } == true
     }
     private val scopeMarkers = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     private val common = setOf("Lkotlin/Metadata;", "Lkotlin/SinceKotlin;", "Lkotlin/ExtensionFunctionType;")
 
     /** The level of an opt-in requirement, null for any other annotation class. */
-    fun markerLevel(name: String): String? = markers.getOrPut(name) {
-        val bytes = if (name.startsWith("org/jetbrains/annotations/")) null else path.read("$name.class")
-        val marker = bytes?.let { ClassFile(it) }?.annotations?.find { it.desc == "Lkotlin/RequiresOptIn;" }
+    open fun markerLevel(name: String): String? = markers.getOrPut(name) {
+        val file = if (name.startsWith("org/jetbrains/annotations/")) null else classFile(name)
+        val marker = file?.annotations?.find { it.desc == "Lkotlin/RequiresOptIn;" }
         if (marker == null) "" else marker.values["level"] as String? ?: "ERROR"
     }.ifEmpty { null }
+
+    private val typeMarks = ConcurrentHashMap<String, Boolean>()
+
+    /** Whether an annotation can stand on a type. */
+    open fun marksTypes(name: String): Boolean = typeMarks.getOrPut(name) {
+        val notes = classFile(name)?.annotations.orEmpty()
+        notes.any { it.desc == "Ljava/lang/annotation/Target;" && "TYPE_USE" in it.values["value"] as List<*> || it.desc == "Lkotlin/annotation/Target;" && "TYPE" in it.values["allowedTargets"] as List<*> }
+    }
+
+    private val defaults = ConcurrentHashMap<String, Boolean>()
+
+    /** Whether an annotation says for all types in a declaration whether they admit null, or a package has such an annotation. */
+    open fun marksDefaults(name: String, isPackage: Boolean = false): Boolean = defaults.getOrPut(if (isPackage) "$name/" else name) {
+        if (isPackage) name.isNotEmpty() && !name.startsWith("java/") && classFile("$name/package-info")?.annotations.orEmpty().any { marksDefaults(it.name) }
+        else name.startsWith("org/jspecify/") && (name.endsWith("/NullMarked") || name.endsWith("/NullUnmarked")) ||
+            // A project can turn the warnings of its own annotations into errors.
+            !name.startsWith("java/") && !name.startsWith("org/jetbrains/") && classFile(name)?.annotations.orEmpty().any { it.desc == "Lkotlin/annotations/jvm/UnderMigration;" }
+    }
 
     internal fun idOf(id: org.jetbrains.kotlin.name.ClassId): String =
         id.packageFqName.asString().replace('.', '/') + "/" + id.relativeClassName.asString()

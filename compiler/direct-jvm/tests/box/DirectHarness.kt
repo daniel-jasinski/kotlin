@@ -64,7 +64,7 @@ internal object DirectCompiler {
     }
 }
 
-/** What the direct compiler is given for one test module: the same sources and classpath K2 would get. */
+/** What the direct compiler is given for one test module: the same sources, Java ones included, and classpath K2 would get. */
 internal class DirectInput(
     val module: TestModule,
     val kotlinFiles: List<TestFile>,
@@ -89,13 +89,12 @@ internal fun wantsOtherShape(module: TestModule): Boolean =
         LanguageSettingsDirectives.NO_UNIFIED_NULL_CHECKS in module.directives
 
 /**
- * The direct compiler compiles the default language only, reads no Java
- * sources and always compiles against the running JDK. A module that needs any of those is
- * declined here, before the compiler sees it.
+ * The direct compiler compiles the default language only and always compiles
+ * against the running JDK. A module that needs anything else is declined
+ * here, before the compiler sees it.
  */
 internal fun directInput(testServices: TestServices, module: TestModule): DirectInput {
     val directives = module.directives
-    if (module.javaFiles.isNotEmpty()) throw DirectDeclined("setup", "Java sources")
     if (module.files.any { it.isKtsFile }) throw DirectDeclined("setup", "script")
     if (module.dependsOnDependencies.isNotEmpty()) throw DirectDeclined("setup", "multiplatform module")
     if (directives[JDK_KIND].isNotEmpty()) throw DirectDeclined("setup", "specific JDK")
@@ -103,6 +102,7 @@ internal fun directInput(testServices: TestServices, module: TestModule): Direct
         directives[LanguageSettingsDirectives.API_VERSION].isNotEmpty() ||
         directives[LanguageSettingsDirectives.LANGUAGE_VERSION].isNotEmpty()
     if (flags) throw DirectDeclined("setup", "language flags")
+    if (LanguageSettingsDirectives.JVM_EXPOSE_BOXED in directives) throw DirectDeclined("setup", "code generation flags")
     val shapes = directives[ASSERTIONS_MODE].isNotEmpty() || directives[LAMBDAS].isNotEmpty() || directives[SAM_CONVERSIONS].isNotEmpty()
     if (shapes) throw DirectDeclined("setup", "code generation flags")
     val configuration = try {
@@ -112,7 +112,7 @@ internal fun directInput(testServices: TestServices, module: TestModule): Direct
     }
     val kotlin = module.files.filter { it.isKtFile }
     if (kotlin.isEmpty()) throw DirectDeclined("setup", "no Kotlin sources")
-    val sources = kotlin.map { testServices.sourceFileProvider.getOrCreateRealFileForSourceFile(it) }
+    val sources = (kotlin + module.javaFiles).map { testServices.sourceFileProvider.getOrCreateRealFileForSourceFile(it) }
     // With a modular JDK the framework registers the standard library as a module root, not a classpath root.
     val classpath = (configuration.jvmModularRoots + configuration.jvmClasspathRoots).distinct().filter { it.exists() }
     return DirectInput(module, kotlin, sources, classpath, configuration)

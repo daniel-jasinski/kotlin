@@ -23,7 +23,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     val plans = InlinePlans(module)
     val closures = Closures(module, plans)
     private val gens = LinkedHashMap<String, ClassGen>()
-    private val files = HashMap<String, ClassFile?>()
+    private val files = HashMap<String, ClassInfo?>()
 
     /** The other members of each nest by the name of its host. */
     val nests = HashMap<String, LinkedHashSet<String>>()
@@ -39,7 +39,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     val homeNames = HashMap<FunctionSymbol, String>()
 
     fun gen(name: String): ClassGen = gens[name] ?: decline("class not yet written")
-    fun classFile(name: String): ClassFile? = files.getOrPut(name) { module.library.path.read("$name.class")?.let { ClassFile(it) } }
+    fun classFile(name: String): ClassInfo? = files.getOrPut(name) { module.library.classFile(name) }
     fun isInterface(name: String) = hierarchy.isInterface(name)
 
     fun emit(): Map<String, ByteArray> {
@@ -327,7 +327,9 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
             var at = 1
             for ((l, d) in e.inputs.zip(paramDescs(spec))) { g.env.slots[l] = Slot(at, d, false); at += sizeOf(d) }
             e.receiver?.let { g.env.slots[it] = Slot(-1, OBJECT, false, "receiver") }
-            if (f.isSuspend) return@method g.handOver(e.call, at)
+            at = 1
+            for ((i, d) in paramDescs(spec).withIndex()) { if (i < e.inputs.size && gen.refusesNull(d, settled(e.inputs[i].type))) gen.check(g, at, "p$i"); at += sizeOf(d) }
+            if (f.isSuspend) return@method g.handOver(e.call, at - if (e.suspends) 1 else 0)
             val to = spec.substringAfter(')')
             g.gen(e.call, to)
             g.ret(to)
@@ -803,8 +805,10 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
     }
 
     /** Whether Java can ask the function about any object, although its parameter does not admit null. */
-    private fun asked(f: FunctionSymbol, descs: List<String>): Boolean =
-        f.isOverride && descs.firstOrNull() == OBJECT && !admitsNull(f.params[0].type) && asks.keys.any { it.substringAfterLast('.').substringBefore('/') == f.name } &&
+    private fun asked(f: FunctionSymbol, descs: List<String>): Boolean = asked(f) && descs.firstOrNull() == OBJECT && !admitsNull(f.params[0].type)
+
+    fun asked(f: FunctionSymbol): Boolean =
+        f.isOverride && asks.keys.any { it.substringAfterLast('.').substringBefore('/') == f.name } &&
             f.owner!!.ancestry.keys.any { it.id.startsWith("kotlin/collections/") && it.memberNames.contains(f.name) }
 
     /** A Kotlin collection of values that cannot be null answers a question about null, which only foreign code can ask. */

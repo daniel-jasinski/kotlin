@@ -142,7 +142,7 @@ class ProtoSource(
 
     /** A builtin has no class file, so its annotations are in the protobuf. */
     private fun data(a: ProtoBuf.Annotation) = AnnotationData("L${names.getQualifiedClassName(a.id).replace('.', '$')};").also { data ->
-        for (argument in a.argumentList) data.values[names.getString(argument.nameId)] = argument.value.let { v ->
+        for (argument in a.argumentList) data.read[names.getString(argument.nameId)] = argument.value.let { v ->
             when (v.type) {
                 ProtoBuf.Annotation.Argument.Value.Type.STRING -> names.getString(v.stringValue)
                 ProtoBuf.Annotation.Argument.Value.Type.ENUM -> names.getString(v.enumValueId)
@@ -295,7 +295,7 @@ class ProtoSource(
             symbol.fieldOwner = if (moved) owner.outer!!.jvmName else symbol.jvmOwner
             symbol.fieldStatic = owner == null || owner.isObject
             if (symbol.isConst) {
-                val holder = if (moved) library.path.read("${symbol.fieldOwner}.class")?.let { ClassFile(it) } else file
+                val holder = if (moved) library.classFile(symbol.fieldOwner) else file
                 val value = holder?.fields?.find { it.name == field.name }?.value
                 symbol.constant = when {
                     value is Int && field.desc == "Z" -> value != 0
@@ -390,7 +390,7 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     /** JDK methods a mapped class has beyond its Kotlin declaration, such as `List.stream`. */
     private val platform: JavaClass? by lazy(LazyThreadSafetyMode.PUBLICATION) {
         if (origin != Origin.BUILTIN || id in primitives || !jvmName.startsWith("java/")) null
-        else library.path.read("$jvmName.class")?.let { JavaClass(jvmName.replace('$', '.'), ClassFile(it), library) }
+        else library.classFile(jvmName)?.let { JavaClass(jvmName.replace('$', '.'), it, library) }
     }
 
     override fun functions(name: String): List<FunctionSymbol> = functions[name] ?: platform?.mappedFunctions(name, this).orEmpty()

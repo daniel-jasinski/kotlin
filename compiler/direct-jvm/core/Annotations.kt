@@ -30,7 +30,7 @@ private val marked = setOf("CLASS", "ANNOTATION_CLASS", "FUNCTION", "CONSTRUCTOR
 
 /** Reads the rules of a compiled annotation class. */
 internal fun Library.annotationRules(c: ClassSymbol): AnnotationRules = rules.getOrPut(c.jvmName) {
-    val file = path.read(c.jvmName + ".class")?.let { ClassFile(it) } ?: decline("annotation class without a class file")
+    val file = classFile(c.jvmName) ?: decline("annotation class without a class file")
     fun find(id: String) = file.annotations.find { it.desc == "L$id;" }
     if (find("kotlin/OptionalExpectation") != null && c.name !in known) decline("annotation with a meaning")
     val retention = find("java/lang/annotation/Retention")?.values?.get("value") as String? ?: "RUNTIME"

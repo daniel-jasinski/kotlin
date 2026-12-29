@@ -639,6 +639,12 @@ compiler/testData/codegen/box/ir/serializationRegressions/signatureClash.kt
 compiler/testData/codegen/box/ir/serializationRegressions/transitiveClash.kt
 compiler/testData/codegen/box/ir/serializationRegressions/useImportedMember.kt
 compiler/testData/codegen/box/ir/serializationRegressions/varAsFunctionCall.kt
+compiler/testData/codegen/box/javaDirect/inheritedNestedClassFromKotlinSupertype.kt
+compiler/testData/codegen/box/javaDirect/javaFacadeConstViaSingleTypeImport.kt
+compiler/testData/codegen/box/javaDirect/javaFacadeConstViaStaticStarImport.kt
+compiler/testData/codegen/box/javaDirect/nestedClassStarImportShadowedByPackage.kt
+compiler/testData/codegen/box/javaDirect/nestedClassStaticImportShadowedByPackage.kt
+compiler/testData/codegen/box/javaDirect/typeAliasNotVisibleFromJava.kt
 compiler/testData/codegen/box/jsAstOptimizations/inlineEmptyFunction.kt
 compiler/testData/codegen/box/kclass/kclass1.kt
 compiler/testData/codegen/box/klib/kt33411.kt
@@ -1425,7 +1431,10 @@ compiler/testData/codegen/boxInline/reified/packages.kt
 compiler/testData/codegen/boxInline/reified/reifiedGetInIndexedIncrement.kt
 compiler/testData/codegen/boxInline/reified/singletonLambda.kt
 compiler/testData/codegen/boxInline/signature/recursion.kt
+compiler/testData/codegen/boxInline/signatureMangling/flexibleType.kt
 compiler/testData/codegen/boxInline/signatureMangling/indices.kt
+compiler/testData/codegen/boxInline/signatureMangling/inheritFromJava.kt
+compiler/testData/codegen/boxInline/signatureMangling/rawType.kt
 compiler/testData/codegen/boxInline/simple/captureAndArgumentIncompatibleTypes.kt
 compiler/testData/codegen/boxInline/simple/classObject.kt
 compiler/testData/codegen/boxInline/simple/destructuring.kt

@@ -70,7 +70,7 @@ class ParamType(val param: TypeParam, override val nullable: Boolean, val defini
 class FlexType(val lower: Type, val upper: Type) : Type() {
     override val nullable get() = lower.nullable
     override fun with(nullable: Boolean): Type =
-        if (nullable) flexible(lower.with(true), upper.with(true)) else flexible(lower.with(false), upper.with(false))
+        if (nullable) flexible(lower.with(true), upper.with(true)) else map { it.with(false) }
 
     override fun equals(other: Any?) = other is FlexType && other.lower == lower && other.upper == upper
     override fun hashCode() = lower.hashCode() * 31 + upper.hashCode()
@@ -116,6 +116,21 @@ class InterType(val parts: List<Type>) : Type() {
 
 internal fun flexible(lower: Type, upper: Type): Type = if (lower == upper) lower else FlexType(lower, upper)
 
+/**
+ * A type that is not null according to a Java annotation, which nothing has
+ * checked yet. It has the same type as both bounds, unless a collection of
+ * unknown mutability already keeps them apart.
+ */
+internal fun promised(t: Type): Type = if (t is FlexType) (if (admitsNull(t.upper)) FlexType(t.lower, t.lower) else t) else FlexType(t, t)
+
+/** The same type of Java for bounds that [change] turned into others. */
+internal inline fun FlexType.map(change: (Type) -> Type): Type {
+    val low = change(lower)
+    if (lower === upper) return if (low === lower) this else promised(definite(low))
+    val up = change(upper)
+    return if (low === lower && up === upper) this else flexible(if (low is FlexType) low.lower else low, if (up is FlexType) up.upper else up)
+}
+
 class TypeParam(val name: String, val variance: Variance, val reified: Boolean = false) {
     private var known: List<Type>? = null
     private var pending: (() -> List<Type>)? = null
@@ -160,11 +175,7 @@ class Subst(private val params: List<TypeParam>, private val types: List<Type>, 
             val found = find(t.param)
             if (found == null) t else if (t.nullable) found.with(true) else if (t.definite) definite(found) else found
         }
-        is FlexType -> {
-            val lower = invoke(t.lower)
-            val upper = invoke(t.upper)
-            if (lower === t.lower && upper === t.upper) t else flexible(if (lower is FlexType) lower.lower else lower, if (upper is FlexType) upper.upper else upper)
-        }
+        is FlexType -> t.map { invoke(it) }
         is InterType -> InterType(t.parts.map { invoke(it) })
         is CapturedType, is VarType, is LitType -> t
     }

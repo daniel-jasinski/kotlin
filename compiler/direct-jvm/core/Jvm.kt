@@ -269,7 +269,7 @@ internal fun hash(params: List<Type>, result: Type?, suspends: Boolean = false):
 
 /** Whether Java must not see the constructor, because a call could confuse the value classes of its parameters. */
 internal val FunctionSymbol.isHiddenConstructor: Boolean get() =
-    isConstructor && !owner!!.value && visibility != Visibility.PRIVATE && params.any { p -> settled(p.type).classType?.symbol?.let { it.value && it.id != "kotlin/Result" } == true }
+    isConstructor && origin != Origin.JAVA && !owner!!.value && visibility != Visibility.PRIVATE && params.any { p -> settled(p.type).classType?.symbol?.let { it.value && it.id != "kotlin/Result" } == true }
 
 /** Marks what a descriptor from a class file says about value classes only by its Kotlin types. */
 private fun marked(desc: String, types: List<Type>, result: Type?): String {
@@ -370,7 +370,7 @@ internal class Hierarchy(private val module: Module) {
 
     fun add(name: String, superName: String, interfaces: List<String>, isInterface: Boolean) { own[name] = Node(superName, interfaces, isInterface) }
 
-    private fun node(name: String): Node? = own[name] ?: loaded(module.library, name)
+    private fun node(name: String): Node? = own[name] ?: module.java?.shape(name)?.let { Node(it.superName, it.interfaces, it.access and 0x200 != 0) } ?: loaded(module.library.base, name)
 
     fun superName(name: String): String? = node(name)?.superName
 
@@ -405,7 +405,7 @@ internal class Hierarchy(private val module: Module) {
         // Library classes do not change while their library is loaded.
         val known = ConcurrentHashMap<Library, ConcurrentHashMap<String, Any>>()
         fun loaded(library: Library, name: String): Node? = known.getOrPut(library) { ConcurrentHashMap() }.getOrPut(name) {
-            library.path.read("$name.class")?.let { ClassFile(it) }?.let { Node(it.superName, it.interfaces, it.access and 0x200 != 0) } ?: Unit
+            library.classFile(name)?.let { Node(it.superName, it.interfaces, it.access and 0x200 != 0) } ?: Unit
         } as? Node
     }
 }

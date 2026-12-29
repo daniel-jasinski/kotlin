@@ -218,7 +218,10 @@ internal fun SourceFile.sees(s: CallableSymbol): Boolean = !s.hidden && when (s.
     else -> true
 }
 
-class Module(val name: String, val library: Library, val optIn: Set<String>) {
+class Module(val name: String, library: Library, val optIn: Set<String>, javaFiles: List<JavaFile> = emptyList()) {
+    /** The Java sources of the module, null without any. */
+    val java: JavaSources? = if (javaFiles.isEmpty()) null else JavaSources(this, library, javaFiles)
+    val library: Library = java ?: library
     val files = ArrayList<SourceFile>()
     private val classes = HashMap<String, SourceClass>()
     private val aliases = HashMap<String, AliasSymbol>()
@@ -242,6 +245,7 @@ class Module(val name: String, val library: Library, val optIn: Set<String>) {
             while (packages.add(pack) && pack.isNotEmpty()) pack = pack.substringBeforeLast('/', "")
         }
         for (file in files) file.declareClassifiers()
+        java?.check()
         for (file in files) file.declareCallables()
         for (file in files) {
             for (f in file.functions) functions.getOrPut(file.pack + "/" + f.name) { ArrayList(2) }.add(f)
@@ -664,7 +668,7 @@ class Module(val name: String, val library: Library, val optIn: Set<String>) {
     private fun notes(ast: Ast, n: Int): List<Note> = annotations(ast, n).mapNotNull { (name, a) -> note(ast, name, a) }
 
     fun note(ast: Ast, name: String, a: Int): Note? = when (name) {
-        "Deprecated" -> Note("kotlin/Deprecated", true, arguments(ast, a, listOf("message", "replaceWith", "level")))
+        "Deprecated" -> Note("kotlin/Deprecated", true, arguments(ast, a, listOf("message", "replaceWith", "level")).also { if (it.none { (name) -> name == "message" }) decline("deprecation") })
         "JvmName" -> Note("kotlin/jvm/JvmName", false, arguments(ast, a, listOf("name")))
         "JvmStatic" -> Note("kotlin/jvm/JvmStatic", true, emptyList())
         "JvmOverloads" -> Note("kotlin/jvm/JvmOverloads", false, emptyList())
@@ -879,6 +883,8 @@ class Module(val name: String, val library: Library, val optIn: Set<String>) {
 private val ignoredAnnotations = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated")
 private val jvmAnnotations = setOf("JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline")
 
+private val atomicNames = mapOf("load" to "get", "store" to "set", "exchange" to "getAndSet", "compareAndSet" to "compareAndSet", "fetchAndAdd" to "getAndAdd", "addAndFetch" to "addAndGet")
+
 /** The JVM name of a builtin function whose Java counterpart is called something else. */
 internal fun builtinName(f: FunctionSymbol): String? = when (f.owner?.id) {
     "kotlin/Number" -> when (f.name) {
@@ -888,7 +894,7 @@ internal fun builtinName(f: FunctionSymbol): String? = when (f.owner?.id) {
     }
     "kotlin/CharSequence", "kotlin/String" -> if (f.name == "get") "charAt" else null
     "kotlin/collections/MutableList" -> if (f.name == "removeAt") "remove" else null
-    else -> null
+    else -> if (f.owner?.id?.startsWith("kotlin/concurrent/atomics/") == true) atomicNames[f.name.removeSuffix("At")] else null
 }
 
 /** The type of an `is` test. Its arguments must follow from the type of the value, because they are gone at run time. */

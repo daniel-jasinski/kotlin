@@ -34,6 +34,7 @@ class Checks(private val module: Module) {
         // Descriptors with such a name could not be taken apart.
         if ('(' in c.jvmName || ')' in c.jvmName) decline("parenthesis in a class name")
         cycle(c)
+        expansive(c)
         if (c.ancestry.keys.filterIsInstance<FunctionClass>().distinctBy { it.suspends }.size > 1) decline("suspend and other function supertypes")
         val outer = c.outer as SourceClass?
         if (c.home != null && (c.isInterface || c.kind == ClassKind.ENUM || KW_SEALED in m)) decline("local class kind")
@@ -69,6 +70,7 @@ class Checks(private val module: Module) {
             checkBounds(p)
             if (p.reified) decline("reified class parameter")
         }
+        if (c.ancestry.keys.any { it !== c && it.kind == ClassKind.ANNOTATION }) decline("annotation class as a supertype")
         inconsistentSupertypes(c)
         variance(c)
         valueClass(c, m)
@@ -136,6 +138,43 @@ class Checks(private val module: Module) {
         }
         if (c.kind != ClassKind.ENUM_ENTRY && c.supertypes.any { reaches(it.symbol) && !(it.symbol === c.outer) }) decline("cyclic hierarchy")
     }
+
+    /**
+     * Arguments of supertypes must not lead from a type parameter back to itself
+     * with something around it each time, or a list of all supertypes would not end.
+     */
+    private fun expansive(c: SourceClass) {
+        fun nested(t: Type): Boolean = plain(t).let { t -> t is ClassType && t.args.any { a -> plain(a.type).let { it is ClassType && it.args.isNotEmpty() } } }
+        if (c.params.isEmpty() || c.supertypes.none(::nested)) return
+        val edges = HashMap<TypeParam, ArrayList<Pair<TypeParam, Boolean>>>()
+        val seen = HashSet<ClassSymbol>()
+        fun visit(s: ClassSymbol) {
+            // A class of a library cannot lead back here.
+            if (s !is SourceClass && (s as? JavaClass)?.fromSource != true || !seen.add(s)) return
+            fun type(given: Type) {
+                val t = plain(given) as? ClassType ?: return
+                for ((i, a) in t.args.withIndex()) {
+                    if (a.variance == Variance.STAR) continue
+                    val inside = plain(a.type)
+                    for (p in s.params) if (mentions(inside, p)) edges.getOrPut(p) { ArrayList() }.add(t.symbol.params[i] to !(inside is ParamType && a.variance == Variance.INV))
+                    type(inside)
+                }
+                visit(t.symbol)
+            }
+            s.supertypes.forEach { type(it) }
+        }
+        visit(c)
+        for (p in c.params) {
+            val known = HashSet<Pair<TypeParam, Boolean>>()
+            fun reaches(q: TypeParam, grown: Boolean): Boolean = edges[q].orEmpty().any { (to, grows) ->
+                val state = to to (grown || grows)
+                to === p && state.second || known.add(state) && reaches(to, state.second)
+            }
+            if (reaches(p, false)) decline("supertypes without an end")
+        }
+    }
+
+    private fun plain(t: Type): Type = if (t is FlexType) t.lower else t
 
     /** Whether the class sees a type parameter, its own or one of a declaration around it. */
     private fun generic(c: SourceClass): Boolean {
@@ -284,6 +323,8 @@ class Checks(private val module: Module) {
             if (a.origin == Origin.SOURCE || a === Builtins.any.symbol) continue
             val s = substOf(t)
             for (name in ArrayList(sources)) for (n in property(name) + name) visit(a, s, n)
+            // Static methods of Java cannot share a signature with what the class or its companion declares.
+            if (a.origin == Origin.JAVA && !a.isInterface) for (name in sources) for (f in a.staticFunctions(name)) if (f.owner === a) put(name, raw(f.desc()), f, false)
         }
     }
 
@@ -324,12 +365,18 @@ class Checks(private val module: Module) {
                     for (m in t.symbol.allFunctions(name)) for (k in other.symbol.allFunctions(name)) {
                         val ms = substOf(s(m.owner) as ClassType)
                         val ks = substOf(o(k.owner) as ClassType)
-                        if (k.symbol.visibility != Visibility.PRIVATE && overrides(m.symbol, ms, k.symbol, ks) && !c.declares(k.symbol)) result(m.symbol, ms, k.symbol, ks)
+                        if (k.symbol.visibility != Visibility.PRIVATE && overrides(m.symbol, ms, k.symbol, ks) && !c.declares(k.symbol)) {
+                            if (c.delegates.any { it.first.symbol === other.symbol } && m.symbol.owner !== Builtins.any.symbol && k.symbol.owner !== Builtins.any.symbol) decline("member from two delegates")
+                            result(m.symbol, ms, k.symbol, ks)
+                        }
                     }
                     for (m in t.symbol.allProperties(name)) for (k in other.symbol.allProperties(name)) {
                         val ms = substOf(s(m.owner) as ClassType)
                         val ks = substOf(o(k.owner) as ClassType)
-                        if (k.symbol.visibility != Visibility.PRIVATE && overridesProperty(m.symbol, ms, k.symbol, ks) && !c.declares(k.symbol)) result(m.symbol, ms, k.symbol, ks)
+                        if (k.symbol.visibility != Visibility.PRIVATE && overridesProperty(m.symbol, ms, k.symbol, ks) && !c.declares(k.symbol)) {
+                            if (c.delegates.any { it.first.symbol === other.symbol } && m.symbol.owner !== Builtins.any.symbol && k.symbol.owner !== Builtins.any.symbol) decline("member from two delegates")
+                            result(m.symbol, ms, k.symbol, ks)
+                        }
                     }
                 }
             }
@@ -380,6 +427,7 @@ class Checks(private val module: Module) {
         if (s.modality == Modality.ABSTRACT) {
             if (concrete && !implemented(c, s.owner!!) && !hasJavaBody(c.superclass, s)) decline("abstract member is not implemented")
         }
+        else if (concrete && s.origin == Origin.BUILTIN && javaMethod(c.superclass, s).let { it != null && it and org.jetbrains.org.objectweb.asm.Opcodes.ACC_ABSTRACT != 0 }) decline("abstract member is not implemented")
         // Two unrelated supertypes that both bring the member need an override that decides.
         val others = c.supertypes.flatMap { t ->
             val subst = substOf(t)
@@ -395,6 +443,7 @@ class Checks(private val module: Module) {
                 if (s.origin == Origin.BUILTIN && o.symbol.origin == Origin.JAVA) continue
                 decline("inherited member hidden by another")
             }
+            if (s is FunctionSymbol && !sameParams(s, substOf(m.owner), o.symbol as FunctionSymbol, substOf(o.owner))) decline("conflicting inherited members")
             if (o.symbol.modality != Modality.ABSTRACT) decline("several inherited implementations")
             if (s.modality != Modality.ABSTRACT && s.owner!!.isInterface) decline("several inherited implementations")
             result(s, substOf(m.owner), o.symbol, substOf(o.owner))
@@ -464,11 +513,12 @@ class Checks(private val module: Module) {
         if (s.isOverride != visible.isNotEmpty()) decline(if (s.isOverride) "overrides nothing" else "missing override modifier")
         for (m in visible) {
             val o = m.symbol
-            if (o.modality == Modality.FINAL || o.isStatic) decline("final member overridden")
+            if (o.modality == Modality.FINAL || o.isStatic || o.origin == Origin.BUILTIN && javaMethod(c.superclass, o).let { it != null && it and org.jetbrains.org.objectweb.asm.Opcodes.ACC_FINAL != 0 }) decline("final member overridden")
             // An annotation of the primary constructor says nothing about its properties.
             module.checkUse(c.file, if (s is FunctionSymbol) s.node else if ((s as PropertySymbol).param != null) c.node else s.node, module.needs(o).overriding)
             if (rank(s.visibility) < rank(o.visibility) || o.visibility == Visibility.INTERNAL && s.visibility == Visibility.PROTECTED) decline("weaker visibility")
-            if (o.visibility == Visibility.PACKAGE && o.owner!!.pack != c.pack) decline("package-private override")
+            // The override is package-private as well, which only Java can say.
+            if (o.visibility == Visibility.PACKAGE) decline("package-private override")
             if (s is PropertySymbol && s.isVar && (o as PropertySymbol).isVar && rank(s.setterVisibility) < rank(o.setterVisibility)) decline("weaker setter visibility")
             result(s, Subst.NONE, o, substOf(m.owner))
         }
@@ -764,6 +814,7 @@ class Checks(private val module: Module) {
     private fun exposure(t: Type, level: Int, what: String, inside: ClassSymbol?) {
         when (t) {
             is ClassType -> {
+                if (t.symbol is JavaClass && effective(t.symbol) < level) decline("exposed $what type")
                 if (t.symbol is SourceClass) {
                     val seen = effective(t.symbol)
                     // Private declarations of one place may show each other.
@@ -774,6 +825,7 @@ class Checks(private val module: Module) {
                 for (a in t.args) if (a.variance != Variance.STAR) exposure(a.type, level, what, inside)
             }
             is InterType -> t.parts.forEach { exposure(it, level, what, inside) }
+            is FlexType -> exposure(t.lower, level, what, inside)
             else -> Unit
         }
     }

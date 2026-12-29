@@ -18,7 +18,7 @@ class DirectCompiler {
     /** Forgets the libraries, for a classpath whose content can change. */
     fun forget() = libraries.clear()
 
-    /** The markers in [optIn] need no opt-in in the module, as with the option `-opt-in`. */
+    /** The [sources] are Kotlin and Java files. The latter only tell their declarations. The markers in [optIn] need no opt-in in the module, as with the option `-opt-in`. */
     @JvmOverloads
     fun compile(classpath: List<Path>, moduleName: String, sources: List<Path>, optIn: Set<String> = emptySet()): Map<String, ByteArray> = try {
         run(classpath, moduleName, sources, optIn)
@@ -33,7 +33,8 @@ class DirectCompiler {
             val platform = Builtins.platform(standard)
             Library(ClassPath(others, platform.path), platform)
         }
-        val trees = sources.map { path ->
+        val (java, kotlin) = sources.partition { it.toString().endsWith(".java") }
+        val trees = kotlin.map { path ->
             val text = Files.readString(path).replace("\r\n", "\n").removePrefix("\uFEFF")
             try {
                 Ast(path.toString(), text, parser).also { Shape(it).check() }
@@ -41,7 +42,7 @@ class DirectCompiler {
                 throw Decline("syntax: ${e.message}")
             }
         }
-        val module = Module(moduleName, library, optIn)
+        val module = Module(moduleName, library, optIn, java.map { JavaFile(Files.readString(it).removePrefix("\uFEFF")) })
         module.bodies = ModuleBodies(module)
         module.add(trees)
         module.bodies.resolveAll()

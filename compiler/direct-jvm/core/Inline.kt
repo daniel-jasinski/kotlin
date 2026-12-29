@@ -180,9 +180,9 @@ internal class InlinePlans(private val module: Module) {
         val desc = f.desc()
         // A suspend function has a copy without a state machine for other functions to take in.
         val code = when {
-            f.isSuspend -> if (defaults) null else InlineCode.load(module.library, f.body!!, f.jvmName + if (f.inlineOnly) "" else FOR_INLINE, raw(desc))
+            f.isSuspend -> if (defaults) null else InlineCode.load(module.library.base, f.body!!, f.jvmName + if (f.inlineOnly) "" else FOR_INLINE, raw(desc))
             defaults -> defaultCode(f, desc)
-            else -> InlineCode.load(module.library, f.body!!, f.jvmName, raw(desc))
+            else -> InlineCode.load(module.library.base, f.body!!, f.jvmName, raw(desc))
         }
         val problem = when {
             code == null && f.isSuspend -> "inline suspend function"
@@ -203,14 +203,14 @@ internal class InlinePlans(private val module: Module) {
     }
 
     private fun defaultCode(f: FunctionSymbol, desc: String): InlineCode? =
-        InlineCode.load(module.library, f.body!!, f.jvmName + "\$default", raw(defaultDesc(f, desc)))
+        InlineCode.load(module.library.base, f.body!!, f.jvmName + "\$default", raw(defaultDesc(f, desc)))
 
     /** The getter of an inline library property. */
     fun getter(p: PropertySymbol): InlineCode? {
         if (!p.inlineOnly || p.origin != Origin.KOTLIN) return null
         val file = p.body ?: decline("inline property")
         val getter = p.getter!!
-        return InlineCode.load(module.library, file, getter.name, getter.desc!!)?.also { it.problem?.let { why -> decline(why) } } ?: decline("inline body is missing")
+        return InlineCode.load(module.library.base, file, getter.name, getter.desc!!)?.also { it.problem?.let { why -> decline(why) } } ?: decline("inline body is missing")
     }
 
     /** Whether the call passes on a parameter that is itself expanded. K2 can only replace such a parameter where it is invoked. */

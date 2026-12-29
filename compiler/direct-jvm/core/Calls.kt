@@ -87,12 +87,17 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     protected fun <S : CallableSymbol> members(t: Type, name: String, find: (ClassSymbol, String) -> List<Member<S>>): List<Pair<S, ClassType>> {
         val types = memberTypes(t)
         val result = ArrayList<Pair<S, ClassType>>()
+        fun out(type: ClassType) = type.symbol.origin == Origin.JAVA && !module.visible(type.symbol, scope, file)
+        val unseen = types.any(::out)
+        if (unseen && types.size > 1) decline("member of an invisible class")
         for (type in types) {
             val subst = substOf(type)
             for (m in find(type.symbol, name)) {
                 if (m.symbol.hidden) continue
                 if (result.any { it.first === m.symbol }) continue
-                result.add(m.symbol to subst(m.owner) as ClassType)
+                val found = m.symbol to subst(m.owner) as ClassType
+                if (unseen) decline("member of an invisible class")
+                result.add(found)
             }
         }
         if (types.size > 1 && result.size > 1) {
@@ -117,9 +122,18 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         return infer.check { infer.sub(result(a), result(b)) }
     }
 
+    /** Whether code has to look for null before it uses a member. */
+    protected fun mayBeNull(t: Type): Boolean = if (t is FlexType) admitsNull(t.lower) && t.lower !is ParamType else admitsNull(t)
+
+    /** The static members of [c] that the code can see. */
+    protected fun staticFunctions(c: ClassSymbol, name: String): List<FunctionSymbol> = c.staticFunctions(name).filter { canSee(it, null) }.also { if (it.isNotEmpty()) shown(c) }
+    protected fun staticProperties(c: ClassSymbol, name: String): List<PropertySymbol> = c.staticProperties(name).filter { canSee(it, null) }.also { if (it.isNotEmpty()) shown(c) }
+
+    private fun shown(c: ClassSymbol) { if (c.origin == Origin.JAVA && !module.visible(c, scope, file)) decline("static member of an invisible class") }
+
     protected fun memberFunctions(receiver: Expr, name: String, viaSuper: Boolean = false): List<Candidate> {
         val t = infer.zonk(receiver.type)
-        if (admitsNull(t) && t !is FlexType) return emptyList()
+        if (mayBeNull(t)) return emptyList()
         return members(t, name) { c, n -> c.allFunctions(n) }
             .filter { (f, _) -> f.receiver == null && canSee(f, receiver) }.map { (f, owner) -> Candidate(f, owner, receiver, null, viaSuper) }
     }
@@ -261,8 +275,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             }
             is StaticStep -> {
                 val c = step.owner
-                yield(c.staticFunctions(name).filter { canSee(it, null) }.map { Candidate(it, null, null, null) } + constructors(c.nested(name)?.takeIf { !it.inner }))
-                call(c.staticProperties(name).filter { canSee(it, null) }.map { readProperty(it, null, null, null) })
+                yield(staticFunctions(c, name).map { Candidate(it, null, null, null) } + constructors(c.nested(name)?.takeIf { !it.inner }))
+                call(staticProperties(c, name).map { readProperty(it, null, null, null) })
                 yield(invokeObject(c.nested(name)))
             }
             is FileStep -> {
@@ -309,7 +323,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 yield(extensionsIn(self, name, receiver))
                 yield(memberProperties(self, name).flatMap { invokeOn(it, receiver) })
             }
-            is StaticStep -> yield(step.owner.staticProperties(name).filter { canSee(it, null) }.flatMap { invokeOn(readProperty(it, null, null, null), receiver) })
+            is StaticStep -> yield(staticProperties(step.owner, name).flatMap { invokeOn(readProperty(it, null, null, null), receiver) })
             is FileStep -> {
                 val properties = step.scope.propertyLevels(name)
                 for ((i, level) in step.scope.functionLevels(name).withIndex()) {
@@ -353,7 +367,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     protected fun memberProperties(receiver: Expr, name: String): List<Expr> {
         val t = infer.zonk(receiver.type)
-        if (admitsNull(t) && t !is FlexType) return emptyList()
+        if (mayBeNull(t)) return emptyList()
         return members(t, name) { c, n -> c.allProperties(n) }.filter { (p, owner) -> p.receiver == null && canSee(p, receiver) && supplied(p, owner) }
             .map { (p, owner) -> readProperty(p, owner, receiver, null) }
     }
@@ -562,6 +576,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         if (e !is Deferred) return infer.takes(wanted, e.type) || samArgument(e, wanted, fn) || suspended(e, wanted, declared) != null
         if (ast.kind(e.node) != CALLABLE_REFERENCE_EXPRESSION && (t.classType?.symbol as? FunctionClass)?.reflective == true) decline("lambda as a reference")
         if (t.classType?.symbol?.isSuspendFunction == true && ast.kind(e.node) == FUNCTION) decline("anonymous function as a suspend function")
+        // What a type argument of the call says about the parameter is no functional interface that a lambda could become.
+        if (t !is VarType && ((declared as? FlexType)?.lower ?: declared).let { it is ParamType && it.param in fn.typeParams } && t.classType?.symbol.let { it != null && it !is FunctionClass && it.functional }) return false
         if (t is VarType) return ast.kind(e.node) != FUNCTION || t.v.uppers.none { it is ClassType && it.symbol is FunctionClass } || decline("anonymous function for a bounded parameter")
         if (ast.kind(e.node) == CALLABLE_REFERENCE_EXPRESSION || ast.kind(e.node) == FUNCTION) {
             val target = functionType(t, fn) ?: return t.isClass("kotlin/Any") || t.symbol?.id?.startsWith("kotlin/reflect/K") == true
@@ -684,6 +700,12 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         if (args.any(::isReference)) {
             return byReference(distinct, args, types)
         }
+        for ((i, arg) in args.withIndex()) if (arg.expr is Deferred) {
+            val wanted = distinct.map { infer.zonk(given(it, i, arg)) }
+            fun interfaces(java: Boolean) = wanted.any { t -> t.classType?.symbol.let { it != null && it !is FunctionClass && (it.origin == Origin.JAVA) == java && it.functional } }
+            if (interfaces(true) && wanted.any { it is VarType || it.isClass("kotlin/Any") }) decline("overload on a functional interface")
+            if (interfaces(false) && wanted.any { it.classType?.symbol is FunctionClass } && distinct.any { unfilled(it) > 0 }) decline("overload on a functional interface")
+        }
         mostSpecific(distinct, args, false)?.let { return it }
         mostSpecific(distinct, args, true)?.let { return it }
         if (distinct.none { it.candidate.fn.lambdaOverload }) decline("ambiguous call: ${distinct[0].candidate.fn.name}")
@@ -796,11 +818,13 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     }
 
     private fun moreSpecific(p: Type, q: Type, arg: Expr): Boolean {
+        // `foo(int)` comes before `foo(Integer)`.
+        if (p is FlexType && q is ClassType && !q.nullable && q.symbol.id in primitives && p.classType?.symbol === q.symbol) return false
         if (infer.check { infer.sub(p, q) }) return infer.sub(p, q)
         val specific = (if (p is FlexType) p.lower else p).classType?.symbol?.id
         val general = (if (q is FlexType) q.upper else q).classType?.symbol?.id
         when (specific) {
-            "kotlin/Int" -> if (general == "kotlin/Long" || general == "kotlin/Short" || general == "kotlin/Byte") return true
+            "kotlin/Int" -> if (p is FlexType && admitsNull(p)) return false else if (general == "kotlin/Long" || general == "kotlin/Short" || general == "kotlin/Byte") return true
             "kotlin/Short" -> if (general == "kotlin/Byte") return true
             "kotlin/Double" -> if (general == "kotlin/Float") return true
             "kotlin/UInt" -> if (general in unsignedIntegers) return true

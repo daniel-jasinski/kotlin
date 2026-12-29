@@ -55,7 +55,10 @@ class New(val ctor: FunctionSymbol, val outer: Expr?, val args: Array<Expr?>, ov
     var order: IntArray? = null
     var paramTypes: List<Type> = emptyList()
 }
-class ArrayOf(val element: Type, val items: List<Expr>, val spread: BooleanArray, override var type: Type) : Expr()
+class ArrayOf(val element: Type, val items: List<Expr>, val spread: BooleanArray, override var type: Type) : Expr() {
+    /** For arguments, the element type as the parameter declares it. */
+    var taken = element
+}
 class Block(val body: List<Expr>, override var type: Type) : Expr() {
     /** For a safe call, what a non-null result says is not null. */
     var safeFacts: Facts = emptyList()
@@ -63,7 +66,10 @@ class Block(val body: List<Expr>, override var type: Type) : Expr() {
     /** For a safe call, the test of its receiver, which the block ends with. */
     var safeCall: If? = null
 }
-class If(val condition: Expr, val then: Expr, val otherwise: Expr?, override var type: Type) : Expr()
+class If(val condition: Expr, val then: Expr, val otherwise: Expr?, override var type: Type) : Expr() {
+    /** The place around the expression says what its branches have to be. Otherwise only the value of the whole does. */
+    var asked = false
+}
 class Loop(condition: Expr?, val label: String?, val postTest: Boolean) : Expr() {
     /** Tested before each turn, or after it when [postTest]. Null for an endless loop. */
     var test: Expr? = condition
@@ -81,7 +87,10 @@ class Jump(val loop: Loop, val next: Boolean) : Expr() { override var type: Type
 class Return(val target: Frame, val value: Expr?) : Expr() { override var type: Type = Builtins.nothing }
 class Throw(val value: Expr) : Expr() { override var type: Type = Builtins.nothing }
 class Catch(val local: Local, val body: Expr)
-class Try(val body: Expr, val catches: List<Catch>, val finally: Expr?, override var type: Type) : Expr()
+class Try(val body: Expr, val catches: List<Catch>, val finally: Expr?, override var type: Type) : Expr() {
+    /** See [If.asked]. */
+    var asked = false
+}
 class Is(val value: Expr, val target: Type, val negated: Boolean) : Expr() { override var type: Type = Builtins.boolean }
 class Cast(val value: Expr, val target: Type, val safe: Boolean, override var type: Type) : Expr()
 class NotNull(val value: Expr, override var type: Type) : Expr()

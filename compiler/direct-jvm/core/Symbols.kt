@@ -173,6 +173,10 @@ internal fun overrides(f: FunctionSymbol, fs: Subst, g: FunctionSymbol, gs: Subs
     if (f.params.size != g.params.size || f.typeParams.size != g.typeParams.size || (f.receiver == null) != (g.receiver == null)) return false
     if (f.contexts != g.contexts) return false
     if (f.origin == Origin.JAVA && g.origin == Origin.JAVA && f.jvmDesc != null && f.jvmDesc == g.jvmDesc && f.isStatic == g.isStatic && f.owner !== g.owner) return true
+    return sameParams(f, fs, g, gs)
+}
+
+internal fun sameParams(f: FunctionSymbol, fs: Subst, g: FunctionSymbol, gs: Subst): Boolean {
     val generic = if (g.typeParams.isEmpty()) gs else Subst.of(g.typeParams, f.typeParams.map { it.type }).then(gs)
     if (f.receiver != null && !sameParam(fs(f.receiver!!), generic(g.receiver!!))) return false
     return f.params.indices.all { sameParam(fs(f.params[it].type), generic(g.params[it].type)) }
@@ -189,7 +193,7 @@ internal fun overridesProperty(f: PropertySymbol, fs: Subst, g: PropertySymbol, 
 /** Parameter types agree for overriding when they are equal up to the uncertainty of a Java type. */
 private fun sameParam(a: Type, b: Type): Boolean = a == b || when {
     a is FlexType && b is FlexType -> sameParam(a.lower, b.lower) || sameParam(a.upper, b.upper)
-    a is FlexType -> sameParam(a.lower, b) || sameParam(a.upper, b) || admitsNull(b).let { sameParam(a.lower.with(it), b) || sameParam(a.upper.with(it), b) }
+    a is FlexType -> sameParam(a.lower, b) || sameParam(a.upper, b) || admitsNull(b).let { (!it || admitsNull(a)) && (sameParam(a.lower.with(it), b) || sameParam(a.upper.with(it), b)) }
     b is FlexType -> sameParam(b, a)
     a is ClassType && b is ClassType -> a.symbol === b.symbol && a.nullable == b.nullable && a.args.size == b.args.size &&
         a.args.indices.all {

@@ -158,7 +158,7 @@ fun main(args: Array<String>) {
     val results = runTests(testFiles(arguments.roots, arguments.only), arguments.workers) { path ->
         val share = if (arguments.consumer) Share.LIBRARIES else Share.ALL
         val result = run(path, share, arguments.consumer)
-        if (result.outcome == Outcome.FAIL && run(path, Share.NONE, arguments.consumer).outcome != Outcome.PASS) Result(Outcome.SKIPPED, "fails with K2 alone")
+        if (result.outcome == Outcome.FAIL && run(path, Share.NONE, arguments.consumer).outcome != Outcome.PASS) Result(Outcome.SKIPPED, "fails with K2 alone: ${result.detail}")
         else if (result.outcome == Outcome.FAIL && path in differs) Result(Outcome.DIFFERS, result.detail)
         else result
     }

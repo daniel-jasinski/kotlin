@@ -39,10 +39,12 @@ run_harness() {
     echo "Report: $report"
     # The framework resolves test data relative to the checkout.
     cd "$root/../.."
-    java "${access[@]}" -Xmx3g -Djava.io.tmpdir="$out/tmp" -Didea.home.path="$out" -Didea.ignore.disabled.plugins=true \
+    java "${access[@]}" --add-opens java.base/java.lang=ALL-UNNAMED -Xmx3g -Djava.io.tmpdir="$out/tmp" -Didea.home.path="$out" -Didea.ignore.disabled.plugins=true \
         -Dkotlin.environment.keepalive=true \
         -Ddirect.jvm.classpath="$out/bridge.jar:$out/core.jar:$out/frontend.jar:$KOTLIN_CP" \
         -Ddirect.jvm.annotations="$(library annotations)" \
+        -Dkotlin.mockJDK.annotations.path="$(library annotations)" \
+        -Dkotlin.full.stdlib.path="$(library kotlin-stdlib)" -Dkotlin.reflect.jar.path="$(library kotlin-reflect)" \
         -Ddirect.jvm.k2.verdicts="$build/k2-verdicts" \
         -Ddirect.jvm.k2.flags="-no-stdlib -no-reflect -jvm-target 25 ${stockFlags[*]}" \
         -Dorg.jetbrains.kotlin.test.kotlin-stdlib="$(library kotlin-stdlib)" \

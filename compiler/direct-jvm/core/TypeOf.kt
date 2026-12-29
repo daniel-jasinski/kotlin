@@ -46,6 +46,7 @@ internal class TypeOf(private val g: MethodGen) {
     private fun value(t: Type, inBound: Boolean) {
         val given = when (t) {
             is FlexType -> {
+                if (t.lower == t.upper) return value(settled(t.lower), inBound)
                 value(settled(t.lower), inBound)
                 value(settled(t.upper), inBound)
                 return reflection("platformType", "($KTYPE$KTYPE)$KTYPE")
