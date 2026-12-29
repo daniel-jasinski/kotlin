@@ -15,7 +15,7 @@ internal class LocalNames(private val file: SourceFile) {
         ast.each(0) { n -> if (ast.kind(n) == CLASS || ast.kind(n) == OBJECT_DECLARATION) type(n, prefix() + ast.name(n)) else declaration(n, file.facade) }
     }
 
-    /** The name of a class or callable reference at a node. */
+    /** The name of a class, lambda or callable reference at a node. */
     fun of(n: Int): String = names[n] ?: decline("local class without a name")
 
     /** Whether the number in the name stands for something in the source. */
@@ -44,7 +44,7 @@ internal class LocalNames(private val file: SourceFile) {
     private fun declaration(n: Int, around: String) {
         when (ast.kind(n)) {
             FUNCTION -> {
-                val own = ast.name(n).let { if (it.isEmpty()) number(around) else around + "$" + sanitize(it) }
+                val own = ast.name(n).let { if (it.isEmpty()) number(around).also { own -> names[n] = own } else around + "$" + sanitize(it) }
                 // The class that keeps the state of a suspend function.
                 if (ast.modifier(n, KW_SUSPEND)) number(own)
                 children(n, own)
@@ -71,7 +71,7 @@ internal class LocalNames(private val file: SourceFile) {
                 ast.each(ast.child(body, SUPER_TYPE_LIST)) { children(it, if (ast.kind(it) == SUPER_TYPE_CALL_ENTRY) around else own) }
                 ast.each(ast.child(body, CLASS_BODY)) { member(it, own) }
             }
-            LAMBDA_EXPRESSION -> children(ast.child(n, FUNCTION_LITERAL), number(around))
+            LAMBDA_EXPRESSION -> { val own = number(around); names[n] = own; children(ast.child(n, FUNCTION_LITERAL), own) }
             CALLABLE_REFERENCE_EXPRESSION -> { val own = number(around); names[n] = own; children(n, own) }
             MODIFIER_LIST, TYPE_REFERENCE, TYPE_ARGUMENT_LIST -> Unit
             else -> children(n, around)

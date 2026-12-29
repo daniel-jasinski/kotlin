@@ -601,7 +601,12 @@ class Module(val name: String, val library: Library) {
             val fine = when {
                 ast.has(a, MUL) -> false
                 outer && ast.kind(e) == DOT_QUALIFIED_EXPRESSION && (if (name == null) i == 2 else name == "level") ->
-                    level(ast, e) == "WARNING" || level(ast, e) != null && ast.kind(ast.parent(ast.parent(n))) in setOf(FUNCTION, PROPERTY, CLASS, OBJECT_DECLARATION)
+                    when (level(ast, e)) {
+                        "WARNING" -> true
+                        "ERROR" -> ast.kind(ast.parent(ast.parent(n))) in setOf(FUNCTION, PROPERTY, CLASS, OBJECT_DECLARATION, ENUM_ENTRY, PRIMARY_CONSTRUCTOR, SECONDARY_CONSTRUCTOR, PROPERTY_ACCESSOR)
+                        "HIDDEN" -> ast.kind(ast.parent(ast.parent(n))) in setOf(FUNCTION, PROPERTY, CLASS, OBJECT_DECLARATION) && !ast.has(n, ANNOTATION_TARGET)
+                        else -> false
+                    }
                 plainText(ast, e) -> if (outer) (if (name == null) i == 0 else name == "message") else name == null || name == "expression"
                 outer && ast.kind(e) == CALL_EXPRESSION && ast.name(ast.first(e)) == "ReplaceWith" && (if (name == null) i == 1 else name == "replaceWith") -> { deprecation(ast, e, false); true }
                 else -> false

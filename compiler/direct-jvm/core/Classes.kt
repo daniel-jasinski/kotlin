@@ -364,12 +364,10 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
      * itself takes and returns, [erased] what the interface asks for.
      */
     fun lambdaClass(beside: ClassGen, from: MethodGen, iface: String, method: String, erased: String, spec: String, e: LambdaExpr, b: Body, outer: ClassSymbol?, signature: String?): String {
-        val plain = e.sam != null
-        val parent = if (plain) "java/lang/Object" else "kotlin/jvm/internal/Lambda"
-        val base = if (beside.symbol == null && !beside.isFacade) beside.name else beside.name + "$" + sanitize(from.plainName)
-        val gen = synthetic(beside, from, base, parent, listOf(iface), access = 0, signature = signature)
+        val base = if (beside.symbol == null && !beside.isFacade) beside.name else beside.name + "$" + sanitize(from.plainName.removeSuffix("\$default"))
+        val gen = synthetic(beside, from, base, "java/lang/Object", listOf(iface), e.name?.takeIf { it.startsWith("$base$") }, access = 0, signature = signature)
         gen.inside(beside, from.name, from.desc)
-        gen.lambda(parent, method, erased, spec, e, b, outer, from.env)
+        gen.lambda(method, erased, spec, e, b, outer, from.env)
         return gen.name
     }
 
@@ -642,7 +640,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
 
     /** What the class of a lambda keeps of the code around it. */
     fun capturedFields(b: Body, outer: ClassSymbol?): List<Pair<String, String>> =
-        listOfNotNull(outer?.let { "this$0" to "L${it.jvmName};" }) + b.captures.mapIndexed { i, l -> captureName(l, i) to raw(module.travel(l)) }
+        listOfNotNull(outer?.let { "this$0" to "L${it.jvmName};" }) + b.captures.map { l -> b.captureNames.getValue(l) to raw(module.travel(l)) }
 
     /** Makes the code of a lambda in a class of its own read from its fields what is not in the lambda. */
     fun lambdaEnv(g: MethodGen, b: Body, outer: ClassSymbol?, from: Env) {
@@ -657,22 +655,22 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         }
         g.env = Env(null, self, from.types)
         g.env.early = b.early
-        b.captures.forEachIndexed { i, l -> g.env.slots[l] = Slot(-1, slotDesc(l.type, from.types), module.closures.isCell(l), captureName(l, i)) }
+        for (l in b.captures) g.env.slots[l] = Slot(-1, slotDesc(l.type, from.types), module.closures.isCell(l), b.captureNames.getValue(l))
     }
 
-    fun lambda(parent: String, method: String, erased: String, spec: String, e: LambdaExpr, b: Body, outer: ClassSymbol?, from: Env) {
+    fun lambda(method: String, erased: String, spec: String, e: LambdaExpr, b: Body, outer: ClassSymbol?, from: Env) {
         val fields = capturedFields(b, outer)
         for ((n, d) in fields) declareField(FINAL or SYNTHETIC, n, d, null, null).visitEnd()
         method(PUBLIC, "<init>", "(" + fields.joinToString("") { it.second } + ")V", null) { g ->
             var at = 1
             for ((n, d) in fields) { g.load(OBJECT, 0); g.load(d, at); g.mv.visitFieldInsn(Opcodes.PUTFIELD, name, n, d); at += sizeOf(d) }
             g.load(OBJECT, 0)
-            if (parent == "java/lang/Object") g.special(parent, "<init>", "()V")
-            else { g.int(paramDescs(spec).size); g.special(parent, "<init>", "(I)V") }
+            g.special("java/lang/Object", "<init>", "()V")
             g.ret(NONE)
         }
         val back = spec.substringAfter(')')
-        method(PUBLIC or FINAL, method, spec, null) { g ->
+        val signature = SignatureWriter().method(emptyList(), e.frame.inputs.map { it.type }, e.frame.result.takeIf { back != NONE }, isBoxed(back))
+        method(PUBLIC or FINAL, method, spec, null, header = Header(signature, null, emptyList())) { g ->
             lambdaEnv(g, b, outer, from)
             checks(g, e, 1, paramDescs(spec))
             var at = 1
@@ -1506,7 +1504,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         renameFields(c, companion?.takeIf { !c.isInterface })
         if (c.inner) declareField(FINAL or SYNTHETIC, "this$0", "L${c.outer!!.jvmName};", null, null).visitEnd()
         else if (c.needsThis) declareField(FINAL or SYNTHETIC, "this$0", "L${local!!.parent!!.cls!!.jvmName};", null, null).visitEnd()
-        local?.captures?.forEachIndexed { i, l -> declareField(FINAL or SYNTHETIC, captureName(l, i), raw(module.travel(l)), null, null).visitEnd() }
+        local?.captures?.forEach { l -> declareField(FINAL or SYNTHETIC, local.captureNames.getValue(l), raw(module.travel(l)), null, null).visitEnd() }
         if (c.isObject && !c.companionObject) instanceField("INSTANCE", name)
         if (companion != null) instanceField(companion.name, companion.jvmName, companion.visibility == Visibility.PRIVATE)
         for (e in c.entries) declareField(PUBLIC or STATIC or FINAL or Opcodes.ACC_ENUM or if (e.deprecated) Opcodes.ACC_DEPRECATED else 0, e.name, "L$name;", null, null).let { out -> for (n in e.notes) write(n) { d, visible -> out.visitAnnotation(d, visible) }; out.visitEnd() }
@@ -1536,13 +1534,11 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         out.visitEnd()
     }
 
-    private fun captureName(l: Local, i: Int) = "$" + sanitize(l.name) + if (i == 0) "" else "$$i"
-
     /** Member code of a local class reads what the class captured from its fields. */
     fun captureFields(env: Env) {
         var c = symbol ?: return
         while (c.home != null) {
-            module.closures.of(c)?.captures?.forEachIndexed { i, l -> env.slots[l] = Slot(-1, slotDesc(l.type), module.closures.isCell(l), captureName(l, i), c) }
+            module.closures.of(c)?.let { b -> for (l in b.captures) env.slots[l] = Slot(-1, slotDesc(l.type), module.closures.isCell(l), b.captureNames.getValue(l), c) }
             c = if (c.inner) c.outer as? SourceClass ?: return else return
         }
     }
@@ -1624,10 +1620,10 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             val own = descs.drop((if (enum) 2 else 0) + if (c.inner || c.needsThis) 1 else 0).take(f.params.size)
             bind(g, frame, at, own)
             var next = at + own.sumOf { sizeOf(it) }
-            body?.captures?.forEachIndexed { i, l ->
+            body?.captures?.forEach { l ->
                 val d = module.travel(l)
                 g.env.slots[l] = Slot(next, slotDesc(l.type), module.closures.isCell(l))
-                if (fields) { g.load(OBJECT, 0); g.load(d, next); g.mv.visitFieldInsn(Opcodes.PUTFIELD, name, captureName(l, i), d) }
+                if (fields) { g.load(OBJECT, 0); g.load(d, next); g.mv.visitFieldInsn(Opcodes.PUTFIELD, name, body.captureNames.getValue(l), d) }
                 next += sizeOf(d)
             }
             return at to own

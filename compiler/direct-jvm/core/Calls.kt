@@ -670,7 +670,6 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         if (all.size == 1) return all[0]
         val distinct = all.distinctBy { it.candidate.fn }
         if (distinct.size == 1) return distinct[0]
-        if (distinct.any { it.contexts.isNotEmpty() }) decline("overload with context parameters")
         if (args.any(::isReference)) {
             return byReference(distinct, args, types)
         }
@@ -765,7 +764,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         return best.singleOrNull { a -> best.none { b -> a !== b && beats(b, a) } }
     }
 
-    private fun unfilled(a: Applied): Int = a.candidate.fn.params.indices.count { it !in a.slots && a.candidate.fn.params[it].vararg == null }
+    private fun unfilled(a: Applied): Int = (a.candidate.fn.contexts until a.candidate.fn.params.size).count { it !in a.slots && a.candidate.fn.params[it].vararg == null }
 
     private fun noLessSpecific(a: Applied, b: Applied, args: List<CallArg>): Boolean {
         val f = a.candidate.fn

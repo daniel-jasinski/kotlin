@@ -550,7 +550,6 @@ class Checks(private val module: Module) {
         if (f.isInline) {
             if (!f.isSuspend && f.params.any { !it.noinline && !it.crossinline && it.type.classType?.symbol?.isSuspendFunction == true }) decline("inline suspend parameter")
             if (c != null && !f.closed) decline("open inline function")
-            if (ast.children(ast.child(f.node, VALUE_PARAMETER_LIST), VALUE_PARAMETER).any { ast.has(it, EQ) } && f.params.any { it.default && it.type.classType?.symbol is FunctionClass }) decline("inline default lambda")
         }
         for (n in ast.children(ast.child(f.node, VALUE_PARAMETER_LIST), VALUE_PARAMETER)) {
             val pm = modifiers(ast, n, setOf(KW_VARARG, KW_NOINLINE, KW_CROSSINLINE))

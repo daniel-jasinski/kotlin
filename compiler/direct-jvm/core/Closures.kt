@@ -18,6 +18,15 @@ internal val Expr.real: Expr get() = when (this) {
 internal class Body(val kind: Kind, val parent: Body?, val cls: SourceClass?) {
     enum class Kind { METHOD, LAMBDA, FUNCTION, CLASS }
     val captures = LinkedHashSet<Local>()
+
+    /** The names of the fields for [captures]. The inliner of K2 finds what it has to replace by them. */
+    val captureNames: Map<Local, String> by lazy(LazyThreadSafetyMode.NONE) {
+        val used = HashSet<String>()
+        captures.associateWith { l ->
+            val base = if (l.name.startsWith("\$this\$")) "\$this_" + l.name.removePrefix("\$this\$") else "$" + l.name
+            generateSequence(0) { it + 1 }.map { if (it == 0) base else base + "$" + it }.first(used::add)
+        }
+    }
     var usesThis = false
 
     /** The class whose constructor made this before calling its super constructor. No code in here can use that instance. */

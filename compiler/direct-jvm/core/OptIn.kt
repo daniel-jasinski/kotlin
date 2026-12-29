@@ -43,17 +43,31 @@ private fun Module.declared(s: CallableSymbol): List<String> {
     val c = s.owner as? SourceClass
     val scope = c?.staticInside ?: file.scope
     val node = if (s is FunctionSymbol) s.node else (s as PropertySymbol).node
-    if (node >= 0) return markers(file, node, scope)
+    if (node >= 0) return markers(file, node, scope, null)
     // What the compiler adds to a data class shows what its properties hold.
     return if (c != null && c.data) c.primary!!.params.flatMap { markers(file, it.node, scope) } else emptyList()
 }
 
-/** The opt-in markers among the annotations of a declaration whose violation is an error. */
-internal fun Module.markers(file: SourceFile, node: Int, scope: Scope): List<String> {
+/** The opt-in markers that a call of the getter, or with [setter] of the setter, needs beside those of the property. */
+internal fun Module.accessorNeeds(p: PropertySymbol, setter: Boolean): List<String> {
+    if (p.origin != Origin.SOURCE) return (if (setter) p.setter else p.getter)?.optIn.orEmpty()
+    val file = p.file ?: return emptyList()
+    val scope = (p.owner as? SourceClass)?.staticInside ?: file.scope
+    val node = if (setter) p.setterNode else p.getterNode
+    return (if (p.node < 0) emptyList() else markers(file, p.node, scope, if (setter) "set" else "get")) + if (node < 0) emptyList() else markers(file, node, scope)
+}
+
+/**
+ * The opt-in markers among the annotations of a declaration whose violation
+ * is an error. [site] is the accessor that they are written for.
+ */
+internal fun Module.markers(file: SourceFile, node: Int, scope: Scope, site: String? = null): List<String> {
     val ast = file.ast
     val list = ast.child(node, MODIFIER_LIST)
     if (list < 0 || !ast.has(list, ANNOTATION_ENTRY)) return emptyList()
     return ast.children(list, ANNOTATION_ENTRY).mapNotNull { a ->
+        val target = ast.child(a, ANNOTATION_TARGET).let { if (it < 0) null else ast.raw(it).trim().removeSuffix(":").trim() }
+        if (target.takeIf { it == "get" || it == "set" } != site) return@mapNotNull null
         val name = annotationName(ast, a)
         // No code can use a hidden function or property, so that the mark is for classes.
         if (name == "Deprecated" && deprecationLevel(ast, a) != "WARNING") return@mapNotNull FORBIDDEN

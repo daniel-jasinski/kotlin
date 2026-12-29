@@ -30,8 +30,12 @@ internal class Slot(val index: Int, val desc: String, val cell: Boolean, val fie
 internal class Self(val cls: ClassSymbol, val slot: Int, val desc: String = "L${cls.jvmName};")
 internal class InlineLambda(val lambda: LambdaExpr, val env: Env)
 
-/** Where a `return` goes when its function has no JVM method of its own. Of the [held] values, the first [saved] are in locals there and not on the stack. */
-internal class Target(val end: Label, val slot: Int, val desc: String, val held: Int, val saved: Int, val tries: Int)
+/**
+ * Where a `return` goes when its function has no JVM method of its own. It
+ * leaves its value on the stack, above the [held] values. The first [saved] of
+ * those are in locals there.
+ */
+internal class Target(val end: Label, val desc: String, val held: Int, val saved: Int, val tries: Int)
 
 internal class Env(val parent: Env?, val self: Self?, val types: Subst) {
     val slots = HashMap<Local, Slot>()
@@ -1912,7 +1916,6 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val target = env.target(e.target)
         val d = target?.desc ?: result
         val depth = target?.tries ?: 0
-        val slot = target?.slot ?: -1
         val type = e.target.result ?: Builtins.unit
         if (e.value != null) {
             if (d == NONE) gen(e.value, NONE) else if (isUnit(kotlin(type))) { gen(e.value, NONE); coerce(NONE, d) } else arg(e.value, type, d)
@@ -1920,9 +1923,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         // A lambda without a result returns at its closing brace.
         back(if (target == null && e.value != null && e.target.isLambda && isUnit(kotlin(type))) e.target.end else e.line)
         if (target != null) {
-            if (d != NONE) store(d, slot)
+            val direct = d == NONE || tries.size == depth && held.size == target.held && saved() == target.saved
+            val slot = if (direct) -1 else alloc(d).also { store(d, it) }
             leave(depth) {
                 unwind(target.held, target.saved)
+                if (!direct) load(d, slot)
                 mv.visitJumpInsn(Opcodes.GOTO, target.end)
             }
         } else if (tries.isEmpty()) ret(d)
@@ -2073,10 +2078,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         // The interface passes an object where its own type is a type parameter. A value class arrives in its box.
         val own = params.indices.map { i -> descOf(params[i].type, env.types).let { if (isMarked(it) && !isMarked(erasedParams[i])) boxed(it) else it } }
         if (travels) {
-            val spec = "(${own.joinToString("")})" + if (isUnit(result)) NONE else back
+            val spec = "(${own.joinToString("")})" + if (isUnit(result)) NONE else if (e.sam == null) boxed(back) else back
             val outer = if (body.usesThis) body.cls ?: env.self!!.cls else null
             val fields = body.captures.map { travel(it) }
-            val signature = if (e.sam == null) SignatureWriter().functionClass("kotlin/jvm/internal/Lambda", settled(e.type) as ClassType) else null
+            val signature = if (e.sam == null) SignatureWriter().functionClass("java/lang/Object", settled(e.type) as ClassType) else null
             val name = out.lambdaClass(cls, this, owner, method, erased, spec, e, body, outer, signature)
             reify(name)
             if (outer == null && fields.isEmpty()) mv.visitFieldInsn(Opcodes.GETSTATIC, name, "INSTANCE", "L$name;")
@@ -2205,14 +2210,12 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val t = settled(f.result!!)
         val d = if (isUnit(t)) NONE else descOf(t, inner.types)
         val end = Mark()
-        val slot = if (d == NONE) -1 else alloc(d)
-        inner.targets[f] = Target(end, slot, d, held.size, saved(), tries.size)
+        inner.targets[f] = Target(end, d, held.size, saved(), tries.size)
         val body = f.body!!
         gen(body, NONE)
-        if (d != NONE && !body.type.isClass("kotlin/Nothing")) { coerce(NONE, d); store(d, slot) }
+        if (d != NONE && !body.type.isClass("kotlin/Nothing")) coerce(NONE, d)
         lastLine = -1
         mv.visitLabel(end)
-        if (d != NONE) load(d, slot)
         return d
     }
 
@@ -2280,6 +2283,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         env = inner
         for ((i, l) in frame.params.withIndex()) if (l !in inner.slots && l !in inner.lambdas) {
             if (!f.params[i].default) decline("missing argument")
+            if (plan.inlined[i]) { inner.lambdas[l] = InlineLambda(frame.defaults.getValue(l).real as LambdaExpr, inner); continue }
             val d = desc(l.type)
             arg(frame.defaults.getValue(l), l.type, d)
             val slot = alloc(d)

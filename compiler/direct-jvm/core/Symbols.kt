@@ -405,6 +405,9 @@ class PropertySymbol(name: String) : CallableSymbol(name) {
 /** [base] is the name as far as it does not depend on the type of the property, which its body may have to tell. */
 class Accessor(val base: String, val desc: String?, private val mangled: (() -> String)? = null) {
     var traits: Traits? = null
+
+    /** The opt-in markers a library puts on the accessor alone. */
+    var optIn: List<String> = emptyList()
     val name: String by lazy(LazyThreadSafetyMode.PUBLICATION) { mangled?.invoke() ?: base }
 }
 

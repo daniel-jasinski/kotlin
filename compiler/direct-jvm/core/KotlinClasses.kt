@@ -280,6 +280,7 @@ class ProtoSource(
             }
         }
         if (signature.hasSetter()) symbol.setter = Accessor(names.getString(signature.setter.name), names.getString(signature.setter.desc))
+        for (a in listOfNotNull(symbol.getter, symbol.setter)) a.optIn = file.method(a.base, a.desc!!)?.annotations?.let(::optIn).orEmpty()
         val own = if (signature.hasSyntheticMethod()) file.method(names.getString(signature.syntheticMethod.name), names.getString(signature.syntheticMethod.desc)) else null
         if (own != null) annotate(symbol, own.annotations)
         if (owner?.isObject == true) for (a in listOfNotNull(symbol.getter, symbol.setter))

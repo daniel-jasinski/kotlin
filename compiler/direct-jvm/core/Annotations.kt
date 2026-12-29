@@ -26,7 +26,7 @@ private val copying = setOf("kotlin/ConsistentCopyVisibility", "kotlin/ExposedCo
 
 /** What the declaration of an opt-in marker may not list, and the places where the compiler takes one. */
 private val unmarkable = setOf("EXPRESSION", "FILE", "TYPE", "TYPE_PARAMETER")
-private val marked = setOf("CLASS", "ANNOTATION_CLASS", "FUNCTION", "CONSTRUCTOR", "PROPERTY")
+private val marked = setOf("CLASS", "ANNOTATION_CLASS", "FUNCTION", "CONSTRUCTOR", "PROPERTY", "PROPERTY_SETTER")
 
 /** Reads the rules of a compiled annotation class. */
 internal fun Library.annotationRules(c: ClassSymbol): AnnotationRules = rules.getOrPut(c.jvmName) {

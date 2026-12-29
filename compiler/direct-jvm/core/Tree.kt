@@ -95,6 +95,9 @@ class Compare(val op: Int, val left: Expr, val right: Expr, val byCall: Boolean 
 class LambdaExpr(val frame: Frame, override var type: Type) : Expr() {
     /** The functional interface the lambda implements, when it is not a Kotlin function type. */
     var sam: ClassType? = null
+
+    /** The name its class has in K2, for one from the source. */
+    var name: String? = null
 }
 
 /**

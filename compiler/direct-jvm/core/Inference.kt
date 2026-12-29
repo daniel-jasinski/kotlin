@@ -244,7 +244,8 @@ class Infer {
         }
         // The declared bound of a parameter says what it can be, not what it is.
         if (v.uppers.drop(v.bounds).none { u -> zonk(u).let { !it.mentionsVar() } }) return null
-        val real = uppers.filter { it != Builtins.anyOrNull }
+        val some = v.uppers.any { u -> zonk(u).let { it is ClassType && !it.nullable } }
+        val real = uppers.filter { it != Builtins.anyOrNull }.map { if (some && it is ClassType) it.with(false) else it }
         if (real.isEmpty()) return Builtins.anyOrNull
         if (real.any { it is CapturedType }) decline("nothing but a captured type to infer from")
         return real.firstOrNull { u -> real.all { it === u || check { sub(u, it) } } } ?: if (real.count { it is ClassType && !it.symbol.isInterface } > 1) null else InterType(real)

@@ -25,6 +25,9 @@ private val conversions = setOf("toByte", "toShort", "toInt", "toLong", "toFloat
 /** Written by the JVM IR back end with a stable ABI. */
 private const val STABLE = 0x30
 
+/** Marks a class that code in other modules can take along with an inline function. */
+private const val PUBLIC_ABI = 0x80
+
 /**
  * The Kotlin view of one class file: the declarations as other Kotlin code and
  * reflection see them. Strings are numbered in the order they are first
@@ -454,8 +457,9 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
     fun write() {
         val symbol = gen.symbol
         when {
-            symbol != null -> annotation(gen.cw, CLASS_KIND, STABLE, JvmProtoBufUtil.writeData(classProto(symbol), strings))
+            symbol != null -> annotation(gen.cw, CLASS_KIND, if (gen.travels) STABLE or PUBLIC_ABI else STABLE, JvmProtoBufUtil.writeData(classProto(symbol), strings))
             gen.isFacade -> annotation(gen.cw, FILE_KIND, STABLE, JvmProtoBufUtil.writeData(fileProto(gen.file), strings))
+            gen.travels -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or PUBLIC_ABI or (ProtoBuf.Visibility.PUBLIC_VALUE shl 8), null)
             else -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or ((if (gen.known) ProtoBuf.Visibility.PUBLIC_VALUE else ProtoBuf.Visibility.LOCAL_VALUE) shl 8), null)
         }
     }

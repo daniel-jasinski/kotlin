@@ -225,9 +225,9 @@ internal class InlinePlans(private val module: Module) {
     private fun source(e: Call, f: FunctionSymbol): Plan? {
         analyze(f)
         val frame = f.frame ?: decline("inline function without a body")
-        val lambdas = BooleanArray(f.params.size) { i -> candidate(f.params[i], e.args[i]) && !frame.params[i].escapes }
+        val lambdas = BooleanArray(f.params.size) { i -> candidate(f.params[i], e.args[i] ?: frame.defaults[frame.params[i]]) && !frame.params[i].escapes }
         for (i in lambdas.indices) if (!lambdas[i] && (e.args[i]?.real as? LambdaExpr)?.frame?.returnsOut == true) decline("return from a lambda that is not inlined")
-        val must = f.typeParams.any { it.reified } || handed(e) || lambdas.any { it }
+        val must = f.typeParams.any { it.reified } || handed(e) || lambdas.indices.any { lambdas[it] && e.args[it] != null }
         if (!must && classes.getOrPut(f) { frame.body?.let(::makesClass) == true }) return null
         checkReified(f, e.typeArgs)
         return Plan(lambdas, null)

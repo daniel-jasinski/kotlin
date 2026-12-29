@@ -393,17 +393,24 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         var holder = resolve(n, null, true).let { if (it is Deferred) full(n, null) else it }
         if (holder is Qualifier) holder = instance(holder)
         if (infer.zonk(holder.type).let { it is VarType || it.mentionsVar() && ast.kind(n) in setOf(IF, WHEN, TRY) }) decline("delegate inference")
-        val asked = infer.zonk(holder.type).classType?.takeIf { it.mentionsVar() }
+        var asked = infer.zonk(holder.type).classType?.takeIf { it.mentionsVar() }
         if (asked != null) {
+            // A provider stands for the delegate that it gives.
+            val provider = members(asked, "provideDelegate") { c, m -> c.allFunctions(m) }.filter { it.first.isOperator }
+            if (provider.isNotEmpty()) {
+                val (provide, owner) = provider.singleOrNull()?.takeIf { (f, _) -> f.receiver == null && f.contexts == 0 && f.typeParams.isEmpty() && f.params.size == 2 } ?: decline("delegate inference")
+                if (!infer.sub(on, substOf(owner)(provide.params[0].type))) decline("delegate inference")
+                asked = substOf(owner)(provide.result) as? ClassType ?: decline("delegate inference")
+            }
             // What the delegate asks of its receiver can determine its type arguments too.
             val (get, owner) = members(asked, "getValue") { c, m -> c.allFunctions(m) }.singleOrNull { it.first.receiver == null } ?: (null to null)
             if (get != null && get.params.size == 2 && get.typeParams.isEmpty()) {
-                if (members(asked, "provideDelegate") { c, m -> c.allFunctions(m) }.isNotEmpty() || !infer.sub(on, substOf(owner!!)(get.params[0].type))) decline("delegate inference")
+                if (!infer.sub(on, substOf(owner!!)(get.params[0].type))) decline("delegate inference")
             }
         }
         if (declared != null && infer.zonk(holder.type).mentionsVar()) {
             // The declared type can determine the delegate's own type arguments, as in `by lazy { null }`.
-            val lazy = infer.zonk(holder.type).classType
+            val lazy = asked
             if (lazy != null && lazy.symbol.id == "kotlin/Lazy") infer.sub(lazy.args[0].type, declared)
             else {
                 val (get, owner) = lazy?.let { t -> members(t, "getValue") { c, m -> c.allFunctions(m) } }?.singleOrNull { it.first.receiver == null } ?: decline("delegate inference")
@@ -533,7 +540,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 list.add(l)
                 if (p.default) {
                     if (f.isOverride) decline("default in an override")
-                    into.defaults[l] = full(ast.after(p.node, EQ), p.type).let { convertOrDecline(it, p.type) }
+                    val value = full(ast.after(p.node, EQ), p.type).let { convertOrDecline(it, p.type) }
+                    if (l.inlineable && (value.real !is LambdaExpr || f.isSuspend || l.type.classType?.symbol?.isSuspendFunction == true)) decline("default of an inline parameter")
+                    into.defaults[l] = value
                 }
                 if (i >= contexts.size || p.name != "_") locals().variables[p.name] = l
             }
@@ -1050,6 +1059,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun writeProperty(e: GetProp, declared: Type, value: Expr): Expr {
         val p = e.prop
         convertOrDecline(value, declared)
+        checkAccessor(p, setter = true)
         copied(p)
         val projected = e.receiver?.let { infer.zonk(it.type) }.let { if (it is FlexType) it.lower else it }
         if (projected is ClassType && projected.args.any { it.variance != Variance.INV || it.type is CapturedType } && p.type !is ClassType) decline("write through a projection")
@@ -1328,6 +1338,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val values = p.contextParams.map { contextValue(subst(it.type)) ?: run { infer.rollback(m); return null } }
         for (v in vars) if (v.fixed == null) infer.fix(v, infer.solve(v) ?: decline("not enough information to infer a type"))
         checkUse(p)
+        checkAccessor(p, setter = false)
         reached(p, dispatch, receiver)
         if (p.name == "isInitialized" && p.pack == "kotlin" && p.origin != Origin.SOURCE) return isInitialized(receiver)
         val t = infer.approximate(infer.zonk(subst(p.type)), true)
@@ -1376,6 +1387,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         module.checkUse(file, if (here >= 0) here else root, module.needs(s))
     }
 
+    private fun checkAccessor(p: PropertySymbol, setter: Boolean) {
+        val needed = module.accessorNeeds(p, setter)
+        if (needed.isNotEmpty()) module.checkUse(file, if (here >= 0) here else root, Needs(needed, emptyList()))
+    }
+
     private fun checkUse(c: ClassSymbol) {
         if (c.optIn.isNotEmpty()) module.checkUse(file, if (here >= 0) here else root, Needs(emptyList(), c.optIn))
     }
@@ -1385,6 +1401,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     override fun readProperty(p: PropertySymbol, owner: ClassType?, dispatch: Expr?, receiver: Expr?): Expr {
         checkUse(p)
+        checkAccessor(p, setter = false)
         existing(dispatch)
         reached(p, dispatch, receiver)
         if (reach() > 0) copied(p)
@@ -1978,6 +1995,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun orNull(t: Type): Type = (if (t is LitType) t.default() else t).with(true)
 
+    private fun concrete(c: ClassSymbol, name: String, called: Boolean): Boolean =
+        ((if (called) c.allFunctions(name) else emptyList()) + c.allProperties(name)).any { it.symbol.modality != Modality.ABSTRACT && !(c.isInterface && it.symbol.owner === Builtins.any.symbol) }
+
     private fun superSelect(left: Int, right: Int, expected: Type?, dependent: Boolean): Expr {
         val label = label(left)
         unambiguous(label)
@@ -1992,8 +2012,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val name = ast.name(if (ast.kind(right) == CALL_EXPRESSION) ast.first(right) else right)
         val withName = parents.filter { p -> if (ast.kind(right) == CALL_EXPRESSION) p.symbol.allFunctions(name).isNotEmpty() || p.symbol.allProperties(name).isNotEmpty() else p.symbol.allProperties(name).isNotEmpty() }
         val real = withName.filter { p -> !(p.symbol === Builtins.any.symbol && withName.size > 1) }
-        if (real.size > 1) decline("ambiguous super")
-        val parent = real.singleOrNull() ?: decline("unresolved super member")
+        // Of several parents with the member, the one with code for it counts, unless a parent below it has none.
+        val concrete = if (real.size < 2) real else real.filter { p -> concrete(p.symbol, name, ast.kind(right) == CALL_EXPRESSION) }
+        val parent = concrete.filter { p -> real.none { it !in concrete && it.symbol.ancestry.containsKey(p.symbol) } }.ifEmpty { real }
+            .let { if (it.size > 1) decline("ambiguous super") else it.singleOrNull() } ?: decline("unresolved super member")
         val self = SuperRef(c, parent)
         if (ast.kind(right) == REFERENCE_EXPRESSION) {
             val e = memberProperties(self, name).singleOrNull() as? GetProp ?: synthetic(self, name) as? GetProp ?: decline("unresolved super member")
@@ -2564,7 +2586,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val implicit = params.toList()
             if (receiver && (contexts > 0 || explicit.size != given.size)) {
                 val t = given.removeAt(0)
-                val self = Local("\$this\$lambda", t, false)
+                val self = Local("\$this\$${f.label ?: "lambda"}", t, false)
                 self.owner = f
                 f.receiver = self
                 types.add(t)
@@ -2618,7 +2640,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val symbol = library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + arity) ?: decline("large function type")
         val type = ClassType(symbol, types.map { Arg(Variance.INV, it) } + Arg(Variance.INV, f.result!!), false, f.receiver != null, contexts = contexts)
         f.end = ast.line(ast.end(n) - 1)
-        return LambdaExpr(f, type).also { it.line = ast.line(ast.start(n)) }
+        return LambdaExpr(f, type).also { it.line = ast.line(ast.start(n)); it.name = file.localNames.of(n) }
     }
 
     override fun runsOnce(node: Int) { onceNodes.add(node) }
@@ -2834,9 +2856,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         } else {
             c = module.classifier(calleeText(left), scope) as? ClassSymbol ?: decline("generic class reference")
             val args = ast.children(ast.child(left, TYPE_ARGUMENT_LIST), TYPE_PROJECTION).map {
-                if (ast.has(it, MUL) || ast.has(it, MODIFIER_LIST)) decline("projected type argument")
-                Arg(Variance.INV, module.typeOf(file, ast.child(it, TYPE_REFERENCE), scope))
+                if (ast.has(it, MODIFIER_LIST)) decline("projected type argument")
+                if (ast.has(it, MUL)) Arg(Variance.STAR, Builtins.anyOrNull) else Arg(Variance.INV, module.typeOf(file, ast.child(it, TYPE_REFERENCE), scope))
             }
+            if (args.any { it.variance == Variance.STAR } && c.allFunctions(name).map { it.symbol }.plus(c.allProperties(name).map { it.symbol }).any { s ->
+                    s.owner!!.params.isNotEmpty() && (listOfNotNull(s.receiver) + (if (s is FunctionSymbol) s.params.map { it.type } + s.result else listOf((s as PropertySymbol).type))).any { t -> Subst.of(s.owner!!.params, s.owner!!.params.map { Builtins.unit })(t) != t }
+                }) decline("projected type argument")
             if (args.size != c.params.size || c.inner) decline("type argument count")
             type = ClassType(c, args, nullable)
             module.bodies.checkBounds(type)
