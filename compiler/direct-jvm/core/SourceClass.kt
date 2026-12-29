@@ -271,7 +271,7 @@ class SourceClass(
             p.node = n
             p.pack = pack
             p.param = param
-            p.type = param.type
+            p.type = module.declaredType(file, ast.child(n, TYPE_REFERENCE), if (kind == ClassKind.ENUM) header else ClassScope(this, header, static = true)).let { if (param.vararg == null) it else param.type }
             p.isVar = ast.has(n, KW_VAR)
             p.isOverride = ast.modifier(n, KW_OVERRIDE)
             p.visibility = module.visibility(ast, n)
@@ -297,7 +297,7 @@ class SourceClass(
                     add(p)
                     if (p.hasField || p.delegated || p.explicitField) initializers.add(n)
                 }
-                CLASS_INITIALIZER -> initializers.add(n)
+                CLASS_INITIALIZER -> { if (ast.has(n, MODIFIER_LIST)) decline("modifier of an initializer"); initializers.add(n) }
                 CLASS, OBJECT_DECLARATION, ENUM_ENTRY, SECONDARY_CONSTRUCTOR, MODIFIER_LIST, TYPEALIAS -> Unit
                 else -> decline("member ${kindNames[ast.kind(n)]}")
             }

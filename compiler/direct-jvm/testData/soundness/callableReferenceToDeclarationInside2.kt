@@ -1,0 +1,3 @@
+// K2: callable reference to 'private-in-class' declaration 'p' inside 'internal' inline declaration.
+private fun p() = 1
+internal inline fun t(): Any = ::p

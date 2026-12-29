@@ -344,6 +344,28 @@ the upstream diagnostics tests resolve such a dependency from source.
 The check says nothing about a module the compiler declines, so its
 weight grows with the number of `ACCEPTED` tests.
 
+## Isolation check
+
+A module of the soundness check is declined as soon as one of its errors
+is found, so a declined test with ten errors says nothing about nine of
+them. Run `bash isolate.sh` from this directory to test each marked
+error on its own. The check leaves out the statements and declarations
+with the other errors, and the top level declarations that the compiler
+refuses without an error. K2 judges what the compiler still accepts.
+
+```bash
+bash isolate.sh compiler/testData/diagnostics/tests/smartCasts
+```
+
+Without a path the script takes all diagnostics tests. `WORKERS` sets
+the number of threads, 4 by default. The run fails when it finds a
+program that K2 rejects or that crashes the compiler. The report names
+the error, the test and the line, and a directory beside it holds the
+programs. An error is proved when the compiler accepts the test without
+it and declines the test with it. The lines that start with `UNPROVED`
+name the kinds of errors in the lists of K2 that no test proves, with
+the number of places that have one.
+
 ## Mutation check
 
 The upstream tests say little about programs that are almost valid. Run

@@ -37,6 +37,9 @@ internal fun restricts(type: Type): Boolean = when (val t = settled(type)) {
  * function or lambda whose continuation is at hand, null outside of one.
  */
 internal class Suspension(private val frame: Frame?) {
+    /** How many calls of `withLock` are around the code at hand. The one for `synchronized` shows in the method. */
+    var locks = 0
+
     fun call(e: Call) {
         val f = e.fn
         val function = e.dispatch?.let { settled(it.type).classType?.symbol } as? FunctionClass
@@ -46,6 +49,7 @@ internal class Suspension(private val frame: Frame?) {
 
     fun check(receivers: List<Expr>) {
         if (frame == null) decline("suspend call outside a coroutine")
+        if (locks > 0) decline("suspend call in a monitor")
         frame.awaits = true
         val own = frame.receiver
         fun isOwn(e: Expr): Boolean = e.real.let { it is GetLocal && it.local === own || it is ThisRef && !frame.isLambda && it.owner === frame.symbol?.owner }

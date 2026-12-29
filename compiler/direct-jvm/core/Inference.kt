@@ -90,7 +90,7 @@ class Infer {
     fun zonk(t: Type): Type = when (t) {
         is VarType -> t.v.fixed?.let { f ->
             val z = zonk(f)
-            if (t.nullable) z.with(true) else if (t.definite) definite(z) else z
+            if (t.nullable) z.with(true) else if (t.definite) { if (z is InterType && z.parts.any { it is ParamType }) decline("intersection type that cannot be null"); definite(z) } else z
         } ?: t
         is ClassType -> if (t.args.isEmpty()) t else {
             var changed: ArrayList<Arg>? = null
@@ -194,6 +194,7 @@ class Infer {
 
     private fun subtype(a: Type, b: Type): Boolean {
         if (a == b) return true
+        if (b is FlexType && (b.upper as? VarType)?.definite == true && a is ClassType && a.nullable) return false
         if (b is FlexType && b.lower is VarType && a !is FlexType && a !is InterType) return if (a is VarType && a.definite) sub(a, b.upper)
             else if (a is LitType || a is CapturedType || a.mentionsVar()) lower(b.lower.v, a)
             else { if (a.nullable) push(b.lower.v.loose, a); lower(b.lower.v, flexible(definite(a), a.with(true))) }
@@ -251,6 +252,8 @@ class Infer {
             val p = view.args[i]
             val q = b.args[i]
             val declared = b.symbol.params[i].variance
+            // Only Java can say `List<? super String>`.
+            if (q.variance == Variance.IN && declared == Variance.OUT || q.variance == Variance.OUT && declared == Variance.IN) decline("conflicting projection")
             when {
                 q.variance == Variance.STAR -> true
                 p.variance == Variance.STAR -> when {

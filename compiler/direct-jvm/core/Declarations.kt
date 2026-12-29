@@ -455,7 +455,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
         fun receiver(frame: Frame) = frame.receiver?.let { GetLocal(it, it.type) } ?: self()
         val gr = resolver(p.file!!, p.node, accessorScope(p, get), get)
         val read = gr.delegateRead(GetField(field, if (owner == null) null else self(), field.type), p, receiver(get))
-        val type = p.declaredType ?: gr.inferredType(read)
+        val type = p.declaredType ?: gr.publicType(read, p)
         gr.convertOrDecline(read, type)
         p.delegateType = type
         get.result = type

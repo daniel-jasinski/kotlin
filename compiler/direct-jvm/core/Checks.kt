@@ -57,7 +57,7 @@ class Checks(private val module: Module) {
         if (KW_ANNOTATION in m && c.kind != ClassKind.ANNOTATION) decline("annotation modifier")
         if (c.kind == ClassKind.ANNOTATION) annotationClass(c, m)
         else if (c.isInterface && (c.primaryNode >= 0 || ast.has(ast.child(c.node, CLASS_BODY), SECONDARY_CONSTRUCTOR))) decline("interface constructor")
-        if ((c.isObject || c.anonymous) && (c.primaryNode >= 0 || ast.has(ast.child(c.node, CLASS_BODY), SECONDARY_CONSTRUCTOR) || ast.has(c.node, TYPE_PARAMETER_LIST))) decline("object constructor")
+        if ((c.isObject || c.anonymous || c.kind == ClassKind.ENUM_ENTRY) && (c.primaryNode >= 0 || ast.has(ast.child(c.node, CLASS_BODY), SECONDARY_CONSTRUCTOR) || ast.has(c.node, TYPE_PARAMETER_LIST))) decline("object constructor")
         if (c.kind == ClassKind.ENUM && ast.has(c.node, TYPE_PARAMETER_LIST)) decline("generic enum")
         for (p in c.primaryParams) {
             val pm = modifiers(ast, p, setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OVERRIDE, KW_OPEN, KW_FINAL, KW_VARARG))
@@ -88,7 +88,11 @@ class Checks(private val module: Module) {
         inconsistentSupertypes(c)
         variance(c)
         valueClass(c, m)
-        if (c.functional && (single(c) ?: decline("functional interface without one method")).symbol.typeParams.isNotEmpty()) decline("generic method of a functional interface")
+        if (c.functional) {
+            val method = (single(c) ?: decline("functional interface without one method")).symbol
+            if (method.typeParams.isNotEmpty()) decline("generic method of a functional interface")
+            if (method.params.indices.any { method.hasDefault(it) }) decline("default of a functional interface method")
+        }
         if (c.functional && (c.allProperties("functionDelegate").isNotEmpty() || c.allFunctions("getFunctionDelegate").isNotEmpty())) decline("functional interface member name")
         val names = HashSet<String>()
         for (k in c.nestedList) if (!names.add(k.name)) decline("redeclaration")
@@ -237,6 +241,7 @@ class Checks(private val module: Module) {
     }
 
     private fun checkBounds(p: TypeParam) {
+        if (p.bounds.any { b -> b is ClassType && (b.symbol.id == "kotlin/Array" || b.symbol.id in primitiveArrays) }) decline("array as a bound")
         if (p.bounds.count { it is ParamType } > 0 && p.bounds.size > 1) decline("bounds")
         val classes = p.bounds.filterIsInstance<ClassType>()
         if (classes.count { !it.symbol.isInterface } > 1) decline("several class bounds")
@@ -308,6 +313,7 @@ class Checks(private val module: Module) {
         for (p in c.allDeclaredProperties) if (p.receiver == null && (c.nestedList.any { it.name == p.name } || c.entries.any { it.name == p.name })) decline("redeclaration")
         for (name in c.aliases.keys) if (c.allDeclaredProperties.any { it.name == name } || c.allDeclaredFunctions.any { it.name == name } || c.entries.any { it.name == name }) decline("redeclaration")
         for (k in c.nestedList) for (f in c.allDeclaredFunctions) if (f.name == k.name && f.receiver == null && sameAsConstructor(f, k)) decline("conflicting overloads")
+        if (c.companion.let { k -> k is SourceClass && k.allDeclaredProperties.any { it.name == k.name && (it.isLateinit || it.jvmField) && it.type.classType?.symbol === k } }) decline("clash of JVM signatures")
         if (c.entries.any { it.name == "name" || it.name == "ordinal" }) decline("redeclaration")
         // Every map in Java has a `putAll`, which one with these types would override by chance.
         if (c.ancestry.keys.any { it.id == "kotlin/collections/Map" }) for (f in c.allDeclaredFunctions) if (f.name == "putAll" && !f.isOverride && f.params.singleOrNull()?.type?.classType?.args?.firstOrNull()?.variance == Variance.INV) decline("accidental override")
@@ -315,7 +321,7 @@ class Checks(private val module: Module) {
         for ((i, f) in c.allDeclaredFunctions.withIndex()) for (j in 0 until i) if (sameCalls(f, c.allDeclaredFunctions[j])) decline("conflicting overloads")
     }
 
-    private fun sameAsConstructor(f: FunctionSymbol, c: SourceClass): Boolean =
+    private fun sameAsConstructor(f: FunctionSymbol, c: ClassSymbol): Boolean =
         c.kind != ClassKind.INTERFACE && c.constructors.any { k -> k.params.size == f.params.size && covers(f, k) && covers(k, f) }
 
     /** Two functions that take the same calls, so that none is ever more specific than the other. */
@@ -424,12 +430,14 @@ class Checks(private val module: Module) {
             val s = substOf(t)
             for (other in c.supertypes) {
                 if (other.symbol === t.symbol) continue
+                fun fixed(m: CallableSymbol, k: CallableSymbol) { if (m.owner !== Builtins.any.symbol && k.modality == Modality.FINAL && !k.owner!!.isInterface) decline("final member and one of a delegate") }
                 val o = substOf(other)
                 for (name in names) {
                     for (m in t.symbol.allFunctions(name)) for (k in other.symbol.allFunctions(name)) {
                         val ms = substOf(s(m.owner) as ClassType)
                         val ks = substOf(o(k.owner) as ClassType)
                         if (k.symbol.visibility != Visibility.PRIVATE && overrides(m.symbol, ms, k.symbol, ks) && !c.declares(k.symbol)) {
+                            fixed(m.symbol, k.symbol)
                             if (c.delegated.any { it.symbol === other.symbol } && m.symbol.owner !== Builtins.any.symbol && k.symbol.owner !== Builtins.any.symbol) decline("member from two delegates")
                             result(m.symbol, ms, k.symbol, ks)
                         }
@@ -438,6 +446,7 @@ class Checks(private val module: Module) {
                         val ms = substOf(s(m.owner) as ClassType)
                         val ks = substOf(o(k.owner) as ClassType)
                         if (k.symbol.visibility != Visibility.PRIVATE && overridesProperty(m.symbol, ms, k.symbol, ks) && !c.declares(k.symbol)) {
+                            fixed(m.symbol, k.symbol)
                             if (c.delegated.any { it.symbol === other.symbol } && m.symbol.owner !== Builtins.any.symbol && k.symbol.owner !== Builtins.any.symbol) decline("member from two delegates")
                             result(m.symbol, ms, k.symbol, ks)
                         }
@@ -628,16 +637,16 @@ class Checks(private val module: Module) {
 
     fun file(file: SourceFile) {
         for (f in file.functions) for (g in module.ownFunctions(file.pack, f.name)) {
-            if (f === g || f.visibility == Visibility.PRIVATE && g.file !== file || g.visibility == Visibility.PRIVATE && g.file !== file) continue
+            if (f === g || f.visibility == Visibility.PRIVATE && g.visibility == Visibility.PRIVATE && g.file !== file) continue
             if (overrides(f, Subst.NONE, g, Subst.NONE) || sameCalls(f, g)) decline("conflicting overloads")
         }
         for (p in file.properties) for (q in module.ownProperties(file.pack, p.name)) {
-            if (p === q || (p.visibility == Visibility.PRIVATE || q.visibility == Visibility.PRIVATE) && q.file !== file) continue
+            if (p === q || p.visibility == Visibility.PRIVATE && q.visibility == Visibility.PRIVATE && q.file !== file) continue
             if (overridesProperty(p, Subst.NONE, q, Subst.NONE)) decline("redeclaration")
         }
         for (p in file.properties) if (p.receiver == null && module.ownClass(file.pack, p.name) != null) decline("redeclaration")
         for (f in file.functions) if (f.receiver == null) {
-            val c = module.ownClass(file.pack, f.name)?: continue
+            val c = module.classifier(file.pack, f.name) as? ClassSymbol ?: continue
             if (sameAsConstructor(f, c)) decline("conflicting overloads")
         }
         for (a in file.aliases) {
@@ -663,20 +672,23 @@ class Checks(private val module: Module) {
         if (a.target.classType?.symbol?.kind == ClassKind.ANNOTATION) decline("alias of an annotation")
     }
 
+    private fun hidden(c: ClassSymbol, file: SourceFile): Boolean = c.visibility == Visibility.PRIVATE && (c as? SourceClass)?.file !== file || c.visibility == Visibility.PROTECTED || c.origin != Origin.SOURCE && c.visibility == Visibility.INTERNAL || c.visibility == Visibility.PACKAGE
+
     private fun import(file: SourceFile, i: Import) {
         val around = module.classifierByPath(if (i.star) i.path else i.path.substringBeforeLast('/', "")) as? ClassSymbol
         if (around != null && FORBIDDEN in around.optIn && !module.suppressed(file, -1, "DEPRECATION_ERROR")) decline("deprecated declaration")
         val home = i.path.substringBeforeLast('/', "")
         val name = i.path.substringAfterLast('/')
+        var hidden = generateSequence(around) { it.outer }.any { hidden(it, file) }
+        if (hidden) decline("invisible import")
         if (i.star) {
             if (i.path.isEmpty() || !module.hasPackage(i.path) && module.classifierByPath(i.path) !is ClassSymbol) decline("unresolved import")
             if ((module.classifierByPath(i.path) as? ClassSymbol)?.isObject == true) decline("star import of an object")
             return
         }
         var known = false
-        var hidden = false
         when (val c = module.classifierByPath(i.path)) {
-            is ClassSymbol -> if (c.visibility == Visibility.PRIVATE && (c as? SourceClass)?.file !== file || c.visibility == Visibility.PROTECTED || c.origin != Origin.SOURCE && c.visibility == Visibility.INTERNAL || c.visibility == Visibility.PACKAGE) hidden = true else known = true
+            is ClassSymbol -> if (hidden(c, file)) hidden = true else known = true
             is AliasSymbol -> if (module.visible(c, file.scope, file)) known = true else hidden = true
         }
         // One name can stand for a class and for functions. One of them has to be visible.
@@ -723,7 +735,7 @@ class Checks(private val module: Module) {
         }
         for (p in f.params) {
             if ((p.noinline || p.crossinline) && p.type.classType?.symbol !is FunctionClass) decline("parameter modifier")
-            if (p.vararg != null && (p.vararg.classType?.symbol === Builtins.nothing.symbol || (p.vararg as? ParamType)?.param?.bounds?.any { it.classType?.symbol === Builtins.nothing.symbol } == true)) decline("vararg of Nothing")
+            if (ofNothing(p)) decline("vararg of Nothing")
             if (p.vararg?.classType?.symbol.let { it != null && it.value && it.id !in unsignedIntegers }) decline("vararg of a value class")
             if (f.isInline && !p.noinline && p.type.nullable && p.type.classType?.symbol is FunctionClass) decline("nullable inline parameter")
             bounds(p.type)
@@ -775,11 +787,13 @@ class Checks(private val module: Module) {
         f.receiver?.let { bounds(it) }
         for (p in f.params) {
             if (p.noinline || p.crossinline || f.file!!.ast.has(p.node, KW_VAL) || f.file!!.ast.has(p.node, KW_VAR)) decline("parameter modifier")
-            if (p.vararg?.classType?.symbol === Builtins.nothing.symbol) decline("vararg of Nothing")
+            if (ofNothing(p)) decline("vararg of Nothing")
             if (p.vararg?.classType?.symbol.let { it != null && it.value && it.id !in unsignedIntegers }) decline("vararg of a value class")
             bounds(p.type)
         }
     }
+
+    private fun ofNothing(p: Param): Boolean = p.vararg.let { it?.classType?.symbol === Builtins.nothing.symbol || (it as? ParamType)?.param?.bounds?.any { b -> b.classType?.symbol === Builtins.nothing.symbol } == true }
 
     private fun hiddenAnyMember(f: FunctionSymbol, c: SourceClass): Boolean = !f.isOverride && f.params.isEmpty() && f.name in setOf("getClass", "notify", "notifyAll", "wait") && c.name.isNotEmpty()
 
@@ -904,7 +918,8 @@ class Checks(private val module: Module) {
             if (!p.isVar || initialized || p.customGetter || p.setterNode >= 0 && p.setterFrame != null || p.delegated || p.receiver != null || admitsNull(p.type) || p.type.classType?.symbol.let { it != null && (it.id in primitives || it.value) }) decline("lateinit property")
         }
         if (p.jvmField && (p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true && (c.anonymous || c.companionObject && c.outer!!.isInterface) || p.type.classType?.symbol?.value == true)) decline("JvmField")
-        if (p.isVar && rank(p.setterVisibility) > rank(p.visibility)) decline("setter visibility")
+        if (p.isVar && (rank(p.setterVisibility) > rank(p.visibility) || setOf(p.setterVisibility, p.visibility) == setOf(Visibility.PROTECTED, Visibility.INTERNAL))) decline("setter visibility")
+        if (c?.isInterface == true && p.setterVisibility != p.visibility && p.modality == Modality.ABSTRACT) decline("setter visibility")
         if (p.setterVisibility == Visibility.PRIVATE && p.visibility != Visibility.PRIVATE && !p.closed) decline("private setter of an open property")
         for (q in p.typeParams) { checkBounds(q); if (p.receiver == null || !mentions(p.receiver!!, q)) decline("type parameter of a property"); if (q.reified || q.variance != Variance.INV) decline("type parameter of a property") }
         if (p.isVar && !p.closed && c != null && p.hasField && !initialized && !p.isLateinit) decline("open property without an initializer")

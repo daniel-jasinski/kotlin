@@ -80,7 +80,7 @@ private fun report(test: String, rule: String, error: String, before: String, af
 }
 
 /** The files of a test, or null for one whose settings only the test framework knows. */
-private fun split(test: File): List<Pair<String, String>>? {
+internal fun split(test: File): List<Pair<String, String>>? {
     val text = test.readText().replace(marks, "")
     if (directives.containsMatchIn(text)) return null
     val parts = ArrayList<Pair<String, StringBuilder>>()
@@ -96,10 +96,10 @@ private fun split(test: File): List<Pair<String, String>>? {
     return files.takeIf { list -> list.isNotEmpty() && list.all { it.first.endsWith(".kt") } }
 }
 
-private val marks = Regex("<!>|<!\\w+(\\(.*?\\))?((,|;) ?\\w+(\\(.*?\\))?)*!>")
+internal val marks = Regex("<!>|<!\\w+(\\(.*?\\))?((,|;) ?\\w+(\\(.*?\\))?)*!>")
 private val directives = Regex("^// ?!?(MODULE|LANGUAGE|API_VERSION|OPT_IN|FILE:.*\\.java|WITH_COROUTINES|WITH_REFLECT|KOTLIN_CONFIGURATION_FLAGS|JVM_TARGET|JDK_KIND|ALLOW_KOTLIN_PACKAGE|ALLOW_DANGEROUS|WITH_EXTRA|WITH_THIRD|CHECK_TYPE|EXPLICIT_API)|OPTIONAL_JVM_INLINE_ANNOTATION|^package kotlin\\b", RegexOption.MULTILINE)
 
-private fun <T> inFolder(parts: List<Pair<String, String>>, use: (Path, List<Path>) -> T): T {
+internal fun <T> inFolder(parts: List<Pair<String, String>>, use: (Path, List<Path>) -> T): T {
     val folder = Files.createTempDirectory("mutant")
     try {
         return use(folder, parts.map { (name, text) -> folder.resolve("in").resolve(name).also { Files.createDirectories(it.parent); Files.writeString(it, text) } })
@@ -108,7 +108,7 @@ private fun <T> inFolder(parts: List<Pair<String, String>>, use: (Path, List<Pat
     }
 }
 
-private fun ours(compiler: DirectCompiler, classpath: List<Path>, parts: List<Pair<String, String>>, classes: MutableMap<String, ByteArray> = HashMap()): String? = inFolder(parts) { _, sources ->
+internal fun ours(compiler: DirectCompiler, classpath: List<Path>, parts: List<Pair<String, String>>, classes: MutableMap<String, ByteArray> = HashMap()): String? = inFolder(parts) { _, sources ->
     try {
         for ((path, bytes) in compiler.compile(classpath, "main", sources, Options(emptyList()))) if (path.endsWith(".class")) classes[path.removeSuffix(".class").replace('/', '.')] = bytes
         null
@@ -138,7 +138,7 @@ private fun broken(classes: Map<String, ByteArray>, library: ClassLoader): Strin
 }
 
 /** The name of the first error that K2 has for the program. */
-private fun k2(classpath: List<Path>, parts: List<Pair<String, String>>): String? = inFolder(parts) { folder, sources ->
+internal fun k2(classpath: List<Path>, parts: List<Pair<String, String>>): String? = inFolder(parts) { folder, sources ->
     val messages = ByteArrayOutputStream()
     val code = PrintStream(messages).use {
         K2JVMCompiler().exec(

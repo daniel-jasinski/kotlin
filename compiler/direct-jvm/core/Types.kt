@@ -233,7 +233,7 @@ internal fun definite(t: Type): Type = when (t) {
     // A collection of Java stays one that may or may not change.
     is FlexType -> if (t.lower.symbol === t.upper.symbol) definite(t.lower) else FlexType(definite(t.lower), definite(t.upper))
     is VarType -> VarType(t.v, false, true)
-    is CapturedType -> CapturedType(t.arg, definite(t.upper))
+    is CapturedType -> CapturedType(t.lower?.takeIf { admitsNull(it) }?.let { Arg(Variance.IN, definite(it)) } ?: t.arg, definite(t.upper))
     is InterType -> InterType(t.parts.map { definite(it) })
 }
 

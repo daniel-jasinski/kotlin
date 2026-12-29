@@ -1,0 +1,3 @@
+// K2: type argument is not within its bounds: type parameter 'T#2 (of interface KClass<T : Any>)' must be subtype of 'Any', but actual: 'T#1 (o...
+import kotlin.reflect.KClass
+class C<T> { val x: KClass<T>? = null }

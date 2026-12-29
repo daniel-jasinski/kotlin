@@ -1,0 +1,3 @@
+// K2: type argument for reified type parameter 'T' was inferred to the intersection of ['Comparable<*>' & 'Serializable']. Reification of an in...
+inline fun <reified T> k(a: T, b: T) = T::class
+fun t() = k(1, "")

@@ -643,6 +643,7 @@ compiler/testData/codegen/box/innerClass/inheritanceMultipleModules3.kt
 compiler/testData/codegen/box/innerClass/multipleModules.kt
 compiler/testData/codegen/box/innerNested/considerPropertyInitValueFromNestedClass.kt
 compiler/testData/codegen/box/innerNested/protectedNestedClass.kt
+compiler/testData/codegen/box/ir/anonymousClassLeak.kt
 compiler/testData/codegen/box/ir/genericCompanion.kt
 compiler/testData/codegen/box/ir/kt40083.kt
 compiler/testData/codegen/box/ir/kt41765.kt

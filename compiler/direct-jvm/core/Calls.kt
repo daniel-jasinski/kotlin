@@ -255,7 +255,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     private fun ownFunctions(receiver: Expr, name: String): List<Candidate> {
         val t = infer.zonk(receiver.type)
         val inner = if (admitsNull(t)) null
-        else memberTypes(t).flatMap { m -> m.symbol.ancestry.keys }.firstNotNullOfOrNull { it.innerNamed(name) }
+        else memberTypes(t).firstNotNullOfOrNull { m -> m.symbol.innerOf(name) }
         return memberFunctions(receiver, name) + if (inner != null) innerConstructors(inner, receiver) else emptyList()
     }
 
@@ -402,7 +402,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     }
 
     /** The type that a value has without what the code before it has shown. */
-    private fun plainType(e: Expr): Type? = when (e) { is GetLocal -> e.local.type; is ThisRef -> e.owner.self; else -> null }
+    protected fun plainType(e: Expr): Type? = when (e) { is GetLocal -> e.local.type; is ThisRef -> e.owner.self; else -> null }
 
     /** Members of a value. Those of its own type that the class it turned out to be does not inherit count as well. */
     protected fun <S : CallableSymbol> membersOf(e: Expr, t: Type, name: String, find: (ClassSymbol, String) -> List<Member<S>>): List<Pair<S, ClassType>> {
@@ -482,6 +482,15 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         return nested(name)?.takeIf { it.inner && module.visible(it, scope, file) }
     }
 
+    /** The inner class of a name that a value of this class can create. A nested class hides one of a class above. */
+    private fun ClassSymbol.innerOf(name: String): ClassSymbol? {
+        for (c in ancestry.keys) {
+            c.innerNamed(name)?.let { return it }
+            if (!c.isInterface && c.nested(name)?.outer === c) return null
+        }
+        return null
+    }
+
     protected fun innerConstructors(c: ClassSymbol, outer: Expr): List<Candidate> {
         val view = memberTypes(outer.type).firstNotNullOfOrNull { infer.view(it, c.outer!!) } ?: return emptyList()
         return c.constructors.filter { canSee(it, null) }.map { Candidate(it, view, outer, null) }
@@ -530,19 +539,17 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val used = BooleanArray(params.size)
         for (i in 0 until contexts + extra) { if (i >= params.size) return null; used[i] = true }
         var at = contexts + extra
-        var named = false
+        // Whether each argument so far is where its parameter stands. One in front of a name can be the last of several for a vararg parameter.
+        var ordered = true
         for ((i, a) in args.withIndex()) {
             val slot = when {
                 a.trailing -> params.lastIndex.also { if (it < 0 || used[it] || params[it].vararg != null) return null }
                 a.name != null -> {
                     if (!fn.stableNames) return null
-                    named = true
-                    params.indexOfFirst { it.name == a.name }.also { if (it < 0 || used[it]) return null }
+                    params.indexOfFirst { it.name == a.name }.also { if (it < 0 || used[it]) return null; if (it != at) ordered = false }
                 }
                 else -> {
-                    // Positional arguments can follow named ones that stand in their own position.
-                    if (named) { while (at < params.size && used[at] && !(i > 0 && args[i - 1].name == null && slots[i - 1] == at)) at++; if (i > 0 && args[i - 1].name != null && slots[i - 1] != at - 1) return null }
-                    if (at >= params.size) return null
+                    if (!ordered || at >= params.size) return null
                     if (params[at].vararg != null) at else at++
                 }
             }
@@ -551,7 +558,6 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             if (a.name != null && slot == at) at++
             used[slot] = true
             slots[i] = slot
-            if (a.trailing.not() && a.name == null && params[slot].vararg != null) at = slot
         }
         var defaults = false
         for (i in params.indices) if (!used[i]) {

@@ -76,6 +76,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     // ---- statements ----
 
+    private fun literal(n: Int, value: Boolean): Boolean = if (ast.kind(n) == PARENTHESIZED) literal(ast.last(n), value) else ast.kind(n) == BOOLEAN_CONSTANT && ast.raw(n) == value.toString()
+
     /** Whether the value comes from branches, which decide on their types together. */
     private fun branches(n: Int): Boolean = when (ast.kind(n)) {
         IF, WHEN, TRY -> true
@@ -1223,6 +1225,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             decline("value reassigned")
         }
         if (!canSee(p, e.dispatch, p.setterVisibility)) decline("invisible setter")
+        // K2 asks about the setter of the declared type of the receiver.
+        if (p.setterVisibility == Visibility.PROTECTED && p.visibility != Visibility.PROTECTED && e.dispatch?.let { d -> plainType(d).let { it != null && infer.zonk(it) != infer.zonk(d.type) } } == true) decline("invisible setter")
         if (p.origin == Origin.JAVA && p.javaGetter != null && p.javaSetter == null) decline("value reassigned")
         if (k != null) flow = flow.forget(k)
         return SetProp(p, e.dispatch, e.receiver, value, e.viaSuper).also { it.contexts = e.contexts }
@@ -1244,7 +1248,34 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun changes(l: Local): Boolean {
         val closure = closureUpTo(l)
         if (closure != null && l.name in (if (closure < 0) foreign else changedLater(closure))) return true
-        return l.raced.isNotEmpty() && flow.facts[l].orEmpty().any { known -> !l.raced.all { t -> infer.check { infer.sub(t, known) } } }
+        if (l.isVar && frame !== l.owner && besides(l)) return true
+        return l.raced.isNotEmpty() && (racing(l) || flow.facts[l].orEmpty().any { known -> !l.raced.all { t -> infer.check { infer.sub(t, known) } } })
+    }
+
+    /** Whether this is in a lambda beside another one that assigns the variable, both arguments of one call. K2 does not say which of them runs first. */
+    private fun besides(l: Local): Boolean {
+        var n = here
+        while (n > root) {
+            if (ast.kind(n) == LAMBDA_EXPRESSION && ast.kind(ast.parent(n)).let { it == VALUE_ARGUMENT || it == LAMBDA_ARGUMENT }) {
+                val call = ast.parent(n).let { a -> ast.parent(a).let { if (ast.kind(it) == VALUE_ARGUMENT_LIST) ast.parent(it) else it } }
+                for (a in ast.children(ast.child(call, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT) + ast.children(call, LAMBDA_ARGUMENT)) if (ast.last(a).let { it != n && ast.kind(it) == LAMBDA_EXPRESSION && l.name in assignedNames(ast, it) }) return true
+            }
+            n = ast.parent(n)
+        }
+        return false
+    }
+
+    /** Whether a lambda in an earlier argument of a call assigns the variable. K2 resolves the lambda after all arguments. */
+    private fun racing(l: Local): Boolean {
+        var n = here
+        while (n > root) {
+            if (ast.kind(n) == VALUE_ARGUMENT) for (a in ast.children(ast.parent(n), VALUE_ARGUMENT)) {
+                if (a >= n) break
+                if ((a until ast.next(a)).any { ast.kind(it) == LAMBDA_EXPRESSION && l.name in assignedNames(ast, it) }) return true
+            }
+            n = ast.parent(n)
+        }
+        return false
     }
 
     /** The outermost closure around this place that does not declare the variable, -1 if it is not in this body, or null if there is none. */
@@ -1423,7 +1454,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             is SelfStep -> selectOrNull(valueOf(step), name, forWrite)?.let { return it }
             is StaticStep -> {
                 staticProperties(step.owner, name).firstOrNull()?.let { return readProperty(it, null, null, null) }
-                step.owner.classifier(name)?.let { return Qualifier(target(it), null) }
+                step.owner.classifier(name)?.let { return Qualifier(target(it), null, it is AliasSymbol) }
             }
             is FileStep -> {
                 val s = step.scope
@@ -1433,9 +1464,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                     val own = level.filter { it.receiver == null && supplied(it, null) }
                     if (own.size > 1) decline("ambiguous property")
                     own.singleOrNull()?.let { return topProperty(it) }
-                    if (i == at) return Qualifier(target(found!!), null)
+                    if (i == at) return Qualifier(target(found!!), null, found is AliasSymbol)
                 }
-                found?.let { return Qualifier(target(it), null) }
+                found?.let { return Qualifier(target(it), null, it is AliasSymbol) }
             }
         }
         return if (module.hasPackage(name)) Qualifier(null, name) else null
@@ -1443,7 +1474,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun target(c: Any): ClassSymbol = when (c) {
         is ClassSymbol -> c.also { if (!module.visible(it, scope, file)) decline("invisible class") }
-        is AliasSymbol -> { if (!module.visible(c, scope, file)) decline("invisible alias"); (c.target as? ClassType)?.symbol ?: decline("alias qualifier") }
+        is AliasSymbol -> { if (!module.visible(c, scope, file)) decline("invisible alias"); (c.target as? ClassType)?.takeIf { !it.nullable }?.symbol ?: decline("alias qualifier") }
         else -> decline("type parameter as a value")
     }
 
@@ -1462,16 +1493,17 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val props = module.properties(pack, name).filter { it.receiver == null && file.sees(it) }
             if (props.size > 1) decline("ambiguous property")
             props.singleOrNull()?.let { return readProperty(it, null, null, null) }
-            module.classifier(pack, name)?.let { return Qualifier(target(it), null) }
+            module.classifier(pack, name)?.let { return Qualifier(target(it), null, it is AliasSymbol) }
             if (module.hasPackage("$pack/$name")) return Qualifier(null, "$pack/$name")
             decline("unresolved reference: $name")
         }
         if (c.isObject) selectOrNull(ObjectRef(c), name, forWrite)?.let { return it }
         val nested = c.nested(name)
+        if (q.aliased && (nested != null || c.alias(name) != null)) decline("nested class by an alias of the outer one")
         // A nested object named `entries` hides the list of entries.
         if (nested != null && name == "entries") return Qualifier(target(nested), null)
         staticProperties(c, name).firstOrNull()?.let { return readProperty(it, null, null, null) }
-        (nested ?: c.alias(name))?.let { return Qualifier(target(it), null) }
+        (nested ?: c.alias(name))?.let { return Qualifier(target(it), null, it is AliasSymbol) }
         c.companion?.let { k -> if (privateTo(k)) decline("invisible companion"); selectOrNull(ObjectRef(k), name, forWrite)?.let { return it } }
         decline("unresolved reference: $name")
     }
@@ -1555,6 +1587,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun isInitialized(receiver: Expr): Expr {
         val p = (receiver as? PropertyRef)?.prop?.takeIf { it.isLateinit && it.hasField && it.origin == Origin.SOURCE } ?: decline("isInitialized of another value")
         val owner = p.owner
+        if (inlined != null) decline("isInitialized in an inline function")
         if (if (owner == null) p.file !== file else generateSequence(scope) { it.parent }.none { it is ClassScope && it.symbol === owner }) decline("isInitialized out of reach")
         return Equals(GetField(p, receiver.bound, p.type.with(true)), Const(null, Builtins.nothingOrNull), false, true)
     }
@@ -1593,6 +1626,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         // A getter comes before the component of a record.
         val component = memberTypes(t).any { m -> m.symbol.ancestry.keys.any { it is JavaClass && name in it.components } } && members(t, "get" + name.replaceFirstChar { it.uppercaseChar() }) { c, n -> c.allFunctions(n) }.none { (f) -> f.params.isEmpty() }
         if (name[0].isUpperCase() && !component) return null
+        // `getVMParameters` and `getVmParameters` give the same property.
+        if (!component && possibleGetMethodNames(Name.identifier(name)).map { it.identifier }.count { g -> g.startsWith("get") && members(t, g) { c, n -> c.allFunctions(n) }.any { (f, _) -> f.origin == Origin.JAVA && f.params.isEmpty() && f.receiver == null && !f.isStatic } } > 1) decline("two getters of one property")
         for (getterName in if (component) listOf(name) else possibleGetMethodNames(Name.identifier(name)).map { it.identifier }) {
             val getter = members(t, getterName) { c, n -> c.allFunctions(n) }.firstOrNull { (f, _) ->
                 (f.origin == Origin.JAVA || f.isOverride && f.receiver == null) && f.contexts == 0 && f.params.isEmpty() && f.typeParams.isEmpty() && !f.isStatic && !f.isSuspend && f.result != Builtins.unit && canSee(f, receiver)
@@ -1653,7 +1688,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (p.explicitField && p.origin == Origin.SOURCE && dispatch !is SuperRef) {
             if (runsNow() && initializing in 0..p.node && (constructing?.let { p.owner === it && dispatch is ThisRef } ?: (p.owner == null && p.file === file))) decline("property must be initialized")
             if (canSee(p, dispatch, Visibility.PRIVATE)) {
-                if (reach() == 1) decline("explicit backing field in an inline function")
+                if (inlined != null) decline("explicit backing field in an inline function")
                 val field = file.bodies.explicitField(p)
                 if (module.ownOnly(field) && (dispatch as? ThisRef)?.owner !== p.owner) decline("private to this")
                 if (reach() == 0) return readField(field, owner, dispatch)
@@ -1775,7 +1810,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun integer(raw: String): Expr {
-        if (raw.endsWith('_') || raw.contains("_L") || raw.startsWith("0") && raw.length > 1 && raw[1].isDigit()) decline("malformed literal")
+        if (raw.endsWith('_') || raw.contains("_L") || raw.startsWith("0") && raw.length > 1 && (raw[1].isDigit() || '_' in raw.take(3))) decline("malformed literal")
         val long = raw.endsWith('L')
         if (raw.endsWith('u', true) || raw.endsWith("uL", true)) return unsigned(raw.removeSuffix("L").dropLast(1), long)
         val text = raw.removeSuffix("L").replace("_", "")
@@ -1800,7 +1835,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun floating(raw: String): Expr {
-        if (raw.contains("_.") || raw.contains("._") || raw.endsWith('_')) decline("malformed literal")
+        if (raw.indices.any { raw[it] == '_' && !(raw.getOrElse(it - 1) { ' ' }.let { c -> c.isDigit() || c == '_' } && raw.getOrElse(it + 1) { ' ' }.let { c -> c.isDigit() || c == '_' }) }) decline("malformed literal")
         val text = raw.replace("_", "")
         if (text.endsWith('f', true)) {
             val f = text.dropLast(1).toFloat()
@@ -1813,6 +1848,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun character(raw: String): Char {
+        if (raw.length < 3 || !raw.endsWith('\'')) decline("malformed character")
         val text = raw.substring(1, raw.length - 1)
         if (text.length == 1 && text[0] != '\\') return text[0]
         if (text.length < 2 || text[0] != '\\') decline("malformed character")
@@ -1857,7 +1893,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun unambiguous(label: String?) {
-        if (label != null && generateSequence(scope) { it.parent }.count { s -> s is ReceiverScope && s.label == label || s is ClassScope && s.symbol.name == label && !s.static } > 1) decline("ambiguous label")
+        if (label != null && generateSequence(scope) { it.parent }.mapNotNullTo(HashSet<Any>()) { s -> s.takeIf { s is ReceiverScope && s.label == label } ?: (s as? ClassScope)?.symbol?.takeIf { it.name == label && (!s.static || it.isObject) } }.size > 1) decline("ambiguous label")
     }
 
     private fun labeled(n: Int, expected: Type?, dependent: Boolean, statement: Boolean): Expr {
@@ -1872,6 +1908,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun isTest(value: Expr, target: Type, negated: Boolean): Expr {
         if (reach() > 0) copied(target)
+        if (target.classType?.symbol?.let { hiddenArguments(it) } == true) decline("test of an erased type")
         val e = Is(value, target, negated)
         settle(value)
         // What a smart cast adds to the type does not make the test an error.
@@ -1884,6 +1921,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val other = if (target == Builtins.any && !admitsNull(value.type)) flow.learn(k, Builtins.nothing) else flow
         if (negated) { e.yes = other; e.no = learned } else { e.yes = learned; e.no = other }
         return e
+    }
+
+    /** Whether the class is one of a body whose type parameters it can mention, which no value of it tells. */
+    private fun hiddenArguments(c: ClassSymbol): Boolean {
+        val local = generateSequence(c) { it.outer }.firstOrNull { it is SourceClass && it.home != null } as SourceClass? ?: return false
+        return generateSequence(local.outside) { it.parent }.any { s -> s is ParamScope && s.params.isNotEmpty() || s is ClassScope && s.symbol.params.isNotEmpty() && !s.static }
     }
 
     /** Final classes that no value can share. K2 reports most uses of such a test or comparison. */
@@ -2101,6 +2144,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return when (ast.kind(c)) {
             WHEN_CONDITION_WITH_EXPRESSION -> {
                 val inner = ast.last(c)
+                if (subject != null) unclear(inner)
                 if (subject == null) full(inner, Builtins.boolean).let { convertOrDecline(it, Builtins.boolean) }
                 else equality(again(), full(inner, null), false, false, inner)
             }
@@ -2110,11 +2154,19 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             }
             WHEN_CONDITION_IN_RANGE -> {
                 val negated = ast.kind(ast.first(ast.child(c, OPERATION_REFERENCE))) == NOT_IN
+                unclear(ast.last(c))
                 contains(full(ast.last(c), null), again(), negated)
             }
             else -> decline("when condition")
         }
     }
+
+    /** A comparison or a logical operation needs parentheses where it is compared with a subject. */
+    private fun unclear(n: Int) {
+        if (ast.kind(n) == IS_EXPRESSION || ast.kind(n) == BINARY_EXPRESSION && ast.kind(ast.first(ast.child(n, OPERATION_REFERENCE))) in unclearOperations) decline("operation as a when condition")
+    }
+
+    private val unclearOperations = setOf(KW_IN, NOT_IN, LT, LTEQ, GT, GTEQ, EQEQ, EXCLEQ, EQEQEQ, EXCLEQEQEQ, ANDAND, OROR)
 
     private class Coverage
 
@@ -2333,8 +2385,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             return callWith(n, if (receiver == null) sequenceOf(invokeOn(value, null)) + outerInvokes(value) + tower().asSequence().filterIsInstance<SelfStep>().map { invokeOn(value, valueOf(it)) } else sequenceOf(invokeOn(value, receiver)), expected, dependent)
         }
         val name = ast.name(callee)
-        if (receiver is Qualifier) return callWith(n, qualifiedLevels(receiver, name), expected, dependent)
-        return callWith(n, levels(name, receiver), expected, dependent)
+        if (!ast.has(n, VALUE_ARGUMENT_LIST) && !ast.has(n, LAMBDA_ARGUMENT)) decline("type arguments without a call")
+        val e = callWith(n, if (receiver is Qualifier) qualifiedLevels(receiver, name) else levels(name, receiver), expected, dependent)
+        // `2.unaryMinus()` is an `Int`, other than `-2`.
+        if (name == "unaryMinus" || name == "unaryPlus") (e.type as? LitType)?.let { e.type = it.default() }
+        return e
     }
 
     private fun qualifiedLevels(q: Qualifier, name: String): Sequence<List<Candidate>> = sequence {
@@ -2346,6 +2401,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             for (v in values) yieldAll(outerInvokes(v))
             return@sequence
         }
+        if (q.aliased && (c.nested(name) != null || c.alias(name) != null)) decline("nested class by an alias of the outer one")
         yield(staticFunctions(c, name).map { Candidate(it, null, null, null) })
         c.nested(name)?.let { if (!it.inner) yield(constructors(it.also { k -> if (!module.visible(k, scope, file)) decline("invisible class") })) }
         c.alias(name)?.let { yield(constructors(it)) }
@@ -2404,6 +2460,27 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return upper.args.isNotEmpty() && upper.args.all { it.variance == Variance.STAR } && lower.args.none { it.variance == Variance.STAR }
     }
 
+    /**
+     * A value whose type is a type parameter of a projected type is of one
+     * unknown type. That counts where a member takes a covariant parameter of
+     * its class.
+     */
+    private fun unsafely(fn: FunctionSymbol, a: Applied) {
+        val (given, from) = when (val e = a.candidate.dispatch?.real) { is Call -> e.fn.result to e.dispatch; is GetProp -> e.prop.type to e.dispatch; else -> return }
+        if (given !is ParamType || from == null || infer.zonk(from.type).classType?.args.orEmpty().none { it.variance != Variance.INV }) return
+        val open = infer.zonk(a.candidate.dispatch.type).classType?.args.orEmpty().any { it.variance != Variance.INV }
+        for ((i, p) in fn.owner!!.params.withIndex()) if (p.variance == Variance.OUT && fn.params.any { mentions(it.type, p) } && (open || a.candidate.owner?.args?.getOrNull(i)?.type?.classType?.args.orEmpty().any { it.variance != Variance.INV })) decline("covariant parameter of a captured type")
+    }
+
+    /** A parameter that a class inherits under two names has none. */
+    private fun renamed(fn: FunctionSymbol, a: Applied, args: List<CallArg>) {
+        val owner = fn.owner ?: return
+        for (t in memberTypes(infer.zonk(a.candidate.dispatch!!.type))) for (k in t.symbol.ancestry.keys) {
+            if (k === owner || owner.ancestry.containsKey(k)) continue
+            for (g in k.functions(fn.name)) if (g.visibility != Visibility.PRIVATE && g.params.size == fn.params.size && args.indices.any { args[it].name != null && g.params[a.slots[it]].name != args[it].name }) decline("parameter with two names")
+        }
+    }
+
     /** Whether the values of the type are primitive or of a value class. */
     private fun identityless(t: Type): Boolean = when (val z = infer.zonk(t)) {
         is LitType -> true
@@ -2432,6 +2509,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         (a.candidate.dispatch as? GetLocal)?.local?.let { l -> if (l.inlineable && l.param?.crossinline == false && !inlineUpTo(l.owner as Frame)) decline("inline parameter used in a lambda that is not inlined") }
         if (fn.owner == null && fn.name == "synchronized" && fn.pack == "kotlin" && args.any { it.expr !is Deferred && identityless(it.expr.type) }) decline("lock on a value without identity")
+        if (args.any { it.name != null } && a.candidate.dispatch != null) renamed(fn, a, args)
+        if (types != null && a.candidate.invoke && a.candidate.dispatch.let { it is GetProp && it.prop.typeParams.isNotEmpty() }) decline("type arguments behind a generic property")
+        if (fn.origin == Origin.JAVA && fn.typeParams.any { p -> p.bounds.any { it !is FlexType && it.isClass("kotlin/Any") } } && (here until ast.next(here)).any { ast.kind(it) == NULL }) decline("null for a type parameter of Java")
+        unsafely(fn, a)
         onlyInput(fn, a, args)
         for (p in fn.params) p.vararg?.let { v ->
             // `bounded<Nothing>()` makes an array of another type than the function takes.
@@ -2465,7 +2546,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 val inlined = expands(fn, slot)
                 val once = inPlace(fn, slot)
                 // Nothing that is assigned after the lambda is made counts as assigned in it.
-                if (once > 0 && !inlined && args.subList(i + 1, args.size).any { assignedNames(ast, it.node).isNotEmpty() }) decline("assignment after a lambda that runs in place")
+                if (!inlined) assigned(args.subList(i + 1, args.size)).let { names ->
+                    if (once > 0 && names.isNotEmpty()) decline("assignment after a lambda that runs in place")
+                    if (names.isNotEmpty() && flow.touched.any { it is Local && it.uninitialized && it.name in names } && (e.node until ast.next(e.node)).any { ast.kind(it) == REFERENCE_EXPRESSION && ast.name(it) in names }) decline("assignment after a lambda")
+                }
                 if (once == 2) onceNodes.add(e.node)
                 postponed.add(Postponed(e, wanted, scope, holding(fn, slot, args, a), inlined && !p.crossinline, once > 0, a))
             } else if (fn.origin == Origin.JAVA && (p.vararg == null || !arg.spreads(p)) && infer.check { infer.takes(wanted, e.type) }) later { checkWrites(infer.zonk(e.type), infer.zonk(wanted)) }
@@ -2547,8 +2631,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         if (fn.origin != Origin.KOTLIN || fn.name !in searches || fn.pack != "kotlin/collections" || a.vars.isEmpty()) return
         for (v in a.vars) {
-            // What a lambda gives can still take part.
-            val t = if ((v.lowers + v.equals).any { infer.zonk(it).mentionsVar() }) null else infer.solve(v)
+            // What a lambda or a reference gives can still take part.
+            val t = if (args.any { it.expr is Deferred } || (v.lowers + v.equals).any { infer.zonk(it).mentionsVar() }) null else infer.solve(v)
             if (t == null) later { found(v, infer.zonk(VarType(v, false))) } else found(v, t)
         }
     }
@@ -2571,6 +2655,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (t is VarType && t.v.fixed == null && t.v.lowers.isEmpty() && t.v.equals.isEmpty()) later { if (t.v.uppers.drop(t.v.bounds).any { u -> u is VarType && u.v.lowers.any { it == Builtins.nothingOrNull } }) decline("reified type from a branch") }
             later {
                 val z = infer.zonk(t).let { if (it is FlexType) it.lower else it }
+                if (t is ParamType && t.definite) decline("type argument that cannot be null")
                 if (!(z.nullable && z.isClass("kotlin/Nothing") && fn.isTypeOf)) known(z)
             }
         }
@@ -2711,10 +2796,16 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 val a = convertOrDecline(full(left, Builtins.boolean), Builtins.boolean)
                 val before = flow
                 flow = (if (kind == ANDAND) a.yes else a.no) ?: flow
+                // Nothing runs after `false &&`, and nothing is learned there.
+                if (literal(left, kind == OROR)) flow = before.end()
                 val b = convertOrDecline(full(right, Builtins.boolean), Builtins.boolean)
                 val e = Logic(kind == ANDAND, a, b)
                 val after = flow
-                if (kind == ANDAND) { e.yes = b.yes ?: after; e.no = (a.no ?: before).join(b.no ?: after) }
+                if (b.type == Builtins.nothing) {
+                    // What the first operand tells is lost with the jump.
+                    val gone = before.withAssignments(after).end()
+                    if (kind == ANDAND) { e.yes = gone; e.no = (a.no ?: before).join(gone) } else { e.no = gone; e.yes = (a.yes ?: before).join(gone) }
+                } else if (kind == ANDAND) { e.yes = b.yes ?: after; e.no = (a.no ?: before).join(b.no ?: after) }
                 else { e.no = b.no ?: after; e.yes = (a.yes ?: before).join(b.yes ?: after) }
                 flow = before.join(after)
                 return e
@@ -2756,6 +2847,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     /** `x in y` is `y.contains(x)` and evaluates y first. */
     private fun contains(container: Expr, item: Expr, negated: Boolean, vars: Int = open.size, lambdas: Int = postponed.size): Expr {
+        // The one that Java declares looks for a value.
+        if (memberTypesOf(container.type).any { t -> t.symbol.ancestry.keys.any { it.id == "java/util/concurrent/ConcurrentHashMap" } }) decline("contains of a concurrent map")
         val e = tryOperator("contains", container, listOf(item), vars, lambdas) ?: decline("missing contains")
         convertOrDecline(e, Builtins.boolean)
         return if (negated) Not(e) else e
@@ -3107,7 +3200,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun anonymousFunction(n: Int, expected: Type?): Expr {
         val list = ast.child(n, VALUE_PARAMETER_LIST)
         for (p in ast.children(list, VALUE_PARAMETER)) if (!ast.has(p, TYPE_REFERENCE) || ast.has(p, EQ) || ast.has(p, MODIFIER_LIST)) decline("anonymous function parameter")
-        if (ast.has(n, TYPE_PARAMETER_LIST) || ast.has(n, MODIFIER_LIST)) decline("anonymous function form")
+        if (ast.has(n, TYPE_PARAMETER_LIST) || ast.has(n, MODIFIER_LIST) || !ast.has(n, BLOCK) && !ast.has(n, EQ)) decline("anonymous function form")
         val fn = module.function(file, n, null, scope)
         val f = Frame(frame, frame.owner, frame.name)
         f.isLambda = true
@@ -3142,7 +3235,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             }
             return bound(e, kClass)
         }
-        if (ast.kind(operand) == CALL_EXPRESSION && ast.has(operand, TYPE_ARGUMENT_LIST) && !ast.has(operand, VALUE_ARGUMENT_LIST)) decline("generic class literal")
+        if (ast.kind(operand) == CALL_EXPRESSION && ast.has(operand, TYPE_ARGUMENT_LIST) && !ast.has(operand, VALUE_ARGUMENT_LIST) && !ast.has(operand, LAMBDA_ARGUMENT)) decline("generic class literal")
+        if (ast.kind(operand) == DOT_QUALIFIED_EXPRESSION && ast.last(operand).let { ast.has(it, TYPE_ARGUMENT_LIST) && !ast.has(it, VALUE_ARGUMENT_LIST) && !ast.has(it, LAMBDA_ARGUMENT) }) decline("generic class literal")
         return bound(full(operand, null), kClass)
     }
 

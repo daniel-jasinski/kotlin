@@ -1,0 +1,3 @@
+// K2: this annotation is not applicable to target 'top level property without backing field or delegate' and use-site target '@field'. Applicab...
+annotation class A(val x: Int)
+@field:A(1) val String.x get() = 1

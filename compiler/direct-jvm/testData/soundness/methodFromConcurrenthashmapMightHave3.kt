@@ -1,0 +1,3 @@
+// K2: method 'contains' from ConcurrentHashMap might have unexpected semantics: it calls 'containsValue' instead of 'containsKey'. Use the expl...
+import java.util.concurrent.*
+fun g(x: ConcurrentHashMap<String, Int>) = when ("") { in x -> 1; else -> 2 }

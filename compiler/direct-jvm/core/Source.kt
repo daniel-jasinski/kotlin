@@ -368,7 +368,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             NULLABLE_TYPE -> {
                 var inner = -1
                 ast.each(n) { if (ast.kind(it) != QUEST && ast.kind(it) != MODIFIER_LIST) inner = it }
-                return modifiedType(file, ast.child(n, MODIFIER_LIST), inner, scope).with(true)
+                return modifiedType(file, ast.child(n, MODIFIER_LIST), inner, scope).also { if (it is ParamType && it.definite) decline("intersection type that can be null") }.with(true)
             }
             USER_TYPE -> return userType(file, n, scope)
             FUNCTION_TYPE -> {
@@ -384,6 +384,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
                 if (receiver >= 0) inputs.add(Arg(Variance.INV, typeOf(file, ast.child(receiver, TYPE_REFERENCE), scope)))
                 ast.each(ast.child(n, VALUE_PARAMETER_LIST)) { inputs.add(Arg(Variance.INV, typeOf(file, ast.child(it, TYPE_REFERENCE), scope), ast.name(it).ifEmpty { null })) }
                 if (inputs.size > (if (suspends) 21 else 22)) decline("large function type")
+                val named = ast.children(ast.child(n, VALUE_PARAMETER_LIST), VALUE_PARAMETER).map { ast.name(it) }.filter { it.isNotEmpty() }
+                if (named.toSet().size != named.size) decline("parameter names of a function type")
                 val result = typeOf(file, ast.last(n), scope)
                 val symbol = library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + inputs.size)!!
                 return ClassType(symbol, inputs + Arg(Variance.INV, result), false, receiver >= 0, contexts = contexts)
@@ -391,7 +393,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             INTERSECTION_TYPE -> {
                 val left = typeOf(file, n + 1, scope)
                 val right = typeOf(file, ast.last(n), scope)
-                if (left !is ParamType || left.nullable || right != Builtins.any || left.param.bounds.any { !admitsNull(it) }) decline("intersection type")
+                if (left !is ParamType || left.nullable || left.definite || right != Builtins.any || left.param.bounds.any { !admitsNull(it) }) decline("intersection type")
                 return definite(left)
             }
             else -> decline("type ${kindNames[ast.kind(n)]}")
@@ -433,10 +435,23 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val ast = file.ast
         val names = chain(ast, n)
         val found = named(ast, names, scope) ?: decline("unresolved type: ${ast.name(ast.child(names.last(), REFERENCE_EXPRESSION))}")
+        written(ast, names, found)
         // Own arguments come first, then those of the outer classes.
         val args = ArrayList<Arg>()
         for (i in names.lastIndex downTo 0) for (p in ast.children(ast.child(names[i], TYPE_ARGUMENT_LIST), TYPE_PROJECTION)) args.add(projection(file, p, scope))
         return instantiate(found, args, scope, file).also { if (it.hasEmptyArray()) decline("array of Nothing"); mentioned(file, n, found, it) }
+    }
+
+    /** Every part of a name has as many arguments as its class has parameters of its own, and only an inner class can follow one with arguments. */
+    private fun written(ast: Ast, names: List<Int>, found: Any) {
+        var c = found as? ClassSymbol
+        for (i in names.lastIndex downTo 0) {
+            val count = ast.child(names[i], TYPE_ARGUMENT_LIST).let { if (it < 0) 0 else ast.children(it, TYPE_PROJECTION).size }
+            if (count > 0 && (i < names.lastIndex || c != null)) {
+                if (c == null || count != c.params.size - (if (c.inner) c.outer!!.params.size else 0)) decline("type argument count")
+            }
+            c = c?.let { if (it.inner) it.outer else null }
+        }
     }
 
     private fun mentioned(file: SourceFile, n: Int, found: Any, type: Type) {
@@ -469,8 +484,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             if (!visible(found, scope, file)) decline("invisible type")
             var full = args
             if (args.size < found.params.size && found.inner) {
-                val outer = found.outer!!
-                if (args.size + outer.params.size != found.params.size || !within(outer, scope)) decline("type argument count")
+                val outer = generateSequence(found.outer) { if (it.inner) it.outer else null }.firstOrNull { args.size + it.params.size == found.params.size && within(it, scope) } ?: decline("type argument count")
                 full = args + outer.params.map { Arg(Variance.INV, it.type) }
             }
             if (full.size != found.params.size) decline("type argument count")
@@ -506,7 +520,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
     private fun within(outer: ClassSymbol, scope: Scope): Boolean {
         var s: Scope? = scope
         while (s != null) {
-            if (s is ClassScope && s.symbol.ancestry.containsKey(outer)) return s.symbol === outer
+            if (s is ClassScope && s.symbol.ancestry.containsKey(outer)) return s.symbol === outer && !s.static
             s = s.parent
         }
         return false
@@ -570,6 +584,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         if (params.mapTo(HashSet()) { it.name }.size != params.size) decline("redeclaration")
         val inner = ParamScope(params, scope)
         val constraints = ast.children(ast.child(n, TYPE_CONSTRAINT_LIST), TYPE_CONSTRAINT)
+        if (constraints.any { c -> (c until ast.next(c)).any { ast.kind(it) == ANNOTATION_ENTRY } }) decline("annotation of a bound")
         for ((i, p) in params.withIndex()) {
             p.bounded = ast.has(nodes[i], TYPE_REFERENCE) || constraints.any { ast.name(ast.child(it, REFERENCE_EXPRESSION)) == p.name }
             p.boundsBy {
@@ -641,6 +656,11 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
     }
 
     private fun contextual(t: Type) { if (t.isClass("kotlin/coroutines/CoroutineContext")) decline("coroutine context as a context parameter") }
+
+    /** The declared type of a function or property. Only an alias of `Nothing` cannot be one. */
+    fun declaredType(file: SourceFile, n: Int, scope: Scope): Type = typeOf(file, n, scope).also {
+        if (it is ClassType && it.symbol === Builtins.nothing.symbol && !it.nullable && file.ast.raw(n).substringAfterLast('.').trim() != "Nothing") decline("alias of Nothing")
+    }
 
     private fun param(file: SourceFile, n: Int, scope: Scope): Param {
         val ast = file.ast
@@ -795,7 +815,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         notes["JvmName"]?.let { f.jvmName = stringArgument(ast, it) ?: decline("JvmName argument"); f.explicitName = true }
         f.traits = traits(notes.keys)
         when {
-            result >= 0 -> f.result = typeOf(file, result, inner)
+            result >= 0 -> f.result = declaredType(file, result, inner)
             body >= 0 || !hasBody -> f.result = Builtins.unit
             else -> f.infer { file.bodies.inferResult(f) }
         }
@@ -865,8 +885,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         if (getter >= 0 && contractCall(ast, ast.child(getter, BLOCK)) >= 0) p.contracted = lazy(LazyThreadSafetyMode.PUBLICATION) { file.bodies.contract(p) }
         p.setterNode = setter
         when {
-            declared >= 0 -> p.type = typeOf(file, declared, inner)
-            getter >= 0 && ast.has(getter, TYPE_REFERENCE) -> p.type = typeOf(file, ast.child(getter, TYPE_REFERENCE), inner)
+            declared >= 0 -> p.type = declaredType(file, declared, inner)
+            getter >= 0 && ast.has(getter, TYPE_REFERENCE) -> p.type = declaredType(file, ast.child(getter, TYPE_REFERENCE), inner)
             initialized || p.delegated || p.customGetter && ast.has(getter, EQ) -> p.infer { file.bodies.inferType(p) }
             else -> decline("property without a type")
         }

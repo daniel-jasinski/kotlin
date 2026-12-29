@@ -35,6 +35,9 @@ compiler/direct-jvm/testData/box/providedGenericDelegates.kt
 compiler/direct-jvm/testData/box/realCode/shape10o2.kt
 compiler/direct-jvm/testData/box/realCode/shape10o3.kt
 compiler/direct-jvm/testData/box/realCode/shape10o4.kt
+compiler/direct-jvm/testData/box/realCode/shape114f1.kt
+compiler/direct-jvm/testData/box/realCode/shape114f4.kt
+compiler/direct-jvm/testData/box/realCode/shape114f6.kt
 compiler/direct-jvm/testData/box/realCode/shape12j.kt
 compiler/direct-jvm/testData/box/realCode/shape15q1.kt
 compiler/direct-jvm/testData/box/realCode/shape15q2.kt
@@ -100,7 +103,17 @@ compiler/direct-jvm/testData/box/realCode/shapes104.kt
 compiler/direct-jvm/testData/box/realCode/shapes11.kt
 compiler/direct-jvm/testData/box/realCode/shapes110.kt
 compiler/direct-jvm/testData/box/realCode/shapes111.kt
+compiler/direct-jvm/testData/box/realCode/shapes112.kt
+compiler/direct-jvm/testData/box/realCode/shapes113.kt
+compiler/direct-jvm/testData/box/realCode/shapes114.kt
+compiler/direct-jvm/testData/box/realCode/shapes115.kt
+compiler/direct-jvm/testData/box/realCode/shapes116.kt
+compiler/direct-jvm/testData/box/realCode/shapes117.kt
+compiler/direct-jvm/testData/box/realCode/shapes118.kt
+compiler/direct-jvm/testData/box/realCode/shapes119.kt
 compiler/direct-jvm/testData/box/realCode/shapes12.kt
+compiler/direct-jvm/testData/box/realCode/shapes120.kt
+compiler/direct-jvm/testData/box/realCode/shapes121.kt
 compiler/direct-jvm/testData/box/realCode/shapes13.kt
 compiler/direct-jvm/testData/box/realCode/shapes14.kt
 compiler/direct-jvm/testData/box/realCode/shapes17.kt
@@ -4209,6 +4222,7 @@ compiler/testData/codegen/box/intrinsics/tostring.kt
 compiler/testData/codegen/box/intrinsics/trimMarginWithBlankString.kt
 compiler/testData/codegen/box/invokedynamic/extensionFunInvoke.kt
 compiler/testData/codegen/box/invokedynamic/lambdas/kt52875.kt
+compiler/testData/codegen/box/ir/anonymousClassLeak.kt
 compiler/testData/codegen/box/ir/anonymousObjectInForLoopIteratorAndBody.kt
 compiler/testData/codegen/box/ir/anonymousObjectInGenericFun.kt
 compiler/testData/codegen/box/ir/anonymousObjectInsideElvis.kt
