@@ -645,6 +645,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
 
     /** Runs a body to its end. Falling off it returns from a function that returns Unit. */
     private fun run(g: MethodGen, frame: Frame, result: String) {
+        if (frame.symbol?.isTailrec == true) g.repeatable(frame)
         g.gen(frame.body!!, NONE)
         if (!frame.body!!.type.isClass("kotlin/Nothing") || frame.result?.let { isUnit(settled(it)) } != false) { g.coerce(NONE, result); g.ret(result) }
     }
@@ -1042,7 +1043,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
                 } else {
                     if (!p.fieldStatic) g.load(OBJECT, 0)
                     g.mv.visitFieldInsn(if (p.fieldStatic) Opcodes.GETSTATIC else Opcodes.GETFIELD, p.fieldOwner, p.fieldName, fieldDesc(p))
-                    if (p.isLateinit) g.lateinitCheck(p)
+                    if (p.isLateinit) g.lateinitCheck(p.name)
                     g.coerce(fieldDesc(p), result)
                     g.ret(result)
                 }

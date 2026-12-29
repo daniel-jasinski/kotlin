@@ -173,6 +173,7 @@ compiler/testData/codegen/box/delegation/delegationDifferentModule.kt
 compiler/testData/codegen/box/delegation/delegationDifferentModule2.kt
 compiler/testData/codegen/box/delegation/withDefaultsMultipleFilesOrder.kt
 compiler/testData/codegen/box/destructuringDeclInLambdaParam/inline.kt
+compiler/testData/codegen/box/diagnostics/functions/tailRecursion/recursiveCallInInlineLambda.kt
 compiler/testData/codegen/box/diagnostics/vararg/kt4172.kt
 compiler/testData/codegen/box/enum/enumEntriesMultimoduleNoMappings.kt
 compiler/testData/codegen/box/enum/enumEntryMembers.kt
@@ -242,6 +243,7 @@ compiler/testData/codegen/box/inline/changingCapturedLocal.kt
 compiler/testData/codegen/box/inline/classObject.kt
 compiler/testData/codegen/box/inline/continueInLoopWithInlinableCondition.kt
 compiler/testData/codegen/box/inline/correctOrderFunctionReference.kt
+compiler/testData/codegen/box/inline/crossModuleTypeOf.kt
 compiler/testData/codegen/box/inline/crossModuleUnsignedLiterals.kt
 compiler/testData/codegen/box/inline/defaultArgs.kt
 compiler/testData/codegen/box/inline/defaultArgsMultipleModules.kt
@@ -340,6 +342,7 @@ compiler/testData/codegen/box/inline/simpleObject.kt
 compiler/testData/codegen/box/inline/simpleReturnFunctionWithResultUnused.kt
 compiler/testData/codegen/box/inline/statementsAfterReturn.kt
 compiler/testData/codegen/box/inline/twiceInlinedObject.kt
+compiler/testData/codegen/box/inline/typeParameterSymbolIsUnbound.kt
 compiler/testData/codegen/box/inline/typeSubstitutionInFakeOverride.kt
 compiler/testData/codegen/box/inline/vararg.kt
 compiler/testData/codegen/box/inlineArgsInPlace/inlineCircularDedepency.kt
@@ -502,6 +505,10 @@ compiler/testData/codegen/box/ir/serializationRegressions/useImportedMember.kt
 compiler/testData/codegen/box/ir/serializationRegressions/varAsFunctionCall.kt
 compiler/testData/codegen/box/jsAstOptimizations/inlineEmptyFunction.kt
 compiler/testData/codegen/box/klib/kt33411.kt
+compiler/testData/codegen/box/ktype/ktype1_basics1.kt
+compiler/testData/codegen/box/ktype/ktype1_inner.kt
+compiler/testData/codegen/box/ktype/nonReified_recursionInReified.kt
+compiler/testData/codegen/box/ktype/nonReified_reifiedUpperBound.kt
 compiler/testData/codegen/box/labels/labelOnExpression.kt
 compiler/testData/codegen/box/labels/nestedInlineLabels.kt
 compiler/testData/codegen/box/labels/nestedLabelsInlinedClashing.kt
@@ -545,6 +552,7 @@ compiler/testData/codegen/box/objects/companionObjectAccess/privateCompanionObje
 compiler/testData/codegen/box/objects/compoundAssignmentToObjectFromCall.kt
 compiler/testData/codegen/box/objects/objectVsClassInitialization_kt5291.kt
 compiler/testData/codegen/box/operatorConventions/kt20387.kt
+compiler/testData/codegen/box/optimizations/kt89860.kt
 compiler/testData/codegen/box/package/kt57353.kt
 compiler/testData/codegen/box/package/referenceWithTheSameNameAsPackage.kt
 compiler/testData/codegen/box/primitiveTypes/equalityWithObject/boxedEqPrimitiveEvaluationOrder.kt
@@ -582,6 +590,11 @@ compiler/testData/codegen/box/ranges/forInIndices/indexOfLast.kt
 compiler/testData/codegen/box/ranges/forInIndices/kt43159_GenericArray.kt
 compiler/testData/codegen/box/ranges/safeCallRangeTo.kt
 compiler/testData/codegen/box/reflection/classLiterals/lambdaClass.kt
+compiler/testData/codegen/box/reflection/typeOf/arrayOfNullableReified.kt
+compiler/testData/codegen/box/reflection/typeOf/inNestedInline.kt
+compiler/testData/codegen/box/reflection/typeOf/multiModuleNullCheck.kt
+compiler/testData/codegen/box/reflection/typeOf/noReflect/typeReferenceEqualsHashCode.kt
+compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/typeParameterFlags.kt
 compiler/testData/codegen/box/regressions/internalTopLevelOtherPackage.kt
 compiler/testData/codegen/box/regressions/kt10143.kt
 compiler/testData/codegen/box/regressions/kt1528.kt
@@ -692,6 +705,15 @@ compiler/testData/codegen/box/topLevelInitializtion/memberDefaultArgumentDoesNot
 compiler/testData/codegen/box/traits/doubleGenericDiamond.kt
 compiler/testData/codegen/box/traits/kt36973.kt
 compiler/testData/codegen/box/try/returnsDifferentTypes.kt
+compiler/testData/codegen/box/typeErasure/funWithReifiedTypeParameter.kt
+compiler/testData/codegen/box/typeErasure/funWithReifiedTypeParameterAndExtensionReceiver.kt
+compiler/testData/codegen/box/typeErasure/funWithReifiedTypeParameterInlinesFunWithThreeTypeParameters.kt
+compiler/testData/codegen/box/typeErasure/funWithReifiedTypeParameterInlinesFunWithTwoTypeParameters.kt
+compiler/testData/codegen/box/typeErasure/funWithReifiedTypeParameterInsideClass.kt
+compiler/testData/codegen/box/typeErasure/funWithReifiedTypeParameterInsideInnerClass.kt
+compiler/testData/codegen/box/typeErasure/funWithReifiedTypeParameterInsideNestedClass.kt
+compiler/testData/codegen/box/typeErasure/funWithReifiedTypeParameterWithTwoUpperBounds.kt
+compiler/testData/codegen/box/typeErasure/funWithReifiedTypeParameterWithUpperBound.kt
 compiler/testData/codegen/box/typeErasure/funWithTypeParameter.kt
 compiler/testData/codegen/box/typeErasure/funWithTypeParameterAndExtensionReceiver.kt
 compiler/testData/codegen/box/typeErasure/funWithTypeParameterInsideClass.kt
@@ -700,9 +722,15 @@ compiler/testData/codegen/box/typeErasure/funWithTypeParameterInsideNestedClass.
 compiler/testData/codegen/box/typeErasure/funWithTypeParameterWithTwoUpperBounds.kt
 compiler/testData/codegen/box/typeErasure/funWithTypeParameterWithUpperBound.kt
 compiler/testData/codegen/box/typeErasure/outerClassWithTypeParameterAndChainOfInnerClassesWithTypeParameters.kt
+compiler/testData/codegen/box/typeErasure/outerClassWithTypeParameterAndInlineFunctionWithReifiedTypeParameter.kt
 compiler/testData/codegen/box/typeErasure/outerClassWithTypeParameterAndInlineFunctionWithTypeParameter.kt
 compiler/testData/codegen/box/typeErasure/outerClassWithTypeParameterAndInnerClassWithTypeParameter.kt
 compiler/testData/codegen/box/typeErasure/outerClassWithTypeParameterWithTwoUpperBounds.kt
+compiler/testData/codegen/box/typeErasure/outerClassWithTypeParameterWithUpperBoundAndInlineFunctionWithReifiedTypeParameterWithTwoUpperBounds.kt
+compiler/testData/codegen/box/typeErasure/twoFunWithReifiedTypeParametersInlineFunWithReifiedTypeParameters.kt
+compiler/testData/codegen/box/typeErasure/twoFunWithReifiedTypeParametersInlineFunWithTwoTypeParameters.kt
+compiler/testData/codegen/box/typeErasure/twoFunWithTypeParametersInlineFunWithReifiedTypeParameters.kt
+compiler/testData/codegen/box/typeErasure/twoFunWithTypeParametersWithUpperBoundsInlineFunWithReifiedTypeParameters.kt
 compiler/testData/codegen/box/typealias/deserializedAbbreviationWithRedundantArgument.kt
 compiler/testData/codegen/box/typealias/extensionFunction.kt
 compiler/testData/codegen/box/typealias/kt45308.kt

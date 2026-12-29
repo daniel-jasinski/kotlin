@@ -604,7 +604,7 @@ class Module(val name: String, val library: Library) {
         f.node = n
         f.owner = owner
         f.pack = file.pack
-        f.typeParams = typeParams(file, n, scope)
+        f.typeParams = typeParams(file, n, scope).onEach { it.owner = f }
         val inner = if (f.typeParams.isEmpty()) scope else ParamScope(f.typeParams, scope)
         val list = ast.child(n, VALUE_PARAMETER_LIST)
         var result = -1
@@ -661,7 +661,7 @@ class Module(val name: String, val library: Library) {
         p.node = n
         p.owner = owner
         p.pack = file.pack
-        p.typeParams = typeParams(file, n, scope)
+        p.typeParams = typeParams(file, n, scope).onEach { it.owner = p }
         val inner = if (p.typeParams.isEmpty()) scope else ParamScope(p.typeParams, scope)
         p.scope = inner
         val name = ast.child(n, IDENTIFIER)

@@ -529,7 +529,7 @@ class Checks(private val module: Module) {
         if (hasBody && KW_ABSTRACT in m) decline("abstract function with a body")
         if (KW_OPERATOR in m) operator(f, c)
         if (KW_INFIX in m && !(f.params.size == 1 && (c != null || f.receiver != null) && f.params[0].vararg == null && !f.params[0].default)) decline("infix modifier")
-        if (KW_TAILREC in m) decline("tailrec")
+        if (KW_TAILREC in m && (f.isInline || !f.closed && f.visibility != Visibility.PRIVATE)) decline("open tailrec function")
         if (f.isInline) {
             if (c != null && !f.closed) decline("open inline function")
             if (ast.children(ast.child(f.node, VALUE_PARAMETER_LIST), VALUE_PARAMETER).any { ast.has(it, EQ) } && f.params.any { it.default && it.type.classType?.symbol is FunctionClass }) decline("inline default lambda")
@@ -565,7 +565,7 @@ class Checks(private val module: Module) {
 
     /** A local function has no place among the declarations that the other checks go through. */
     fun local(f: FunctionSymbol) {
-        modifiers(f.file!!.ast, f.node, setOf(KW_OPERATOR, KW_INFIX))
+        modifiers(f.file!!.ast, f.node, setOf(KW_OPERATOR, KW_INFIX, KW_TAILREC))
         if (f.typeParams.any { it.reified || it.variance != Variance.INV }) decline("type parameter of a local function")
         f.typeParams.forEach { p -> checkBounds(p); p.bounds.forEach { bounds(it) } }
         f.receiver?.let { bounds(it) }

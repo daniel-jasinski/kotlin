@@ -141,6 +141,7 @@ internal class InlinePlans(private val module: Module) {
         if (!f.isInline || f.intrinsic != null) return null
         if (f.origin == Origin.SOURCE) return source(e, f)
         if (f.origin != Origin.KOTLIN) return null
+        if (f.isTypeOf) return null
         if (f.name in replaced) decline("intrinsic ${f.name}")
         val lambdas = BooleanArray(f.params.size) { i -> candidate(f.params[i], e.args[i]) }
         val out = f.params.indices.any { (e.args[it]?.real as? LambdaExpr)?.frame?.returnsOut == true }

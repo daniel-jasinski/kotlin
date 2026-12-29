@@ -41,6 +41,10 @@ internal class Env(val parent: Env?, val self: Self?, val types: Subst) {
     /** The class whose constructor made the closure at hand before its instance was there. */
     var early: SourceClass? = null
         get() = field ?: parent?.early
+
+    /** Whether K2 would not know the elements of some array in [types]. See [hidesElements]. */
+    var vague = false
+        get() = field || parent?.vague == true
     fun slot(l: Local): Slot? = slots[l] ?: parent?.slot(l)
     fun lambda(l: Local): InlineLambda? = lambdas[l] ?: if (l in slots) null else parent?.lambda(l)
     fun target(f: Frame): Target? = targets[f] ?: parent?.target(f)
@@ -390,7 +394,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     /** Evaluates an operation and returns the JVM type of what it left, or null when it cannot complete. */
     private fun value(e: Expr): String? = when (e) {
-        is GetLocal -> getLocal(e.local)
+        is GetLocal -> getLocal(e.local).also { if (e.local.lateinit) lateinitCheck(e.local.name) }
         is ThisRef -> self(e.owner)
         is SuperRef -> self(e.owner)
         is ObjectRef -> objectRef(e.symbol)
@@ -574,7 +578,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 gen(e.dispatch ?: decline("field without an instance"), "L${p.fieldOwner};")
                 mv.visitFieldInsn(Opcodes.GETFIELD, p.fieldOwner, p.fieldName, fieldDesc(p))
             }
-            if (p.isLateinit) lateinitCheck(p)
+            if (p.isLateinit) lateinitCheck(p.name)
             return fieldDesc(p)
         }
         val d = getterDesc(p)
@@ -588,11 +592,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         return d.substringAfter(')')
     }
 
-    fun lateinitCheck(p: PropertySymbol) {
+    fun lateinitCheck(name: String) {
         val fine = Mark()
         op(Opcodes.DUP)
         mv.visitJumpInsn(Opcodes.IFNONNULL, fine)
-        mv.visitLdcInsn(p.name)
+        mv.visitLdcInsn(name)
         intrinsics("throwUninitializedPropertyAccessException", "(Ljava/lang/String;)V")
         mv.visitLabel(fine)
     }
@@ -702,7 +706,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     // ---- calls ----
 
     private fun call(e: Call): String? {
+        e.tail?.let { return again(e, it) }
         intrinsic(e)?.let { return it }
+        if (e.fn.isTypeOf) {
+            if (env.vague) decline("typeOf of an array of a type parameter")
+            TypeOf(this).write(e.typeArgs[0])
+            return "Lkotlin/reflect/KType;"
+        }
         trimmed(e)?.let { mv.visitLdcInsn(it); return "Ljava/lang/String;" }
         val f = e.fn
         val callee = e.dispatch
@@ -711,6 +721,48 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (plan != null) return if (plan.code != null) expandLibrary(e, plan) else expandSource(e, plan)
         if (f.inlineOnly) decline("inline function outside a call")
         return invoke(f, e.dispatch, e.receiver, e.args, e.order, e.viaSuper, e.paramTypes, e.receiverType)
+    }
+
+    /** Where a `tailrec` function starts again, and the environment that has its parameters. */
+    private var start: Pair<Label, Env>? = null
+
+    fun repeatable(frame: Frame) {
+        TailCalls(frame.symbol!!).mark()
+        start = Label().also { mv.visitLabel(it) } to env
+    }
+
+    /** Gives the parameters of the function at hand new values and jumps to its start. */
+    private fun again(e: Call, frame: Frame): String {
+        val (label, outer) = start!!
+        val f = e.fn
+        val params = frame.params
+        val fresh = Env(outer, outer.self, outer.types)
+        fun keep(l: Local, value: (String) -> Unit) {
+            val d = outer.slot(l)!!.desc
+            value(d)
+            fresh.slots[l] = Slot(alloc(d).also { store(d, it) }, d, false)
+        }
+        frame.receiver?.let { r -> keep(r) { d -> arg(e.receiver!!, e.receiverType ?: r.type, d) } }
+        for (i in e.order?.takeIf { it.isNotEmpty() } ?: params.indices.toList().toIntArray()) e.args[i]?.let { a -> keep(params[i]) { d -> arg(a, e.paramTypes.getOrNull(i) ?: params[i].type, d) } }
+        val here = env
+        env = fresh
+        for ((i, l) in params.withIndex()) if (e.args[i] == null) {
+            if (!f.params[i].default) keep(l) { d -> omitted(f.params[i], null, e.paramTypes.getOrNull(i), d) }
+            else {
+                val value = frame.defaults[l]!!
+                if (closes(value)) decline("closure in the default of a tailrec function")
+                keep(l) { d -> arg(value, l.type, d) }
+            }
+        }
+        env = here
+        leave(0) {
+            unwind(0)
+            for (l in listOfNotNull(frame.receiver) + params) { val s = fresh.slot(l)!!; load(s.desc, s.index); store(s.desc, outer.slot(l)!!.index) }
+            mv.visitJumpInsn(Opcodes.GOTO, label)
+        }
+        val d = f.desc().substringAfter(')')
+        if (d != NONE) default(d)
+        return d
     }
 
     /** `trimIndent` and `trimMargin` of a constant are constants too. */
@@ -965,7 +1017,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         newArray(raw(desc).substring(1))
     }
 
-    private fun marker(kind: Int, t: ParamType) {
+    /** Pushes the Java class of a type, which is that of a primitive where the value is one. */
+    fun javaClass(t: ClassType) {
+        val d = if (isUnit(t)) UNIT else if (t.symbol.id == "kotlin/Nothing") VOID else descOf(t).let { if (isMarked(it)) boxed(it) else it }
+        if (isPrimitive(d)) mv.visitFieldInsn(Opcodes.GETSTATIC, boxOf(d), "TYPE", "Ljava/lang/Class;") else mv.visitLdcInsn(AsmType.getType(d))
+    }
+
+    fun marker(kind: Int, t: ParamType) {
         if (cls.travels) cls.reifies = true
         int(kind)
         mv.visitLdcInsn(t.param.name + if (t.nullable) "?" else "")
@@ -1721,6 +1779,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val reified = f.typeParams.indices.filter { f.typeParams[it].reified }
         val types = Subst.of(reified.map { f.typeParams[it] }, reified.map { kotlin(e.typeArgs[it]) })
         val inner = Env(null, self, types)
+        inner.vague = env.vague || reified.any { hidesElements(e.typeArgs[it]) }
         fun place(l: Local, a: Expr, t: Type) {
             val d = descOf(l.type, types)
             arg(a, t, d)

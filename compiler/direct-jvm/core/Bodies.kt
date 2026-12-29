@@ -295,17 +295,18 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val typeNode = ast.child(n, TYPE_REFERENCE)
         if (typeNode in 0 until ast.child(n, IDENTIFIER)) decline("local extension property")
         val declared = if (typeNode >= 0) written(typeNode) else null
-        if (ast.has(n, PROPERTY_DELEGATE)) return localDelegate(n, name, isVar, declared)
+        if (ast.has(n, PROPERTY_DELEGATE)) return if (ast.modifier(n, KW_LATEINIT)) decline("lateinit variable") else localDelegate(n, name, isVar, declared)
         val init = ast.after(n, EQ)
         if (init < 0) {
             val l = Local(name, declared ?: decline("variable without a type"), isVar)
             l.node = n
             l.uninitialized = true
             l.lateinit = ast.modifier(n, KW_LATEINIT)
-            if (l.lateinit) decline("local lateinit")
+            if (l.lateinit && (!isVar || admitsNull(l.type) || l.type.classType?.symbol.let { it != null && (it.id in primitives || it.value) })) decline("lateinit variable")
             define(l)
             return SetLocal(l, Const(Undefined, l.type), declares = true)
         }
+        if (ast.modifier(n, KW_LATEINIT)) decline("lateinit variable")
         val value = full(init, declared)
         val type = declared ?: inferredType(value)
         if (declared != null) convertOrDecline(value, declared)
@@ -413,7 +414,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun localFunction(n: Int): Expr {
         if (ast.child(n, IDENTIFIER) < 0) decline("anonymous function statement")
         val f = module.function(file, n, null, scope)
-        if (f.isInline || f.isTailrec) decline("local function modifier")
+        if (f.isInline) decline("local function modifier")
         if (inlined != null) decline("local function in an inline function")
         if (!ast.has(n, BLOCK) && !ast.has(n, EQ)) decline("function without a body")
         module.bodies.checkLocal(f)
@@ -976,7 +977,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         l.delegate?.let { d ->
             return settle(delegateRead(GetLocal(d.holder, d.holder.type), d.property, Const(null, Builtins.nothingOrNull)))
         }
-        if (l.uninitialized && l !in flow.assigned) decline("variable must be initialized")
+        if (l.uninitialized && !l.lateinit && l !in flow.assigned) decline("variable must be initialized")
         return GetLocal(l, refine(l.alias.takeIf { it != null } ?: if (stable(l)) l else null, refine(if (stable(l)) l else null, l.type)))
     }
 
@@ -1916,9 +1917,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val t = types?.get(i) ?: a.vars[i].type
             later {
                 val z = infer.zonk(t).let { if (it is FlexType) it.lower else it }
-                if (z is ParamType && !z.param.reified || z is InterType || z is CapturedType || z is ClassType && z.symbol === Builtins.nothing.symbol) decline("type argument is not reified")
+                if (!(z.nullable && z.isClass("kotlin/Nothing") && fn.isTypeOf)) known(z)
             }
         }
+    }
+
+    private fun known(t: Type) {
+        if (t is ParamType && !t.param.reified || t is InterType || t is CapturedType || t is ClassType && t.symbol === Builtins.nothing.symbol) decline("type argument is not reified")
+        if (t is ClassType && t.symbol.id == "kotlin/Array") for (a in t.args) if (a.variance == Variance.INV) known(infer.zonk(a.type).let { if (it is FlexType) it.lower else it })
     }
 
     /** The function to call: the one that declares the defaults, when the call leaves out parameters of an override. */

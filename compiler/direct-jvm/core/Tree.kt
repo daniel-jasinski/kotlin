@@ -44,6 +44,9 @@ class Call(
     var paramTypes: List<Type> = emptyList()
     var receiverType: Type? = null
     var owner: ClassType? = null
+
+    /** The function that this call starts again instead of calling it. See [TailCalls]. */
+    var tail: Frame? = null
 }
 
 class New(val ctor: FunctionSymbol, val outer: Expr?, val args: Array<Expr?>, override var type: Type) : Expr() {

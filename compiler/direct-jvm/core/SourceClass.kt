@@ -85,7 +85,7 @@ class SourceClass(
 
     /** The type parameters without those of the outer classes. */
     val declaredParams: List<TypeParam> get() = own
-    private val own: List<TypeParam> by lazy(LazyThreadSafetyMode.NONE) { module.typeParams(file, node, outside) }
+    private val own: List<TypeParam> by lazy(LazyThreadSafetyMode.NONE) { module.typeParams(file, node, outside).onEach { it.owner = this } }
 
     /** An inner class sees its outer parameters. So does a local class, but through its scope and without arguments. */
     override val params: List<TypeParam> by lazy(LazyThreadSafetyMode.NONE) { if (inner) own + (outer ?: decline("inner class of a function")).params else own }

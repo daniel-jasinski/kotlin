@@ -122,6 +122,9 @@ class TypeParam(val name: String, val variance: Variance, val reified: Boolean =
 
     /** The source gives a bound, even if it is `Any?`. */
     var bounded = false
+
+    /** The class, function or property of the source that declares it. */
+    var owner: Any? = null
     override fun toString() = name
 }
 
