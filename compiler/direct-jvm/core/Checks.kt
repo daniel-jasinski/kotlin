@@ -41,7 +41,9 @@ class Checks(private val module: Module) {
         if (c.home != null && (c.isInterface || c.kind == ClassKind.ENUM || KW_SEALED in m)) decline("local class kind")
         if (KW_PROTECTED in m && (outer == null || outer.isInterface)) decline("protected outside a class")
         if (KW_INNER in m && (outer == null && c.home == null || outer != null && (outer.isInterface || outer.isObject) || c.isInterface || c.isObject || c.kind == ClassKind.ENUM || c.data && false)) decline("inner modifier")
-        if (KW_COMPANION in m && (outer == null || outer.isObject || outer.inner || outer.kind == ClassKind.ENUM_ENTRY || outer.home != null)) decline("companion object placement")
+        if (outer?.isInterface == true && KW_INTERNAL in m) decline("interface member modifier")
+        if (outer?.kind == ClassKind.ANNOTATION && (KW_INTERNAL in m || KW_PRIVATE in m)) decline("annotation member modifier")
+        if (KW_COMPANION in m && (c.kind != ClassKind.OBJECT || outer == null || outer.isObject || outer.inner || outer.kind == ClassKind.ENUM_ENTRY || outer.home != null)) decline("companion object placement")
         if (outer != null && outer.nestedList.count { it.companionObject } > 1) decline("several companions")
         if (outer != null && (outer.inner || outer.kind == ClassKind.ENUM_ENTRY || outer.anonymous) && KW_INNER !in m && c.kind != ClassKind.ENUM_ENTRY) decline("nested class in an inner class")
         if (c.kind == ClassKind.ENUM && (KW_OPEN in m || KW_ABSTRACT in m || KW_SEALED in m || KW_DATA in m || KW_FINAL in m)) decline("enum modifiers")
@@ -241,6 +243,7 @@ class Checks(private val module: Module) {
     }
 
     private fun checkBounds(p: TypeParam) {
+        if (p.bounds.any { it == Builtins.nothing }) decline("Nothing as a bound")
         if (p.bounds.any { b -> b is ClassType && (b.symbol.id == "kotlin/Array" || b.symbol.id in primitiveArrays) }) decline("array as a bound")
         if (p.bounds.count { it is ParamType } > 0 && p.bounds.size > 1) decline("bounds")
         val classes = p.bounds.filterIsInstance<ClassType>()
@@ -401,6 +404,8 @@ class Checks(private val module: Module) {
 
     /** K2 gives a class the accessors of a field that it inherits when one of its interfaces has the property. */
     private fun fields(c: SourceClass) {
+        // Both would be static fields of the enum.
+        (c.companion as SourceClass?)?.let { k -> if (c.entries.any { e -> k.allDeclaredProperties.any { it.name == e.name && it.hasField && it.type == c.self } }) decline("companion field with the name of an entry") }
         val interfaces = c.supertypes.filter { it.symbol.isInterface }.ifEmpty { return }
         for (a in c.ancestry.keys) if (a !== c && !a.isInterface && a.origin != Origin.JAVA) for (name in a.memberNames) for (p in a.properties(name))
             if (p.hasField && p.getter == null && !p.isConst && p.visibility != Visibility.PRIVATE && interfaces.any { it.symbol.allProperties(name).isNotEmpty() }) decline("inherited field for a property of an interface")
@@ -787,6 +792,7 @@ class Checks(private val module: Module) {
         f.typeParams.forEach { p -> checkBounds(p); p.bounds.forEach { bounds(it) } }
         f.receiver?.let { bounds(it) }
         for (p in f.params) {
+            modifiers(f.file!!.ast, p.node, setOf(KW_VARARG))
             if (p.noinline || p.crossinline || f.file!!.ast.has(p.node, KW_VAL) || f.file!!.ast.has(p.node, KW_VAR)) decline("parameter modifier")
             if (ofNothing(p)) decline("vararg of Nothing")
             if (p.vararg?.classType?.symbol.let { it != null && it.value && it.id !in unsignedIntegers }) decline("vararg of a value class")
@@ -919,6 +925,7 @@ class Checks(private val module: Module) {
             if (!p.isVar || initialized || p.customGetter || p.setterNode >= 0 && p.setterFrame != null || p.delegated || p.receiver != null || admitsNull(p.type) || p.type.classType?.symbol.let { it != null && (it.id in primitives || it.value) }) decline("lateinit property")
         }
         if (p.jvmField && (p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true && (c.anonymous || c.companionObject && c.outer!!.isInterface) || p.type.classType?.symbol?.value == true)) decline("JvmField")
+        if (p.setterNode >= 0 && ast.modifier(p.setterNode, KW_PROTECTED) && (c == null || c.isObject || c.kind == ClassKind.ENUM_ENTRY)) decline("setter visibility")
         if (p.isVar && (rank(p.setterVisibility) > rank(p.visibility) || setOf(p.setterVisibility, p.visibility) == setOf(Visibility.PROTECTED, Visibility.INTERNAL))) decline("setter visibility")
         if (c?.isInterface == true && p.setterVisibility != p.visibility && p.modality == Modality.ABSTRACT) decline("setter visibility")
         if (p.setterVisibility == Visibility.PRIVATE && p.visibility != Visibility.PRIVATE && !p.closed) decline("private setter of an open property")

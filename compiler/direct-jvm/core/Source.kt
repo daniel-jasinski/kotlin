@@ -579,6 +579,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val params = nodes.map {
             val variance = if (ast.modifier(it, KW_IN)) Variance.IN else if (ast.modifier(it, KW_OUT)) Variance.OUT else Variance.INV
             if (ast.has(ast.child(it, MODIFIER_LIST), ANNOTATION_ENTRY)) decline("type parameter annotation")
+            var modifiers = 0
+            ast.each(ast.child(it, MODIFIER_LIST)) { m -> if (++modifiers > 1 || ast.kind(m) != (if (ast.kind(n) == CLASS) KW_IN else KW_REIFIED) && (ast.kind(n) != CLASS || ast.kind(m) != KW_OUT)) decline("type parameter modifier") }
             TypeParam(ast.name(it), variance, ast.modifier(it, KW_REIFIED))
         }
         if (params.mapTo(HashSet()) { it.name }.size != params.size) decline("redeclaration")
@@ -902,8 +904,16 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
 
     private fun mentionsField(ast: Ast, n: Int): Boolean {
         if (n < 0) return false
-        for (i in n until ast.next(n)) if (ast.kind(i) == REFERENCE_EXPRESSION && ast.name(i) == "field") return true
-        return false
+        var found = false
+        for (i in n until ast.next(n)) {
+            if (ast.kind(i) in named && ast.name(i) == "field") decline("variable with the name of a backing field")
+            if (ast.kind(i) != REFERENCE_EXPRESSION || ast.name(i) != "field") continue
+            val parent = ast.parent(i)
+            if (ast.kind(parent) in selections && ast.first(parent) != i || ast.kind(parent) == VALUE_ARGUMENT_NAME) continue
+            // An accessor of another property inside has a field of its own.
+            if (generateSequence(parent) { ast.parent(it) }.first { ast.kind(it) == PROPERTY_ACCESSOR || it <= n } == n) found = true
+        }
+        return found
     }
 
     /** Fills in the accessor and field names of a source property. */
@@ -938,6 +948,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
     }
 }
 
+private val named = setOf(VALUE_PARAMETER, PROPERTY, DESTRUCTURING_DECLARATION_ENTRY, FUNCTION, CLASS, OBJECT_DECLARATION)
+private val selections = setOf(DOT_QUALIFIED_EXPRESSION, SAFE_ACCESS_EXPRESSION, CALLABLE_REFERENCE_EXPRESSION)
 private val ignoredAnnotations = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated")
 private val jvmAnnotations = setOf("JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline")
 

@@ -1,0 +1,3 @@
+// K2: type inference failed. The value of the type parameter 'K' must be mentioned in input types (argument types, receiver type, or expected t...
+enum class E { A }
+fun <P : Enum<P>> t(n: Map<P, Any?>) { n.get(E.A) }

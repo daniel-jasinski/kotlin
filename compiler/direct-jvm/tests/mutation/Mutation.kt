@@ -120,7 +120,7 @@ internal fun ours(compiler: DirectCompiler, classpath: List<Path>, parts: List<P
 }
 
 /** What the JVM says against the classes. */
-private fun broken(classes: Map<String, ByteArray>, library: ClassLoader): String? {
+internal fun broken(classes: Map<String, ByteArray>, library: ClassLoader): String? {
     val loader = object : ClassLoader(library) {
         override fun findClass(name: String): Class<*> = classes[name]?.let { defineClass(name, it, 0, it.size) } ?: throw ClassNotFoundException(name)
     }
@@ -129,6 +129,9 @@ private fun broken(classes: Map<String, ByteArray>, library: ClassLoader): Strin
             // Asking for the methods verifies a class without running its initializer.
             loader.loadClass(name).declaredMethods
         } catch (e: NoClassDefFoundError) {
+            continue
+        } catch (e: SecurityException) {
+            // The JVM keeps the packages of Java for itself.
             continue
         } catch (e: LinkageError) {
             return "BROKEN " + e.toString().lineSequence().map { it.trim() }.take(6).joinToString(" ").take(300)

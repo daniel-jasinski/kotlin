@@ -155,7 +155,7 @@ class SourceClass(
             if (!s.isInterface && s.modality == Modality.FINAL) decline("final supertype")
             if (kind == ClassKind.INTERFACE && !s.isInterface) decline("interface with a superclass")
             if (kind == ClassKind.OBJECT && s.inner) decline("supertype kind")
-            if (s.modality == Modality.SEALED && (s !is SourceClass || s.pack != pack || home != null)) decline("sealed supertype")
+            if (s.modality == Modality.SEALED && (s !is SourceClass || s.pack != pack || home != null || generateSequence(outer) { it.outer }.any { it.kind == ClassKind.ENUM_ENTRY })) decline("sealed supertype")
             if (s is SourceClass && s.isInterface == isInterface && s.home == null && visibility != Visibility.LOCAL && !seen(s.visibility, s.outer).covers(seen(visibility, outer))) decline("exposed supertype")
         }
     }
@@ -202,6 +202,8 @@ class SourceClass(
     /** The aliases that the class declares, by name. They cannot use the type parameters of the class. */
     val aliases: Map<String, AliasSymbol> by lazy(LazyThreadSafetyMode.NONE) {
         val nodes = ast.children(body, TYPEALIAS)
+        if (nodes.isNotEmpty() && (anonymous || kind == ClassKind.ENUM_ENTRY)) decline("alias in a local class")
+        if (isInterface && nodes.any { ast.modifier(it, KW_INTERNAL) || ast.modifier(it, KW_PROTECTED) }) decline("interface member modifier")
         if (nodes.isEmpty()) return@lazy emptyMap()
         val result = LinkedHashMap<String, AliasSymbol>()
         for (n in nodes) {

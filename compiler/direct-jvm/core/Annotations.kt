@@ -87,7 +87,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
     /** A local function becomes a method that K2 annotates as well, which is left to it. */
     fun local(f: FunctionSymbol) {
         if (f.traits != null) decline("JVM annotation of a local function")
-        for (n in listOf(f.node) + f.params.map { it.node }) if (applied(f.file!!, n, f.scope!!).any { it.note != null }) decline("annotation of a local function")
+        for (n in listOf(f.node) + f.params.map { it.node }) if (plainly(f.file!!, n, f.scope!!, if (n == f.node) "FUNCTION" else "VALUE_PARAMETER").any { it.note != null }) decline("annotation of a local function")
     }
 
     fun variable(file: SourceFile, n: Int, scope: Scope): List<Note> = plain(file, n, scope, "LOCAL_VARIABLE")

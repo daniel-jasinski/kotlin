@@ -70,7 +70,9 @@ compiler/direct-jvm/testData/box/realCode/shape126c4.kt
 compiler/direct-jvm/testData/box/realCode/shape126c7.kt
 compiler/direct-jvm/testData/box/realCode/shape126c8.kt
 compiler/direct-jvm/testData/box/realCode/shape126z2.kt
+compiler/direct-jvm/testData/box/realCode/shape127b8.kt
 compiler/direct-jvm/testData/box/realCode/shape12j.kt
+compiler/direct-jvm/testData/box/realCode/shape131a5.kt
 compiler/direct-jvm/testData/box/realCode/shape15q1.kt
 compiler/direct-jvm/testData/box/realCode/shape15q2.kt
 compiler/direct-jvm/testData/box/realCode/shape16q2.kt
@@ -148,7 +150,11 @@ compiler/direct-jvm/testData/box/realCode/shapes120.kt
 compiler/direct-jvm/testData/box/realCode/shapes121.kt
 compiler/direct-jvm/testData/box/realCode/shapes123.kt
 compiler/direct-jvm/testData/box/realCode/shapes124.kt
+compiler/direct-jvm/testData/box/realCode/shapes127.kt
+compiler/direct-jvm/testData/box/realCode/shapes129.kt
 compiler/direct-jvm/testData/box/realCode/shapes13.kt
+compiler/direct-jvm/testData/box/realCode/shapes130.kt
+compiler/direct-jvm/testData/box/realCode/shapes131.kt
 compiler/direct-jvm/testData/box/realCode/shapes14.kt
 compiler/direct-jvm/testData/box/realCode/shapes17.kt
 compiler/direct-jvm/testData/box/realCode/shapes18.kt
@@ -5991,6 +5997,7 @@ compiler/testData/codegen/box/specialBuiltins/bridgeNotEmptyMap.kt
 compiler/testData/codegen/box/specialBuiltins/bridges.kt
 compiler/testData/codegen/box/specialBuiltins/bridgesJVM.kt
 compiler/testData/codegen/box/specialBuiltins/commonBridgesTarget.kt
+compiler/testData/codegen/box/specialBuiltins/emptyList.kt
 compiler/testData/codegen/box/specialBuiltins/emptyMap.kt
 compiler/testData/codegen/box/specialBuiltins/emptyStringMap.kt
 compiler/testData/codegen/box/specialBuiltins/entrySetSOE.kt

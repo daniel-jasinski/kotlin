@@ -203,6 +203,7 @@ internal fun Module.checkMarkers(file: SourceFile, a: Int) {
         val path = file.path(ast.first(e))
         val found = classifier(path[0], file.scope)?.let { first -> path.drop(1).fold(first as Any?) { c, name -> (c as? ClassSymbol)?.nested(name) } } ?: classifierByPath(path.joinToString("/"))
         if (found == null && allClasses().none { it.name == path.last() }) decline("unresolved opt-in marker")
+        if (found is ClassSymbol && found.kind != ClassKind.ANNOTATION) decline("opt-in argument")
     }
 }
 

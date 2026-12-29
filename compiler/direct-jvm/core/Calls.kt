@@ -1219,6 +1219,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             // Neither a type variable nor `Any` says anything about the function.
             val open = wanted is VarType || wanted.isClass("kotlin/Any")
             val e = reference(n, if (open) null else wanted) ?: decline("callable reference")
+            if (p.wanted is VarType && (e as? FunctionRef)?.adapted == true) decline("adapted reference for a type parameter")
             if (open) { if (!infer.sub(e.type, wanted)) decline("type mismatch") }
             p.expr.actual = if (p.inlined) opened(e, wanted) else e
         } else if (isBranched(p.expr)) {
