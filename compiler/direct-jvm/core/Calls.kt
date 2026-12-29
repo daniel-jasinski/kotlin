@@ -456,6 +456,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     protected fun constructors(found: Any?): List<Candidate> = when (found) {
         is ClassSymbol -> when {
+            // Something visible of the same name takes the call, or nothing does.
+            !module.visible(found, scope, file) -> emptyList()
             found.kind == ClassKind.ANNOTATION -> found.constructors.map { Candidate(it, null, null, null) }
             found.isInterface -> if (found.functional) listOf(Candidate(samConstructor(found), null, null, null)) else emptyList()
             found.inner -> implicits().firstOrNull { e -> memberTypes(e.type).any { it.symbol.ancestry.containsKey(found.outer!!) } }?.let { self -> innerConstructors(found, self) }.orEmpty()
@@ -986,6 +988,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 keep(vars)
                 break
             }
+            if (vague && next in waiting && next.lowers.isEmpty() && next.equals.isEmpty()) decline("builder in a branch without a type")
             val outer = related(next, vars)?.takeIf { postponed.size == firstLambda || infer.solve(next) != null }
             // The open type has to be weighed against the others when it is known.
             if (outer == null && next.lowers.any { building(it) } && next.lowers.any { !infer.zonk(it).mentionsVar() }) {
@@ -1034,8 +1037,12 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         return (v.lowers + v.uppers.drop(v.bounds)).map { infer.zonk(it) }.filter { it != Builtins.anyOrNull }.distinct().singleOrNull()?.takeIf { outer(it) }
     }
 
+    /** Whether the call at hand is the value of a branch that can be anything. K2 does not carry what a builder finds out through such a branch. */
+    protected var vague = false
+
     /** Resolves lambdas such as that of `buildList` while the types of their inputs are open. Their bodies then say what they are. */
     private fun build(firstLambda: Int) {
+        if (vague) decline("builder in a branch without a type")
         val ready = (firstLambda until postponed.size).filter { ast.kind(postponed[it].expr.node) == LAMBDA_EXPRESSION && functionType(infer.zonk(postponed[it].wanted), null) != null }
         if (postponed.size != firstLambda + ready.size) decline("not enough information to infer a type")
         // An input that is nothing but an open type has no members to learn from.
@@ -1210,6 +1217,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             val target = shape ?: functionType(wanted, null)
             // K2 does not take the shape of a lambda from one anonymous function before it.
             if (target?.ext == true && p.wanted.let { it is VarType && it.v.lowers.size <= 1 } && ast.has(ast.child(n, FUNCTION_LITERAL), VALUE_PARAMETER_LIST) && followsFunction(n)) decline("lambda with the type of another value")
+            if (builders.isNotEmpty() && target != null && target.args.dropLast(1).any { a -> infer.zonk(a.type).classType?.args.orEmpty().any { it.variance == Variance.OUT || it.variance == Variance.IN } }) decline("projection in builder inference")
             val early = p.expr.early
             val lambda = if (early != null) resolved(early, target!!) else if (target == null) lambda(n, null, false, 0, null, p.inlined, p.inPlace, false)
             else lambda(n, target.args.dropLast(1).map { input(it) }, target.ext, target.contexts, output(target.args.last()), p.inlined, p.inPlace, target.symbol.isSuspendFunction)

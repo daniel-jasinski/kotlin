@@ -343,6 +343,7 @@ internal fun ClassGen.mutators(c: SourceClass): List<String> {
         val name = copy.binaryName()
         val desc = copy.desc()
         fun refuse(access: Int, desc: String, header: Header?) = method(access, if (header == null) copy.jvmName else name, desc, null, header = header) { g -> unsupported(g) }
+        if (c.allDeclaredFunctions.any { it.name == f.name && !it.isOverride && it.jvmName == copy.jvmName && raw(it.desc()) == raw(desc) }) decline("accidental override")
         if (declares(name, desc)) continue
         val signature = when (f.name) {
             "removeAll", "retainAll" -> "(Ljava/util/Collection<*>;)Z"

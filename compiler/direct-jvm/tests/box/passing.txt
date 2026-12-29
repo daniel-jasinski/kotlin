@@ -93,6 +93,10 @@ compiler/direct-jvm/testData/box/realCode/shape55b4.kt
 compiler/direct-jvm/testData/box/realCode/shape9only2.kt
 compiler/direct-jvm/testData/box/realCode/shapes10.kt
 compiler/direct-jvm/testData/box/realCode/shapes100.kt
+compiler/direct-jvm/testData/box/realCode/shapes101.kt
+compiler/direct-jvm/testData/box/realCode/shapes102.kt
+compiler/direct-jvm/testData/box/realCode/shapes103.kt
+compiler/direct-jvm/testData/box/realCode/shapes104.kt
 compiler/direct-jvm/testData/box/realCode/shapes11.kt
 compiler/direct-jvm/testData/box/realCode/shapes12.kt
 compiler/direct-jvm/testData/box/realCode/shapes13.kt
@@ -6470,7 +6474,6 @@ compiler/testData/codegen/boxJvm/annotations/parameterAnnotationInDefaultImpls.k
 compiler/testData/codegen/boxJvm/annotations/parameterWithPrimitiveType.kt
 compiler/testData/codegen/boxJvm/annotations/propertyWithPropertyInInitializerAsParameter.kt
 compiler/testData/codegen/boxJvm/annotations/resolvedReturnTypeForJavaEnumEntryAfterDeserialization.kt
-compiler/testData/codegen/boxJvm/annotations/suppressInvisibleMember.kt
 compiler/testData/codegen/boxJvm/annotations/syntheticMethodForJvmStaticProperty.kt
 compiler/testData/codegen/boxJvm/annotations/syntheticMethodForProperty.kt
 compiler/testData/codegen/boxJvm/annotations/targetOnPrimaryCtorParameterMultiModule.kt

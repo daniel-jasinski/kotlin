@@ -654,6 +654,7 @@ class Checks(private val module: Module) {
     }
 
     private fun alias(a: AliasSymbol) {
+        if (a.target is ParamType) decline("alias of a type parameter")
         bounds(a.target)
         val owner = a.owner as SourceClass?
         if (owner?.nameless != true) exposure(a.target, seen(a.visibility, owner), "alias", owner)

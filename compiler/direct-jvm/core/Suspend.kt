@@ -7,6 +7,8 @@ import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type as AsmType
+import org.jetbrains.org.objectweb.asm.tree.AbstractInsnNode
+import org.jetbrains.org.objectweb.asm.tree.MethodNode
 
 internal const val CONTINUATION = "Lkotlin/coroutines/Continuation;"
 
@@ -64,7 +66,7 @@ internal object Coroutines {
 
     fun split(to: MethodVisitor, access: Int, name: String, desc: String, signature: String?, owner: ClassGen, split: Splitting, inMonitor: () -> Unit): MethodVisitor =
         CoroutineTransformerMethodVisitor(
-            to, access, name, desc, signature, null, owner.name,
+            Tidy(to, access, name, desc, signature), access, name, desc, signature, null, owner.name,
             obtainClassBuilderForCoroutineState = { split.state().let { gen -> object : AbstractClassBuilder.Concrete(gen.cw) { override fun getThisName() = gen.name } } },
             isForNamedFunction = split.function,
             reportSuspensionPointInsideMonitor = { inMonitor() },
@@ -75,6 +77,15 @@ internal object Coroutines {
             internalNameForDispatchReceiver = owner.name,
             initialVarsCountByType = split.fields,
         )
+}
+
+/** The transformer removes dead code and leaves the ranges of handlers around it, which can be empty then. The JVM accepts none of these. */
+private class Tidy(private val to: MethodVisitor, access: Int, name: String, desc: String, signature: String?) : MethodNode(Opcodes.API_VERSION, access, name, desc, signature, null) {
+    override fun visitEnd() {
+        super.visitEnd()
+        tryCatchBlocks.removeIf { b -> generateSequence(b.start as AbstractInsnNode?) { it.next }.takeWhile { it !== b.end }.none { it.opcode >= 0 } }
+        accept(to)
+    }
 }
 
 /** What a method needs to be split. [state] makes the class that keeps the state of a function. A lambda is such a class itself, which leaves [function] false. */

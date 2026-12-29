@@ -406,7 +406,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     /** A type written in a body. */
-    private fun written(n: Int): Type = module.typeOf(file, n, scope).also { module.bodies.checkBounds(it) }
+    private fun written(n: Int): Type = typeAt(n).also { module.bodies.checkBounds(it) }
+
+    /** The type that the code names at [n]. */
+    private fun typeAt(n: Int): Type = module.typeOf(file, n, scope).also { if (reach() > 0) copied(it) }
 
     private fun smart(e: Expr): Boolean = e is GetLocal && e.type != e.local.type || e is GetProp && e.declared != null && e.type != e.declared
 
@@ -543,7 +546,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val source = if (ast.has(entry, EQ)) ast.last(entry).also { if (ast.kind(it) != REFERENCE_EXPRESSION) decline("destructuring form") } else entry
             val value = if (named) selectName(from, ast.name(source)) else tryOperator("component$i", from, emptyList()) ?: decline("missing component")
             val typeNode = ast.child(entry, TYPE_REFERENCE)
-            val type = if (typeNode >= 0) module.typeOf(file, typeNode, scope) else inferredType(value)
+            val type = if (typeNode >= 0) typeAt(typeNode) else inferredType(value)
             convertOrDecline(value, type)
             // A name that the entry gives is read even though nothing takes the value.
             if (unused) { body.add(Discard(value)); continue }
@@ -689,6 +692,15 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val node = ast.child(n, OBJECT_DECLARATION)
         val c = module.bodies.localClass(this, file, node, "", scope, frame)
         module.bodies.resolveLocal(c, inClosure(c.node), around, pendingHere(), reach())
+        if (reach() > 0) {
+            // Another class in the same code goes where the code goes.
+            fun shown(t: Type?) { if (t != null && generateSequence(t.classType?.symbol) { it.outer }.none { it is SourceClass && it.home != null }) copied(t) }
+            for (k in c.within) {
+                k.supertypes.forEach { shown(it) }
+                for (f in k.constructors + k.allDeclaredFunctions) { shown(f.receiver); f.params.forEach { shown(it.type) }; shown(f.result) }
+                for (p in k.allDeclaredProperties) { shown(p.receiver); shown(p.type) }
+            }
+        }
         val type = c.supertypes.let { list -> val named = list.filter { it.symbol !== Builtins.any.symbol }; if (named.size == 1 && c.memberNames.all { m -> named[0].symbol.ancestry.keys.any { m in it.memberNames } }) named[0] else c.plain(false) }
         return New(c.constructors.single(), null, emptyArray(), type).also { it.type = c.plain(false) }
     }
@@ -841,7 +853,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 inside.add(SetLocal(holder, element, declares = true))
                 components(names, holder, false, inside)
             } else {
-                val declared = if (typeNode >= 0) module.typeOf(file, typeNode, scope) else inferredType(element)
+                val declared = if (typeNode >= 0) typeAt(typeNode) else inferredType(element)
                 convertOrDecline(element, declared)
                 val l = Local(ast.name(parameter), declared, false)
                 define(l)
@@ -1729,9 +1741,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val value = full(ast.first(n), null)
             isTest(value, module.typeOfErased(file, ast.child(n, TYPE_REFERENCE), scope, value), ast.kind(ast.first(ast.child(n, OPERATION_REFERENCE))) == NOT_IS)
         }
-        IF -> conditional(n, expected, dependent, statement)
-        WHEN -> whenExpression(n, expected, dependent, statement)
-        TRY -> tryExpression(n, expected, dependent, statement)
+        IF -> branching(statement) { conditional(n, expected, dependent, statement) }
+        WHEN -> branching(statement) { whenExpression(n, expected, dependent, statement) }
+        TRY -> branching(statement) { tryExpression(n, expected, dependent, statement) }
         THROW -> {
             val value = full(ast.last(n), null)
             convertOrDecline(value, Builtins.throwable)
@@ -1852,6 +1864,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun isTest(value: Expr, target: Type, negated: Boolean): Expr {
+        if (reach() > 0) copied(target)
         val e = Is(value, target, negated)
         settle(value)
         // What a smart cast adds to the type does not make the test an error.
@@ -1907,6 +1920,15 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val e = Cast(value, target, safe, if (safe) target.with(true) else target)
         if (!safe) flow = flow.learn(k, target).let { if (admitsNull(target)) it else nonNull(value, it) }
         return e
+    }
+
+    /** Whether the code at hand is part of an expression with branches. */
+    private var branched = false
+
+    private inline fun branching(statement: Boolean, resolve: () -> Expr): Expr {
+        val outer = branched
+        branched = !statement
+        return resolve().also { branched = outer }
     }
 
     private fun conditional(n: Int, expected: Type?, dependent: Boolean, statement: Boolean): Expr {
@@ -2155,7 +2177,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val p = ast.child(ast.child(c, VALUE_PARAMETER_LIST), VALUE_PARAMETER)
             if (ast.has(p, MODIFIER_LIST)) decline("catch parameter modifier")
             within(LocalScope(scope)) {
-                val type = module.typeOf(file, ast.child(p, TYPE_REFERENCE), scope)
+                val type = typeAt(ast.child(p, TYPE_REFERENCE))
                 if (type !is ClassType || type.symbol === Builtins.nothing.symbol || !infer.sub(type, Builtins.throwable)) decline("catch type")
                 val l = Local(ast.name(p), type, false)
                 define(l)
@@ -2468,7 +2490,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 val m = infer.mark()
                 if (!infer.sub(result, expected)) infer.rollback(m)
             }
+            vague = branched && expected?.symbol === Builtins.any.symbol
             complete(vars, lambdas)
+            vague = false
             settle(e)
         }
         foldLiterals(e)?.let { return it }
@@ -3233,7 +3257,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             c = module.classifier(calleeText(left), scope) as? ClassSymbol ?: decline("generic class reference")
             val args = ast.children(ast.child(left, TYPE_ARGUMENT_LIST), TYPE_PROJECTION).map {
                 if (ast.has(it, MODIFIER_LIST)) decline("projected type argument")
-                if (ast.has(it, MUL)) Arg(Variance.STAR, Builtins.anyOrNull) else Arg(Variance.INV, module.typeOf(file, ast.child(it, TYPE_REFERENCE), scope))
+                if (ast.has(it, MUL)) Arg(Variance.STAR, Builtins.anyOrNull) else Arg(Variance.INV, typeAt(ast.child(it, TYPE_REFERENCE)))
             }
             if (args.any { it.variance == Variance.STAR } && c.allFunctions(name).map { it.symbol }.plus(c.allProperties(name).map { it.symbol }).any { s ->
                     s.owner!!.params.isNotEmpty() && (listOfNotNull(s.receiver) + (if (s is FunctionSymbol) s.params.map { it.type } + s.result else listOf((s as PropertySymbol).type))).any { t -> Subst.of(s.owner!!.params, s.owner!!.params.map { Builtins.unit })(t) != t }
@@ -3330,7 +3354,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (s.receiver != null && !infer.sub(r.self ?: r.bound!!.type, subst(s.receiver!!))) return null
         val e = if (s is PropertySymbol) propertyReference(s, r, subst, wanted) else functionReference(s as FunctionSymbol, r, subst, fresh.map { it.type }, wanted)
         if (e != null) vars.addAll(fresh)
-        if (e != null && wanted != null && s is FunctionSymbol && s.origin == Origin.KOTLIN && s.name in searches && s.pack == "kotlin/collections") for (v in fresh) infer.solve(v)?.let { found(v, it) }
+        if (e != null && wanted != null && s is FunctionSymbol && s.origin == Origin.KOTLIN && s.name in searches && s.pack == "kotlin/collections") for (v in fresh) {
+            if (vars === open) later { found(v, infer.zonk(v.type)) } else infer.solve(v)?.let { found(v, it) }
+        }
         return e
     }
 
