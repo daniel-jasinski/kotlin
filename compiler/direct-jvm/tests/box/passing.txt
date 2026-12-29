@@ -98,6 +98,8 @@ compiler/direct-jvm/testData/box/realCode/shapes102.kt
 compiler/direct-jvm/testData/box/realCode/shapes103.kt
 compiler/direct-jvm/testData/box/realCode/shapes104.kt
 compiler/direct-jvm/testData/box/realCode/shapes11.kt
+compiler/direct-jvm/testData/box/realCode/shapes110.kt
+compiler/direct-jvm/testData/box/realCode/shapes111.kt
 compiler/direct-jvm/testData/box/realCode/shapes12.kt
 compiler/direct-jvm/testData/box/realCode/shapes13.kt
 compiler/direct-jvm/testData/box/realCode/shapes14.kt

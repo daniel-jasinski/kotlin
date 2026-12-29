@@ -170,6 +170,7 @@ internal inline fun FlexType.map(change: (Type) -> Type): Type {
 }
 
 class TypeParam(val name: String, val variance: Variance, val reified: Boolean = false) {
+    @Volatile
     private var known: List<Type>? = null
     private var pending: (() -> List<Type>)? = null
     var bounds: List<Type>

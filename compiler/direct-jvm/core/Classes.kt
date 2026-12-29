@@ -19,59 +19,66 @@ private const val FINAL = Opcodes.ACC_FINAL
 private const val PUBLIC = Opcodes.ACC_PUBLIC
 private const val SYNTHETIC = Opcodes.ACC_SYNTHETIC
 
-/** Writes the classes of a module. */
-internal class ModuleEmitter(val module: Module, private val version: Int) {
+/** Writes the classes of a module. Those of one source file are the work of one thread. */
+internal class ModuleEmitter(val module: Module, val version: Int) {
     val hierarchy = Hierarchy(module)
     val plans = InlinePlans(module)
     val closures = Closures(module, plans)
+
+    /** The classes of the whole module, known when each has its members. */
     private val gens = LinkedHashMap<String, ClassGen>()
-    private val files = HashMap<String, ClassInfo?>()
+    fun written(name: String): ClassGen? = gens[name]
 
-    /** The other members of each nest by the name of its host. */
-    val nests = HashMap<String, LinkedHashSet<String>>()
-
-    /** Constants of the companion objects of interfaces. */
-    val constants = ArrayList<PropertySymbol>()
-
-    /** What other classes ask for, by the class that has it. Such a class can come later. */
-    private val asked = LinkedHashMap<Pair<String, Access>, String>()
-
-    /** The class and method that hold each local function. */
-    val homes = HashMap<FunctionSymbol, String>()
-    val homeNames = HashMap<FunctionSymbol, String>()
-
-    fun gen(name: String): ClassGen = gens[name] ?: decline("class not yet written")
-    fun classFile(name: String): ClassInfo? = files.getOrPut(name) { module.library.classFile(name) }
-    fun isInterface(name: String) = hierarchy.isInterface(name)
-
-    fun emit(): Map<String, ByteArray> {
+    fun emit(crew: Crew): Map<String, ByteArray> {
         for (file in module.files) {
             for (f in file.functions) if (f.isInline) plans.analyze(f)
             file.properties.forEach(plans::analyze)
+            if (file.isFacade) renameFields(file.facade, file.properties)
         }
-        for (c in module.allClasses() + module.localClasses) {
+        for (c in module.allClasses() + module.localClasses.flatMap { it.within }) {
             header(c)
+            for (k in listOf(c) + c.entryClasses.values) renameFields(k.jvmName, listOfNotNull(k, k.companion.takeIf { !k.isInterface } as SourceClass?).flatMap { it.allDeclaredProperties })
             for (f in c.allDeclaredFunctions) if (f.isInline) plans.analyze(f)
             c.allDeclaredProperties.forEach(plans::analyze)
         }
         closures.run()
-        for (file in module.files) if (file.isFacade) facade(file)
-        for (c in module.allClasses()) sourceClass(c)
-        for (p in constants) gens.getValue(p.owner!!.outer!!.jvmName).field(p, true)
+        val parts = crew.map(module.files, { it.ast.size }) { FileEmitter(this, it).also(FileEmitter::write) }
+        for (part in parts) for (gen in part.gens.values) if (gens.put(gen.name, gen) != null) decline("two classes with one name")
+        // Several files can ask for the same accessor.
+        val asked = parts.flatMapTo(LinkedHashSet()) { part -> part.asked.map { (what, name) -> what to name } }
         for ((what, name) in asked) (gens[what.first] ?: decline("accessor in a missing class")).accessor(name, what.second)
-        writeEntryLists()
         for (gen in gens.values) gen.openUp()
+        val all = gens.values.toList()
         val result = LinkedHashMap<String, ByteArray>()
-        for (gen in gens.values) result[gen.name + ".class"] = gen.finish()
+        for ((gen, bytes) in all zip crew.map(all, { it.declared.size }, ClassGen::finish)) result[gen.name + ".class"] = bytes
         result["META-INF/${module.name}.kotlin_module"] = moduleFile(module.files.filter { it.isFacade }.map { it.facade })
         return result
     }
 
-    private fun superName(c: SourceClass) = c.supertypes.firstOrNull { !it.symbol.isInterface }?.takeIf { !c.isInterface }?.symbol?.jvmName ?: "java/lang/Object"
-    /** The interfaces of a class, with the markers that Java types need to tell a Kotlin collection from a mutable one and a suspend function from another. */
-    private fun interfaces(c: SourceClass): List<String> = c.supertypes.filter { it.symbol.isInterface }.map { it.symbol.jvmName } .let { (it + markers(c)).distinct() }
+    /**
+     * Two fields of the class [holder] can share a name when one moved there
+     * from the companion, and extension properties of one name have delegates of
+     * one name. A field that is not public gives way.
+     */
+    private fun renameFields(holder: String, properties: List<PropertySymbol>) {
+        val fields = properties.mapNotNull { p -> p.delegateField ?: p.takeIf { it.hasField } }.filter { it.fieldOwner == holder }
+        fun open(p: PropertySymbol) = p.isConst || p.jvmField || p.isLateinit && p.setterVisibility != Visibility.PRIVATE
+        for ((_, same) in fields.groupBy { it.fieldName }) {
+            if (same.size == 1) continue
+            same.sortedBy { if (open(it)) 0 else if (it.fieldStatic) 1 else 2 }.forEachIndexed { i, p -> if (i > 0 && !open(p)) p.fieldName = "${p.fieldName}$$i" }
+        }
+    }
 
-    private fun markers(c: SourceClass): List<String> = c.supertypes.filter { it.symbol.isInterface }.mapNotNull { if (it.symbol.isSuspendFunction) SUSPEND_FUNCTION else marker(it.symbol.id) }.distinct()
+    fun header(c: SourceClass) {
+        hierarchy.add(c.jvmName, superName(c), interfaces(c), c.isInterface)
+        for (k in c.entryClasses.values) hierarchy.add(k.jvmName, c.jvmName, emptyList(), false)
+    }
+
+    fun superName(c: SourceClass) = c.supertypes.firstOrNull { !it.symbol.isInterface }?.takeIf { !c.isInterface }?.symbol?.jvmName ?: "java/lang/Object"
+    /** The interfaces of a class, with the markers that Java types need to tell a Kotlin collection from a mutable one and a suspend function from another. */
+    fun interfaces(c: SourceClass): List<String> = c.supertypes.filter { it.symbol.isInterface }.map { it.symbol.jvmName } .let { (it + markers(c)).distinct() }
+
+    fun markers(c: SourceClass): List<String> = c.supertypes.filter { it.symbol.isInterface }.mapNotNull { if (it.symbol.isSuspendFunction) SUSPEND_FUNCTION else marker(it.symbol.id) }.distinct()
 
     private fun marker(id: String): String? {
         val name = id.removePrefix("kotlin/collections/")
@@ -83,11 +90,49 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
             else -> if (name.startsWith("Mutable")) markers + "K" + name else null
         }
     }
+}
 
-    private fun header(c: SourceClass) {
-        hierarchy.add(c.jvmName, superName(c), interfaces(c), c.isInterface)
-        for (k in c.entryClasses.values) hierarchy.add(k.jvmName, c.jvmName, emptyList(), false)
+/** Writes the classes that come from one source file. */
+internal class FileEmitter(private val whole: ModuleEmitter, private val file: SourceFile) {
+    val module = whole.module
+    val hierarchy = whole.hierarchy
+    val plans = whole.plans
+    val closures = whole.closures
+    private val version = whole.version
+    val gens = LinkedHashMap<String, ClassGen>()
+    private val files = HashMap<String, ClassInfo?>()
+    private val serials = HashMap<String, Int>()
+
+    /** The other members of the nest by the name of its host. */
+    val nests = HashMap<String, LinkedHashSet<String>>()
+
+    /** Constants of the companion objects of interfaces. */
+    val constants = ArrayList<PropertySymbol>()
+
+    /** What the classes of the file ask for, by the class that has it, which can be in another file. */
+    val asked = LinkedHashMap<Pair<String, Access>, String>()
+
+    /** The class and method that hold each local function. */
+    val homes = HashMap<FunctionSymbol, String>()
+    val homeNames = HashMap<FunctionSymbol, String>()
+
+    fun gen(name: String): ClassGen = gens[name] ?: decline("class not yet written")
+    fun classFile(name: String): ClassInfo? = files.getOrPut(name) { module.library.classFile(name) }
+    fun isInterface(name: String) = hierarchy.isInterface(name)
+
+    fun write() {
+        if (file.isFacade) facade()
+        for (c in file.allClasses()) sourceClass(c)
+        for (p in constants) gens.getValue(p.owner!!.outer!!.jvmName).field(p, true)
+        writeEntryLists()
     }
+
+    private fun superName(c: SourceClass) = whole.superName(c)
+    private fun interfaces(c: SourceClass) = whole.interfaces(c)
+    private fun markers(c: SourceClass) = whole.markers(c)
+
+    /** Numbers the classes that share a name. */
+    private fun serial(name: String): Int = serials.merge(name, 1, Int::plus)!!
 
     /** The classes of a file form one nest, in which each may use the private members of the others. */
     private fun host(file: SourceFile): String = if (file.isFacade) file.facade else file.classes[0].jvmName
@@ -110,7 +155,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
         synthetic(beside, from.travels, base, superName, interfaces, own, access, signature)
 
     private fun synthetic(beside: ClassGen, travels: Boolean, base: String, superName: String, interfaces: List<String>, own: String?, access: Int, signature: String? = null): ClassGen {
-        val name = own?.takeIf { it !in gens } ?: generateSequence { "$base$${module.serial("$base$$")}" }.first { it !in gens && !beside.file.localNames.isTaken(it) }
+        val name = own?.takeIf { it !in gens } ?: generateSequence { "$base$${serial("$base$$")}" }.first { it !in gens && !beside.file.localNames.isTaken(it) }
         hierarchy.add(name, superName, interfaces, false)
         val gen = open(name, beside.file, null, FINAL or Opcodes.ACC_SUPER or access or if (travels) PUBLIC else 0, superName, interfaces, signature)
         gen.travels = travels
@@ -145,7 +190,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     fun shut(owner: String, name: String, desc: String, from: ClassGen): ClassGen? {
         var holder: String = owner
         while (true) {
-            val gen = gens[holder]
+            val gen = whole.written(holder)
             if (gen == null) {
                 val file = classFile(holder) ?: return null
                 val access = (if (desc[0] == '(') file.method(name, desc)?.access else file.fields.find { it.name == name && it.desc == desc }?.access)
@@ -181,12 +226,11 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
 
     // ---- facades ----
 
-    private fun facade(file: SourceFile) {
+    private fun facade() {
         val gen = open(file.facade, file, null, PUBLIC or FINAL or Opcodes.ACC_SUPER, "java/lang/Object", emptyList())
         join(gen, host(file))
-        gen.renameFields(file.properties)
         for (f in file.functions) gen.function(f)
-        entry(gen, file)
+        entry(gen)
         for (p in file.properties) gen.property(p)
         val initialized = file.properties.filter { (it.initial != null && !it.isConst && !isDefault(it, it.initial!!)) || it.delegateField != null }
         val delegated = file in closures.delegated
@@ -202,7 +246,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     }
 
     /** The JVM starts a program with the arguments, which a `main` without parameters leaves out. */
-    private fun entry(gen: ClassGen, file: SourceFile) {
+    private fun entry(gen: ClassGen) {
         val main = file.functions.find { it.name == "main" && it.params.isEmpty() && it.receiver == null && it.typeParams.isEmpty() && it.result == Builtins.unit } ?: return
         if (file.functions.any { it.jvmName == "main" && it.receiver == null && it.params.size == 1 && it.desc() == PROGRAM }) return
         gen.method(PUBLIC or STATIC or SYNTHETIC, "main", PROGRAM, null, header = Header(null, null, emptyList())) { g ->
@@ -224,7 +268,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
         if (c.jvmName in gens) return
         val all = c.within
         if (from.travels) travelling.addAll(all)
-        all.forEach(::header)
+        all.forEach(whole::header)
         val (method, desc) = from.cls.around[from.name + from.desc] ?: (from.name to from.desc)
         homeMethods[c] = Triple(from.cls.name.takeIf { from.cls.symbol == null && !from.cls.isFacade }, method, desc)
         all.forEach(::sourceClass)
@@ -317,7 +361,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
         }
         val parent = if (sam != null) "java/lang/Object" else "kotlin/jvm/internal/" + if (e.adapted) "AdaptedFunctionReference" else "FunctionReferenceImpl"
         if (from.env.types !== Subst.NONE) decline("reference in an inline function with reified parameters")
-        val gen = synthetic(beside, from, beside.name + "$" + sanitize(from.plainName), parent, listOf(iface) + if (e.suspends) listOf(SUSPEND_FUNCTION) else emptyList(), e.name,
+        val gen = synthetic(beside, from, beside.name + "$" + sanitize(from.plainName), parent, listOf(iface) + if (e.suspends) listOf(SUSPEND_FUNCTION) else emptyList(), sourceName(e.name),
             signature = if (sam == null) SignatureWriter().functionClass(parent, settled(e.type) as ClassType) else null)
         val holder = (e.holder ?: f.owner)?.let { holderName(it) } ?: f.jvmOwner
         val shown = if (f.isConstructor) f else (e.holder?.let { fromDelegate(it, f) } ?: f) as FunctionSymbol
@@ -380,6 +424,9 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
         gen.lambda(parent, method, erased, spec, e, b, outer, from.env)
         return gen.name
     }
+
+    /** The name that the place of a reference in the source gives its class, unless an inline function of another file brings the code. */
+    private fun sourceName(name: String?): String? = name?.takeIf(file.localNames::isTaken)
 
     /** The name that the place of a lambda in the source gives its class, unless the code is a copy at some other place. */
     private fun sourceName(e: LambdaExpr, beside: ClassGen, from: MethodGen, base: String): String? {
@@ -490,7 +537,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
         val mutable = kind.startsWith("kotlin/reflect/KMutable")
         val arity = kind.last().digitToInt()
         val parent = "kotlin/jvm/internal/" + (if (mutable) "Mutable" else "") + "PropertyReference${arity}Impl"
-        val gen = synthetic(beside, from, beside.name + "$" + sanitize(from.plainName), parent, emptyList(), e.name)
+        val gen = synthetic(beside, from, beside.name + "$" + sanitize(from.plainName), parent, emptyList(), sourceName(e.name))
         val holder = (e.holder ?: p.owner)?.let { holderName(it) } ?: p.jvmOwner
         gen.referenceConstructor(parent, e.bound != null, -1, holder, p.name, signature((e.holder?.let { fromDelegate(it, p) } ?: p) as PropertySymbol), if (p.owner == null) 1 else 0)
         // The class of a value is asked of the object that the reference gets, even for a primitive.
@@ -547,7 +594,7 @@ internal class Implemented(val method: String, val desc: String, val erased: Str
 }
 
 /** One class file in the making. */
-internal class ClassGen(val module: ModuleEmitter, val name: String, val file: SourceFile, val symbol: SourceClass?, val isInterface: Boolean) {
+internal class ClassGen(val module: FileEmitter, val name: String, val file: SourceFile, val symbol: SourceClass?, val isInterface: Boolean) {
     val cw = object : ClassWriter(COMPUTE_FRAMES or COMPUTE_MAXS) {
         override fun getCommonSuperClass(type1: String, type2: String): String = module.hierarchy.common(type1, type2)
     }
@@ -1652,23 +1699,9 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
 
     // ---- class members ----
 
-    /** Two fields can share a name when one moved here from the companion. A field that is not public gives way. */
-    private fun renameFields(c: SourceClass, companion: SourceClass?) = renameFields(listOfNotNull(c, companion).flatMap { it.allDeclaredProperties })
-
-    /** Extension properties of one name have delegates of one name. */
-    fun renameFields(properties: List<PropertySymbol>) {
-        val fields = properties.mapNotNull { p -> p.delegateField ?: p.takeIf { it.hasField } }.filter { it.fieldOwner == name }
-        fun open(p: PropertySymbol) = p.isConst || p.jvmField || p.isLateinit && p.setterVisibility != Visibility.PRIVATE
-        for ((_, same) in fields.groupBy { it.fieldName }) {
-            if (same.size == 1) continue
-            same.sortedBy { if (open(it)) 0 else if (it.fieldStatic) 1 else 2 }.forEachIndexed { i, p -> if (i > 0 && !open(p)) p.fieldName = "${p.fieldName}$$i" }
-        }
-    }
-
     fun body(c: SourceClass) {
         val companion = c.companion as SourceClass?
         val local = if (c.home != null) module.closures.of(c) else null
-        renameFields(c, companion?.takeIf { !c.isInterface })
         if (c.inner) declareField(FINAL or SYNTHETIC, "this$0", "L${c.outer!!.jvmName};", null, null).visitEnd()
         else if (c.needsThis) declareField(FINAL or SYNTHETIC, "this$0", "L${local!!.parent!!.cls!!.jvmName};", null, null).visitEnd()
         local?.captures?.forEach { l -> declareField(FINAL or SYNTHETIC, local.captureNames.getValue(l), raw(module.travel(l)), null, null).visitEnd() }

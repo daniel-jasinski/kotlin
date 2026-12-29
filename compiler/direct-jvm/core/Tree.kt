@@ -79,6 +79,9 @@ class Loop(condition: Expr?, val label: String?, val postTest: Boolean) : Expr()
     var condition0: Expr? by ::test
     var broken: Flow? = null
     var continued: Flow? = null
+
+    /** Whether code that nothing reaches leaves the loop. */
+    var left = false
     override var type: Type = Builtins.unit
     lateinit var body: Expr
 

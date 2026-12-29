@@ -21,11 +21,15 @@ private val dropped = setOf(
 /** Maps the parser's element types to the constants of Kinds.kt. The parser numbers its types at run time. */
 private object KindTable {
     private val byName = HashMap<String, Short>().apply { kindNames.forEachIndexed { i, name -> put(name, i.toShort()) } }
+
+    /** Threads that find the same entry missing fill it in alike. */
+    @Volatile
     private var table = ShortArray(1024)
 
     fun of(type: IElementType): Short {
         val slot = type.index.toInt()
-        if (slot >= table.size) table = table.copyOf(slot * 2)
+        var table = table
+        if (slot >= table.size) table = table.copyOf(slot * 2).also { this.table = it }
         val known = table[slot]
         if (known != 0.toShort()) return known
         val name = type.toString()

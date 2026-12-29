@@ -34,7 +34,7 @@ private const val PUBLIC_ABI = 0x80
  * reflection see them. Strings are numbered in the order they are first
  * written, so the order here is the order of K2.
  */
-internal class MetadataWriter(private val emitter: ModuleEmitter, private val gen: ClassGen) {
+internal class MetadataWriter(private val emitter: FileEmitter, private val gen: ClassGen) {
     private val strings = JvmStringTable()
     private val requirements = MutableVersionRequirementTable()
     private val types = MutableTypeTable()

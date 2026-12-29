@@ -1,7 +1,22 @@
 package org.jetbrains.kotlin.direct
 
-/** Resolves every body of a module, on demand where a declaration takes its type from one. */
-class ModuleBodies(private val module: Module) : BodyInference {
+/**
+ * Resolves every body of a module. Each file is the work of one thread, so
+ * whatever other files can ask of it is settled before.
+ */
+internal fun Module.resolveBodies(crew: Crew) {
+    for (file in files) file.bodies.headers()
+    for (file in files) file.bodies.annotated()
+    for (file in files) file.bodies.offers()
+    crew.map(files, { it.ast.size }) { it.bodies.resolve() }
+    crew.map(files, { it.ast.size }) { it.bodies.check() }
+}
+
+/** The file whose bodies the thread resolves. No other file may have to resolve anything for it. */
+private val working = ThreadLocal<SourceFile>()
+
+/** Resolves the bodies of a file, on demand where a declaration takes its type from one. */
+class FileBodies(private val module: Module, private val file: SourceFile) : BodyInference {
     private val running = HashSet<Any>()
     private var inferred: PropertySymbol? = null
     private val checks = Checks(module)
@@ -11,22 +26,65 @@ class ModuleBodies(private val module: Module) : BodyInference {
     private class Place(val flow: Flow, val names: Set<String>, val pending: List<(Any) -> Boolean>, val reach: Int)
     private val places = HashMap<SourceClass, Place>()
 
-    fun resolveAll() {
-        for (c in module.allClasses()) checks.header(c)
-        for (file in module.files) {
+    /** The classes whose constructors and initializers are resolved. */
+    private val constructed = HashSet<SourceClass>()
+
+    fun headers() { for (c in file.allClasses()) checks.header(c) }
+
+    fun annotated() {
+        file.settle()
+        for (c in file.allClasses()) annotations.header(c)
+    }
+
+    /** Finds the types and constants that only a body tells, unless they are private to the file. */
+    fun offers() {
+        file.functions.forEach(::offer)
+        file.properties.forEach(::offer)
+        for (c in file.allClasses()) {
+            if (generateSequence<ClassSymbol>(c) { it.outer }.any { it.visibility == Visibility.PRIVATE }) continue
+            // An initializer has its type from the constructor it is part of, which knows what comes before.
+            if (c.allDeclaredProperties.any { it.visibility != Visibility.PRIVATE && it.declaredType == null && !it.isConst && !it.delegated && c.file.ast.has(it.node, EQ) }) construct(c)
+            c.allDeclaredFunctions.forEach(::offer)
+            c.allDeclaredProperties.forEach(::offer)
+        }
+    }
+
+    private fun offer(f: FunctionSymbol) {
+        if (f.visibility == Visibility.PRIVATE) return
+        f.result
+        f.contract
+    }
+
+    private fun offer(p: PropertySymbol) {
+        if (p.visibility == Visibility.PRIVATE) return
+        if (p.isConst && p.constant == null) constant(p)
+        p.type
+        p.contract
+    }
+
+    fun resolve() {
+        working.set(file)
+        try {
             for (f in file.functions) function(f)
             for (p in file.properties) property(p)
             checks.file(file)
-        }
-        for (c in module.allClasses()) classBodies(c)
-        annotations.types()
-        // The signature of a function can depend on a result type that comes from its body.
-        for (c in module.allClasses() + module.localClasses) checks.signatures(c)
-        for (file in module.files) {
-            for (a in file.aliases) annotations.alias(a)
-            annotations.rest(file)
+            for (c in file.allClasses()) classBodies(c)
+            annotations.types()
+        } finally {
+            working.remove()
         }
     }
+
+    /** Checks what depends on the types that bodies tell. */
+    fun check() {
+        val classes = file.allClasses() + file.localClasses
+        for (c in classes) checks.signatures(c)
+        for (a in file.aliases) annotations.alias(a)
+        annotations.rest(file)
+        delegationCycles(classes)
+    }
+
+    private fun alone() { if (working.get().let { it != null && it !== file }) decline("type from a body in another file") }
 
     private fun place(c: ClassSymbol?): Place? {
         var k = c as? SourceClass
@@ -71,6 +129,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
     override fun typeAnnotation(file: SourceFile, n: Int, scope: Scope): TypeAnnotation = annotations.type(file, n, scope)
 
     override fun inferResult(f: FunctionSymbol): Type {
+        alone()
         if (f.frame != null) decline("recursive result type")
         val before = inferred
         inferred = null
@@ -92,6 +151,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
 
     /** Resolves the call of `contract` alone, which other bodies can ask for before the function has one. */
     override fun contract(f: FunctionSymbol): Contract {
+        alone()
         if (f.modality != Modality.FINAL || f.isOverride || f.isOperator && f.name in uncontracted) decline("contract not allowed")
         val frame = Frame(null, f.owner, f.name)
         frame.symbol = f
@@ -102,6 +162,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
     }
 
     override fun contract(p: PropertySymbol): Contract {
+        alone()
         if (p.modality != Modality.FINAL || p.isOverride) decline("contract not allowed")
         val frame = Frame(null, p.owner, p.name)
         frame.isStatic = p.owner == null
@@ -113,6 +174,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
     override fun isInferring(p: PropertySymbol): Boolean = p === inferred
 
     override fun inferType(p: PropertySymbol): Type {
+        alone()
         if (!running.add(p)) decline("recursive property type")
         val before = inferred
         inferred = p
@@ -219,6 +281,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
 
     /** Finds the value of a constant ahead of the class it is in. */
     fun constant(p: PropertySymbol) {
+        alone()
         val owner = p.owner as SourceClass? ?: return property(p)
         if (!p.file!!.ast.has(p.node, EQ)) return
         if (!running.add(p.name to p)) decline("recursive constant")
@@ -309,6 +372,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
     /** The field that a property declares with a type of its own. */
     fun explicitField(p: PropertySymbol): PropertySymbol {
         p.delegateField?.let { return it }
+        alone()
         if (!running.add(p.name to p)) decline("recursive property type")
         val ast = p.file!!.ast
         val owner = p.owner as SourceClass?
@@ -413,10 +477,10 @@ class ModuleBodies(private val module: Module) : BodyInference {
 
     // ---- classes ----
 
-    fun localClass(from: BodyResolver, file: SourceFile, node: Int, name: String, scope: Scope, frame: Frame): SourceClass {
-        val c = SourceClass((if (file.pack.isEmpty()) "/" else file.pack + "/") + "<local>." + name + "#" + module.localClasses.size, file, node, null, scope, file.localNames.of(node), frame)
+    fun localClass(node: Int, name: String, scope: Scope, frame: Frame): SourceClass {
+        val c = SourceClass((if (file.pack.isEmpty()) "/" else file.pack + "/") + "<local>." + name + "#" + file.number + "_" + file.localClasses.size, file, node, null, scope, file.localNames.of(node), frame)
         c.localName = name
-        module.localClasses.add(c)
+        file.localClasses.add(c)
         return c
     }
 
@@ -425,22 +489,26 @@ class ModuleBodies(private val module: Module) : BodyInference {
         checks.header(c)
         val all = c.within
         all.drop(1).forEach(checks::header)
-        all.forEach(::classBodies)
+        for (k in all) { annotations.header(k); classBodies(k) }
     }
 
     private fun classBodies(c: SourceClass) {
         val ast = c.file.ast
-        c.memberNames
-        annotations.header(c)
-        for (f in c.constructors) { annotations.constructor(c, f); f.traits?.let { checks.traits(it, f, c) } }
-        initFrame(c)
-        if (!c.isInterface) constructors(c)
-        else if (c.initializers.isNotEmpty()) decline("interface initializer")
+        construct(c)
         for (f in c.allDeclaredFunctions) function(f)
         for (p in c.allDeclaredProperties) property(p)
         if (c.kind == ClassKind.ENUM) enumEntries(c)
         checks.members(c)
         if (ast.kind(c.node) == CLASS_BODY) decline("class form")
+    }
+
+    private fun construct(c: SourceClass) {
+        if (!constructed.add(c)) return
+        c.memberNames
+        for (f in c.constructors) { annotations.constructor(c, f); f.traits?.let { checks.traits(it, f, c) } }
+        initFrame(c)
+        if (!c.isInterface) constructors(c)
+        else if (c.initializers.isNotEmpty()) decline("interface initializer")
     }
 
     private fun enumEntries(c: SourceClass) {
@@ -454,6 +522,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
             val sub = c.entryClasses[entry.name]
             if (sub != null) {
                 checks.header(sub)
+                annotations.header(sub)
                 classBodies(sub)
                 entry.initial = New(sub.constructors.single(), null, emptyArray(), c.self)
                 continue
@@ -602,8 +671,8 @@ class ModuleBodies(private val module: Module) : BodyInference {
         if (!own && open.any { p -> p !in body.currentFlow.assigned || frame.exit?.let { p !in it.assigned } == true }) decline("property must be initialized")
     }
 
-    fun checkDelegationCycles() {
-        for (c in module.allClasses() + module.localClasses) for (f in c.constructors) {
+    private fun delegationCycles(classes: List<SourceClass>) {
+        for (c in classes) for (f in c.constructors) {
             var at: FunctionSymbol? = f
             var steps = 0
             while (at != null && at.delegatesToThis) {

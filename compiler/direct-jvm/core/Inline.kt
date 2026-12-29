@@ -233,7 +233,7 @@ internal class InlinePlans(private val module: Module) {
         return Plan(lambdas, null)
     }
 
-    private val classes = HashMap<FunctionSymbol, Boolean>()
+    private val classes = ConcurrentHashMap<FunctionSymbol, Boolean>()
 
     /** Whether the code makes a class of its own. K2 gives each copy of the code another one, and a call does as well. */
     private fun makesClass(expr: Expr): Boolean {

@@ -21,6 +21,13 @@ class InferVar(val param: TypeParam, private val callee: CallableSymbol? = null)
 
     /** How many of the [uppers] are the bounds of the type parameter. They come first. */
     var bounds = 0
+
+    /** Those of the [uppers] that follow from bounds of other variables that every type is within, and those of them that a use asks for too. */
+    val implied = ArrayList<Type>(0)
+    val used = ArrayList<Type>(0)
+
+    /** Types above the variable that say something about it. */
+    val asked: List<Type> get() = uppers.drop(bounds).let { all -> if (implied.isEmpty()) all else all.filter { it !in implied || it in used } }
     val type = VarType(this, false)
     override fun toString() = "_${param.name}"
 }
@@ -105,14 +112,28 @@ class Infer {
         if (t is VarType && t.v === v) return true
         if (t in v.lowers) return true
         push(v.lowers, t)
-        return v.uppers.indices.all { sub(t, v.uppers[it]) } && v.equals.indices.all { sub(t, v.equals[it]) }
+        return v.uppers.indices.all { i -> below(t, v, i) } && v.equals.indices.all { sub(t, v.equals[it]) }
+    }
+
+    /** Whether the constraints that are added follow from a bound such as `Object` in Java, which K2 leaves out. */
+    private var bounding = false
+
+    /** Whether [t] is below what is at [i] above the variable. */
+    private fun below(t: Type, v: InferVar, i: Int): Boolean {
+        val before = bounding
+        bounding = before || v.uppers[i].let { it == Builtins.anyOrNull && (i < v.bounds || it in v.implied && it !in v.used) }
+        return sub(t, v.uppers[i]).also { bounding = before }
     }
 
     private fun upper(v: InferVar, t: Type): Boolean {
         if (t is VarType && t.v === v) return true
         // What a use asks for counts, also when it is no more than the declared bound.
         val at = v.uppers.lastIndexOf(t)
-        if (at >= 0 && at >= v.bounds) return true
+        if (at >= 0 && at >= v.bounds) {
+            if (!bounding && t in v.implied && t !in v.used) push(v.used, t)
+            return true
+        }
+        if (bounding && t !in v.implied) push(v.implied, t)
         push(v.uppers, t)
         if (at >= 0) return true
         return v.lowers.indices.all { sub(v.lowers[it], t) } && v.equals.indices.all { sub(v.equals[it], t) }
@@ -123,7 +144,7 @@ class Infer {
         if (t in v.equals) return true
         push(v.equals, t)
         if (t is VarType && !t.nullable && !t.definite && v.type !in t.v.equals) push(t.v.equals, v.type)
-        return v.lowers.indices.all { sub(v.lowers[it], t) } && v.uppers.indices.all { sub(t, v.uppers[it]) } &&
+        return v.lowers.indices.all { sub(v.lowers[it], t) } && v.uppers.indices.all { below(t, v, it) } &&
             v.equals.indices.all { v.equals[it] === t || equal(v.equals[it], t) }
     }
 
@@ -296,14 +317,14 @@ class Infer {
                 return joined.default()
             }
             // Null alone does not say what the variable is, if a use of the result does.
-            if (joined == Builtins.nothingOrNull && v.loose.isEmpty()) v.uppers.drop(v.bounds).map { zonk(it) }.filter { !it.mentionsVar() && it != Builtins.anyOrNull }.let { asked ->
+            if (joined == Builtins.nothingOrNull && v.loose.isEmpty()) v.asked.map { zonk(it) }.filter { !it.mentionsVar() && it != Builtins.anyOrNull }.let { asked ->
                 asked.firstOrNull { u -> asked.all { it === u || check { sub(u, it) } } }?.let { return it }
             }
             // Other variables can depend on what the captured type stands for.
             return approximate(joined, true).let { t -> if (t === joined || check { agrees(v, t) }) t else joined }
         }
         // The declared bound of a parameter says what it can be, not what it is.
-        if (v.uppers.drop(v.bounds).none { u -> zonk(u).let { !it.mentionsVar() } }) return null
+        if (v.asked.none { u -> zonk(u).let { !it.mentionsVar() } }) return null
         val some = v.uppers.any { u -> zonk(u).let { it is ClassType && !it.nullable } }
         val real = uppers.filter { it != Builtins.anyOrNull }.map { if (some && it is ClassType) it.with(false) else it }
         if (real.isEmpty()) return Builtins.anyOrNull

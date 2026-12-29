@@ -1,5 +1,6 @@
 package org.jetbrains.kotlin.direct
 
+import java.util.concurrent.ConcurrentHashMap
 import org.jetbrains.kotlin.load.java.JvmAbi
 
 private val defaultImports = listOf(
@@ -8,7 +9,7 @@ private val defaultImports = listOf(
 
 class Import(val path: String, val alias: String?, val star: Boolean, val line: Int)
 
-class SourceFile(val module: Module, val ast: Ast) {
+class SourceFile(val module: Module, val ast: Ast, val number: Int) {
     val pack: String
     val imports = ArrayList<Import>()
     val stars = ArrayList<String>()
@@ -17,6 +18,10 @@ class SourceFile(val module: Module, val ast: Ast) {
     val classes = ArrayList<SourceClass>()
     val aliases = ArrayList<AliasSymbol>()
     val scope = FileScope(this)
+    val bodies = FileBodies(module, this)
+
+    /** Local and anonymous classes, in the order their bodies were resolved. */
+    val localClasses = ArrayList<SourceClass>()
     val facade: String
     internal val localNames by lazy(LazyThreadSafetyMode.NONE) { LocalNames(this) }
     var initFrame: Frame? = null
@@ -78,6 +83,13 @@ class SourceFile(val module: Module, val ast: Ast) {
                 else -> decline("top-level ${kindNames[ast.kind(n)]}")
             }
         }
+    }
+
+    /** Computes what the declarations tell on demand, before several threads ask for it. */
+    fun settle() {
+        for (s in functions + properties) s.typeParams.forEach { it.bounds }
+        for (a in aliases) a.target
+        allClasses().forEach(SourceClass::settle)
     }
 
     fun declareCallables() {
@@ -152,7 +164,8 @@ class FileScope(val file: SourceFile) : Scope(null) {
     /** Whether a class of the language hides one from a star import, whose constructors are still there. */
     fun hides(name: String): Boolean = file.module.library.builtin(name).let { c -> c != null && c === classifier(name) && file.imports.any { it.star && file.module.classifier(it.path, name).let { found -> found != null && found !== c } } }
 
-    private val known = HashMap<String, Any>()
+    // An opt-in rule of a declaration is looked up in the file of the declaration.
+    private val known = ConcurrentHashMap<String, Any>()
 
     override fun classifier(name: String): Any? {
         val hit = known.getOrPut(name) { find(name) ?: Unit }
@@ -183,8 +196,8 @@ class FileScope(val file: SourceFile) : Scope(null) {
         return file.imports.any { it.path == path && it.alias != null && it.alias != name }
     }
 
-    private val functions = HashMap<String, List<List<FunctionSymbol>>>()
-    private val properties = HashMap<String, List<List<PropertySymbol>>>()
+    private val functions = ConcurrentHashMap<String, List<List<FunctionSymbol>>>()
+    private val properties = ConcurrentHashMap<String, List<List<PropertySymbol>>>()
 
     /** What a name can mean at the top level, from the most specific place to the least. */
     fun functionLevels(name: String): List<List<FunctionSymbol>> = functions.getOrPut(name) {
@@ -242,18 +255,10 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
     private val functions = HashMap<String, ArrayList<FunctionSymbol>>()
     private val properties = HashMap<String, ArrayList<PropertySymbol>>()
     private val packages = HashSet<String>()
-    lateinit var bodies: ModuleBodies
-
-    /** Local and anonymous classes, in the order their bodies were resolved. */
-    val localClasses = ArrayList<SourceClass>()
-
-    private val serials = HashMap<String, Int>()
-
-    /** Numbers the local classes that share a name. */
-    fun serial(name: String): Int = serials.merge(name, 1, Int::plus)!!
+    val localClasses: List<SourceClass> get() = files.flatMap { it.localClasses }
 
     fun add(sources: List<Ast>) {
-        for (ast in sources) files.add(SourceFile(this, ast))
+        for ((i, ast) in sources.withIndex()) files.add(SourceFile(this, ast, i))
         for (file in files) {
             var pack = file.pack
             while (packages.add(pack) && pack.isNotEmpty()) pack = pack.substringBeforeLast('/', "")
@@ -275,9 +280,17 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         if (aliases.put(a.id, a) != null || a.id in classes) decline("redeclaration")
     }
 
+    /** The names of all functions and properties, those in bodies included. */
+    val callables: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val names = HashSet<String>()
+        for (f in files) for (n in 0 until f.ast.size) if (f.ast.kind(n) == FUNCTION || f.ast.kind(n) == PROPERTY) names.add(f.ast.name(n))
+        for (c in allClasses()) names.addAll(c.memberNames)
+        names
+    }
+
     fun hasPackage(name: String) = name in packages || library.hasPackage(name)
-    private val importedFunctions = HashMap<String, List<FunctionSymbol>>()
-    private val importedProperties = HashMap<String, List<PropertySymbol>>()
+    private val importedFunctions = ConcurrentHashMap<String, List<FunctionSymbol>>()
+    private val importedProperties = ConcurrentHashMap<String, List<PropertySymbol>>()
     fun defaultFunctions(name: String): List<FunctionSymbol> = importedFunctions.getOrPut(name) { defaultImports.flatMap { functions(it, name) } }
     fun defaultProperties(name: String): List<PropertySymbol> = importedProperties.getOrPut(name) { defaultImports.flatMap { properties(it, name) } }
 
@@ -337,7 +350,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             if (ast.has(it, ANNOTATION_TARGET)) decline("type modifier")
             if (unchecked && annotationName(ast, it) == "UnsafeVariance") return Builtins.any
             if (annotationClass(file, it, scope)?.let(::isScopeMarker) == true) decline("scope marker on a type")
-            bodies.typeAnnotation(file, it, scope)
+            file.bodies.typeAnnotation(file, it, scope)
         }
         if (notes.size > 1 && entries.mapTo(HashSet()) { annotationName(ast, it) }.size != notes.size) decline("repeated annotation")
         val result = typeOf(file, type, scope, suspends = suspends > 0)
@@ -438,6 +451,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val ast = file.ast
         if (ast.has(p, MUL)) return Arg(Variance.STAR, Builtins.anyOrNull)
         val modifiers = ast.child(p, MODIFIER_LIST)
+        if (modifiers >= 0 && ast.first(modifiers) != ast.last(modifiers)) decline("projection modifiers")
         val type = typeOf(file, ast.child(p, TYPE_REFERENCE), scope)
         return Arg(if (ast.has(modifiers, KW_IN)) Variance.IN else if (ast.has(modifiers, KW_OUT)) Variance.OUT else Variance.INV, type)
     }
@@ -765,7 +779,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         if (f.params.count { it.vararg != null } > 1) decline("several varargs")
         val body = ast.child(n, BLOCK)
         val hasBody = body >= 0 || ast.has(n, EQ)
-        if (contractCall(ast, body) >= 0) f.contracted = lazy(LazyThreadSafetyMode.PUBLICATION) { bodies.contract(f) }
+        if (contractCall(ast, body) >= 0) f.contracted = lazy(LazyThreadSafetyMode.PUBLICATION) { file.bodies.contract(f) }
         f.isOverride = ast.modifier(n, KW_OVERRIDE)
         f.visibility = visibility(ast, n)
         f.modality = modality(ast, n, owner, hasBody)
@@ -783,7 +797,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         when {
             result >= 0 -> f.result = typeOf(file, result, inner)
             body >= 0 || !hasBody -> f.result = Builtins.unit
-            else -> f.infer { bodies.inferResult(f) }
+            else -> f.infer { file.bodies.inferResult(f) }
         }
         f.scope = inner
         if (f.isOverride && owner != null) inheritFlags(f, owner, ast, n)
@@ -848,12 +862,12 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             (initialized || !p.customGetter || p.isVar && !hasBody(setter) || mentionsField(ast, getter) || mentionsField(ast, setter))
         if (initialized && p.customGetter && !(p.isVar && !hasBody(setter)) && !mentionsField(ast, getter) && !mentionsField(ast, setter)) decline("initializer without a field")
         p.getterNode = getter
-        if (getter >= 0 && contractCall(ast, ast.child(getter, BLOCK)) >= 0) p.contracted = lazy(LazyThreadSafetyMode.PUBLICATION) { bodies.contract(p) }
+        if (getter >= 0 && contractCall(ast, ast.child(getter, BLOCK)) >= 0) p.contracted = lazy(LazyThreadSafetyMode.PUBLICATION) { file.bodies.contract(p) }
         p.setterNode = setter
         when {
             declared >= 0 -> p.type = typeOf(file, declared, inner)
             getter >= 0 && ast.has(getter, TYPE_REFERENCE) -> p.type = typeOf(file, ast.child(getter, TYPE_REFERENCE), inner)
-            initialized || p.delegated || p.customGetter && ast.has(getter, EQ) -> p.infer { bodies.inferType(p) }
+            initialized || p.delegated || p.customGetter && ast.has(getter, EQ) -> p.infer { file.bodies.inferType(p) }
             else -> decline("property without a type")
         }
         if (p.isOverride && owner != null && !explicitVisibility(ast, n)) {

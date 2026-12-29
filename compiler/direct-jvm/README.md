@@ -36,7 +36,8 @@ line: `-opt-in`, `-Xlambdas`, `-Xsam-conversions`, `-Xassertions` and
 `-XXLanguage`, the last only for what Kotlin 2.5 has by default. It
 declines every other option. Java files among the
 sources only tell their declarations, as with K2: the caller compiles
-them with `javac`. The steps are:
+them with `javac`. `DirectCompiler(threads)` takes the
+number of threads, at most 8 by default. The steps are:
 
 1. `Syntax.kt` packs the parsed files into arrays, and `Shape.kt` declines
    syntax that the compiler does not know.
@@ -65,15 +66,34 @@ A new construct needs a rule for each way K2 can reject it. Without the
 rule, decline. A type that depends on inference can be open until the
 class is written, so read it through `settled`.
 
-New code keeps to rules that resolving bodies in parallel will need. The
-code from before the rules still breaks some of them, such as the one on
-lazy parts:
+Files are parsed, resolved, checked and written in parallel. The number of
+threads changes neither the bytes nor the reason to decline: `Crew.kt`
+returns results in the order of the files, and of several failures the one
+of the first file. `Module.resolveBodies` has these phases:
+
+1. One thread settles what one file can ask of another: headers,
+   annotations, inferred types of everything that is not private,
+   constants and contracts. This also fills the lazy parts of the symbols.
+2. The bodies of each file are resolved by one thread. The body of a
+   declaration in another file is out of reach, and asking for a type that
+   needs it declines.
+3. Each file is checked, which can read the bodies of all of them.
+
+`ModuleEmitter` names the classes, then writes files in parallel. What one
+file needs in a class of another, such as an accessor, it only records,
+and one thread adds it when all files are written. New code keeps to these
+rules:
 
 * The order in which declarations are resolved does not change a result.
 * A body learns about others only through their symbols and through
   `inferResult`, `inferType`, `constant`, `explicitField` and `contract`.
-* A lazy part of a symbol uses `LazyThreadSafetyMode.PUBLICATION`. A
-  flag for cycles belongs to the resolver that asks, not to the symbol.
+* What resolving a body stores in a symbol, no other file reads before all
+  bodies are resolved.
+* A lazy part of a symbol is settled in the first phase, or it uses
+  `LazyThreadSafetyMode.PUBLICATION`. A flag for cycles belongs to the
+  resolver that asks, not to the symbol.
+* State that files share is final or in a concurrent map. A name with a
+  number in it is numbered within its file.
 * Options are one immutable object for each compilation.
 * The emitter reads the typed tree and does not write to it.
 
@@ -177,21 +197,32 @@ full verification. It is the largest program in the checks that the
 compiler accepts as a whole, so a new source file in `core` can only use
 what the compiler supports.
 
+## Thread check
+
+Run `bash threads.sh` from this directory to compile the same modules with
+one thread and with 3, 8 and 16. Every class has to be equal byte for byte,
+and a declined module has to be declined for the same reason. The modules
+are `core`, about 2,000 of the accepted upstream tests as one module, and
+random small groups of tests, some of which are declined. It takes about a
+minute.
+
 ## Speed of the core compiler
 
 Run `bash speed.sh` from this directory to compile the sources of `core`
 45 times with the core compiler and then with K2, each in one process.
 It prints the median and the best speed of the last third of the runs in
 non-blank lines per second. Arguments are other files or directories to
-compile as one module, `RUNS` sets the number of runs and `SPEED_CP` the
-classpath of the sources. The core compiler returns the classes in
+compile as one module, `RUNS` sets the number of runs, `THREADS` the number
+of threads and `SPEED_CP` the classpath of the sources. The core compiler returns the classes in
 memory, where K2 writes them to a directory. Other work on the machine
 changes the numbers a lot, so compare two versions side by side.
 
-The goal is 100,000 lines per second. On the development machine under
-load the best speed for `core`, 17,700 lines in large files, was 37,000,
-and K2 reached 2,800. A module of 3,154 upstream box tests, 65,000 lines
-in small files, reached 78,000.
+The goal is 100,000 lines per second. On the development machine, which
+had other work to do, 8 threads compiled `core`, 21,000 lines in 41 files,
+at a median of 85,000 and at best at 100,000. One thread reached 35,000
+and 41,000 before the compiler was parallel. K2 reached 2,800 for an
+earlier `core` of 17,700 lines. The largest file limits the gain, as one
+thread resolves it.
 
 ## Upstream box tests
 

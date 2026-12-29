@@ -1,0 +1,3 @@
+// K2: type argument is not within its bounds: type parameter 'V (of interface U<V : Any>)' must be subtype of 'Any', but actual: 'Y (of class C...
+interface U<V : Any>
+class C<Y : Any?>(val u: U<Y>)

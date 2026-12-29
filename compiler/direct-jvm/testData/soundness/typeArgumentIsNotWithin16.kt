@@ -1,0 +1,3 @@
+// K2: type argument is not within its bounds: type parameter 'V (of interface U<V : CharSequence>)' must be subtype of 'CharSequence', but actu...
+interface U<V : CharSequence>
+annotation class A(val k: kotlin.reflect.KClass<out U<Int>>)

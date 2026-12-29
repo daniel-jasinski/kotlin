@@ -1,5 +1,7 @@
 package org.jetbrains.kotlin.direct
 
+import java.util.concurrent.ConcurrentHashMap
+
 /** What an argument turned out to be. A constructor call of a functional interface on a lambda is that lambda. */
 internal val Expr.real: Expr get() = when (this) {
     is Deferred -> actual?.real ?: decline("argument is not resolved")
@@ -20,7 +22,7 @@ internal class Body(val kind: Kind, val parent: Body?, val cls: SourceClass?) {
     val captures = LinkedHashSet<Local>()
 
     /** The names of the fields for [captures]. The inliner of K2 finds what it has to replace by them. */
-    val captureNames: Map<Local, String> by lazy(LazyThreadSafetyMode.NONE) {
+    val captureNames: Map<Local, String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val used = HashSet<String>()
         captures.associateWith { l ->
             val base = if (l.name.startsWith("\$this\$")) "\$this_" + l.name.removePrefix("\$this\$") else "$" + l.name
@@ -45,8 +47,8 @@ internal class Closures(private val module: Module, private val inliner: InlineP
     private val classBodies = HashMap<SourceClass, Body>()
     private val functionBodies = HashMap<FunctionSymbol, Body>()
     private val lambdaBodies = HashMap<LambdaExpr, Body>()
-    private val outers = HashMap<SourceClass, Local>()
-    private val outerOf = HashMap<Local, SourceClass>()
+    private val outers = ConcurrentHashMap<SourceClass, Local>()
+    private val outerOf = ConcurrentHashMap<Local, SourceClass>()
     private var early: SourceClass? = null
     private var changed = false
 

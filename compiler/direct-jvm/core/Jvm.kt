@@ -370,7 +370,7 @@ internal fun paramDescs(desc: String): List<String> {
 /** Superclasses by JVM name, for frames and for leaving out needless casts. */
 internal class Hierarchy(private val module: Module) {
     private class Node(val superName: String?, val interfaces: List<String>, val isInterface: Boolean)
-    private val own = HashMap<String, Node>()
+    private val own = ConcurrentHashMap<String, Node>()
 
     fun add(name: String, superName: String, interfaces: List<String>, isInterface: Boolean) { own[name] = Node(superName, interfaces, isInterface) }
 

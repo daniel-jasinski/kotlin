@@ -134,6 +134,11 @@ class SourceClass(
         list
     }
 
+    /** The supertypes behind `by`. */
+    val delegated: List<ClassType> by lazy(LazyThreadSafetyMode.NONE) {
+        superEntries.filter { ast.kind(it) == DELEGATED_SUPER_TYPE_ENTRY }.map { module.typeOf(file, ast.child(it, TYPE_REFERENCE), header) as ClassType }
+    }
+
     /** The first supertype is `Any`, which the source does not say. */
     var implicitAny = false
         private set
@@ -153,6 +158,15 @@ class SourceClass(
             if (s.modality == Modality.SEALED && (s !is SourceClass || s.pack != pack || home != null)) decline("sealed supertype")
             if (s is SourceClass && s.isInterface == isInterface && s.home == null && visibility != Visibility.LOCAL && !seen(s.visibility, s.outer).covers(seen(visibility, outer))) decline("exposed supertype")
         }
+    }
+
+    /** Computes what the header and the members tell on demand. */
+    fun settle() {
+        for (p in params) p.bounds
+        header; inside; staticInside; companion; published; optIn; subclassOptIn; ownScopeMarkers; underlying; sealedInheritors; self; ancestry; delegated
+        for (a in aliases.values) a.target
+        for (s in allDeclaredFunctions + allDeclaredProperties + constructors) s.typeParams.forEach { it.bounds }
+        for (e in entries) entryClasses[e.name]?.settle()
     }
 
     private val body = ast.child(node, CLASS_BODY)
@@ -429,13 +443,15 @@ internal fun Module.constructorParams(file: SourceFile, nodes: List<Int>, scope:
     return params
 }
 
-internal fun Module.allClasses(): List<SourceClass> {
+internal fun Module.allClasses(): List<SourceClass> = files.flatMap { it.allClasses() }
+
+internal fun SourceFile.allClasses(): List<SourceClass> {
     val result = ArrayList<SourceClass>()
     fun visit(c: SourceClass) {
         result.add(c)
         c.nestedList.forEach(::visit)
         if (c.entries.isNotEmpty()) for (k in c.entryClasses.values) k.nestedList.forEach(::visit)
     }
-    for (file in files) file.classes.forEach(::visit)
+    classes.forEach(::visit)
     return result
 }

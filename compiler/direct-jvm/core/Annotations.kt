@@ -247,7 +247,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
             if (name !in known) decline("annotation $name")
             if (name == "Suppress") module.checkAnnotation(file.ast, n)
             if (name == "OptIn") module.checkMarkers(file, n)
-            if ((module.classifier(name, file.scope) as? ClassSymbol)?.id.let { it != "kotlin/$name" && it != "kotlin/jvm/$name" } || module.allClasses().any { it.file === file && it.isAround(n) && nestedClass(it, name) != null }) decline("annotation name taken")
+            if ((module.classifier(name, file.scope) as? ClassSymbol)?.id.let { it != "kotlin/$name" && it != "kotlin/jvm/$name" } || file.allClasses().any { it.isAround(n) && nestedClass(it, name) != null }) decline("annotation name taken")
         }
     }
 
@@ -423,14 +423,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
     }
 
     /** Whether code of the module could mean something else by the name of a function. */
-    private fun taken(file: SourceFile, name: String): Boolean = name in functions || file.imports.any { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name && module.classifierByPath(it.path) !is ClassSymbol }
-
-    private val functions: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
-        val names = HashSet<String>()
-        for (f in module.files) for (n in 0 until f.ast.size) if (f.ast.kind(n) == FUNCTION || f.ast.kind(n) == PROPERTY) names.add(f.ast.name(n))
-        for (c in module.allClasses()) names.addAll(c.memberNames)
-        names
-    }
+    private fun taken(file: SourceFile, name: String): Boolean = name in module.callables || file.imports.any { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name && module.classifierByPath(it.path) !is ClassSymbol }
 
     private fun elementOf(t: ClassType): Type? = when (t.symbol.id) {
         "kotlin/Array" -> t.args[0].type

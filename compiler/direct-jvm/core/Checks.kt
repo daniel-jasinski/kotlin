@@ -83,6 +83,7 @@ class Checks(private val module: Module) {
             checkBounds(p)
             if (p.reified) decline("reified class parameter")
         }
+        for (f in c.constructors) for (p in f.params) bounds(p.type)
         if (c.ancestry.keys.any { it !== c && it.kind == ClassKind.ANNOTATION }) decline("annotation class as a supertype")
         inconsistentSupertypes(c)
         variance(c)
@@ -103,6 +104,7 @@ class Checks(private val module: Module) {
         if (c.primaryNode >= 0 && ast.has(c.primaryNode, MODIFIER_LIST) && ast.children(ast.child(c.primaryNode, MODIFIER_LIST), ANNOTATION_ENTRY).isEmpty()) decline("constructor visibility")
         for ((i, p) in c.primary!!.params.withIndex()) {
             if (!ast.has(c.primaryParams[i], KW_VAL) || annotationParameter.any { ast.has(ast.child(c.primaryParams[i], MODIFIER_LIST), it) }) decline("parameter of an annotation class")
+            if (ast.children(ast.child(c.primaryParams[i], MODIFIER_LIST), ANNOTATION_ENTRY).any { annotationName(ast, it) in setOf("Synchronized", "Throws") }) decline("JVM annotation in an annotation class")
             val t = p.type as? ClassType
             val s = t?.symbol
             fun kind(k: ClassSymbol?) = k != null && (k.id == "kotlin/String" || k.id == "kotlin/reflect/KClass" || k.kind == ClassKind.ENUM && k.id != "kotlin/Enum" || k.kind == ClassKind.ANNOTATION && k.id != "kotlin/Annotation")
@@ -417,8 +419,8 @@ class Checks(private val module: Module) {
 
     /** What a delegate implements must fit every other supertype that has the member. */
     private fun delegated(c: SourceClass, names: Set<String>) {
-        if (c.delegates.isEmpty()) return
-        for ((t, _) in c.delegates) {
+        if (c.delegated.isEmpty()) return
+        for (t in c.delegated) {
             val s = substOf(t)
             for (other in c.supertypes) {
                 if (other.symbol === t.symbol) continue
@@ -428,7 +430,7 @@ class Checks(private val module: Module) {
                         val ms = substOf(s(m.owner) as ClassType)
                         val ks = substOf(o(k.owner) as ClassType)
                         if (k.symbol.visibility != Visibility.PRIVATE && overrides(m.symbol, ms, k.symbol, ks) && !c.declares(k.symbol)) {
-                            if (c.delegates.any { it.first.symbol === other.symbol } && m.symbol.owner !== Builtins.any.symbol && k.symbol.owner !== Builtins.any.symbol) decline("member from two delegates")
+                            if (c.delegated.any { it.symbol === other.symbol } && m.symbol.owner !== Builtins.any.symbol && k.symbol.owner !== Builtins.any.symbol) decline("member from two delegates")
                             result(m.symbol, ms, k.symbol, ks)
                         }
                     }
@@ -436,7 +438,7 @@ class Checks(private val module: Module) {
                         val ms = substOf(s(m.owner) as ClassType)
                         val ks = substOf(o(k.owner) as ClassType)
                         if (k.symbol.visibility != Visibility.PRIVATE && overridesProperty(m.symbol, ms, k.symbol, ks) && !c.declares(k.symbol)) {
-                            if (c.delegates.any { it.first.symbol === other.symbol } && m.symbol.owner !== Builtins.any.symbol && k.symbol.owner !== Builtins.any.symbol) decline("member from two delegates")
+                            if (c.delegated.any { it.symbol === other.symbol } && m.symbol.owner !== Builtins.any.symbol && k.symbol.owner !== Builtins.any.symbol) decline("member from two delegates")
                             result(m.symbol, ms, k.symbol, ks)
                         }
                     }
@@ -527,7 +529,7 @@ class Checks(private val module: Module) {
 
     /** Whether a delegate brings the members of [owner], or a superclass that is not abstract must have them. */
     private fun implemented(c: SourceClass, owner: ClassSymbol): Boolean {
-        if (c.delegates.any { (t, _) -> t.symbol.ancestry.containsKey(owner) }) return true
+        if (c.delegated.any { it.symbol.ancestry.containsKey(owner) }) return true
         val parent = c.superclass ?: return false
         if (!parent.ancestry.containsKey(owner)) return false
         return parent.modality == Modality.OPEN && parent.kind != ClassKind.ENUM || parent is SourceClass && implemented(parent, owner)

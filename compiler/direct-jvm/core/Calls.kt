@@ -307,7 +307,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 for (level in s.functionLevels(name)) {
                     if (i == STARS && s.hides(name)) { yield(constructors(found)); decline("class hidden by one of the language") }
                     yield(level.filter { it.receiver == null }.map { extension(it, null) } + if (i == at) constructors(found) else emptyList())
-                    call(properties[i].filter { it.receiver == null && supplied(it, null) && !module.bodies.isInferring(it) }.map { topProperty(it) })
+                    call(properties[i].filter { it.receiver == null && supplied(it, null) && !file.bodies.isInferring(it) }.map { topProperty(it) })
                     if (i == at) yieldAll(invokeObject(found))
                     i++
                 }
@@ -350,10 +350,10 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 val properties = step.scope.propertyLevels(name)
                 for ((i, level) in step.scope.functionLevels(name).withIndex()) {
                     yield(level.filter { it.receiver?.let { r -> mayBe(given, r) } == true }.map { extension(it, receiver) })
-                    val values = properties[i].filter { it.receiver != null && !module.bodies.isInferring(it) }.mapNotNull { extensionValue(it, receiver) }
+                    val values = properties[i].filter { it.receiver != null && !file.bodies.isInferring(it) }.mapNotNull { extensionValue(it, receiver) }
                     yield(invokes(values))
                     for (v in values) yieldAll(outerInvokes(v))
-                    yield(properties[i].filter { it.receiver == null && !module.bodies.isInferring(it) }.flatMap { invokeOn(topProperty(it), receiver) })
+                    yield(properties[i].filter { it.receiver == null && !file.bodies.isInferring(it) }.flatMap { invokeOn(topProperty(it), receiver) })
                 }
             }
         }
@@ -427,7 +427,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         if (mayBeNull(t)) return emptyList()
         // A getter that overrides one of Java is a property to a call as well, so that its result takes part.
         if (called && name.isNotEmpty() && members(t, "get" + name.replaceFirstChar { it.uppercaseChar() }) { c, n -> c.allFunctions(n) }.any { (f, _) -> f.implicit && f.isOverride && f.params.isEmpty() }) decline("call beside an inferred getter")
-        return membersOf(receiver, t, name) { c, n -> c.allProperties(n) }.filter { (p, owner) -> p.receiver == null && canSee(p, receiver) && supplied(p, owner) && !(called && module.bodies.isInferring(p)) }
+        return membersOf(receiver, t, name) { c, n -> c.allProperties(n) }.filter { (p, owner) -> p.receiver == null && canSee(p, receiver) && supplied(p, owner) && !(called && file.bodies.isInferring(p)) }
             .map { (p, owner) -> readProperty(p, owner, receiver, null, called) }
     }
 
@@ -717,8 +717,15 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     /** Tries each level in turn and commits the constraints of the chosen candidate. */
     protected fun choose(levels: Sequence<List<Candidate>>, args: List<CallArg>, types: List<Type>?, expected: Type?): Applied? {
+        val refers = args.any(::isReference)
         for (level in levels) {
             if (level.isEmpty()) continue
+            if (level.size == 1 && !refers) {
+                val m = infer.mark()
+                apply(level[0], args, types)?.let { return it }
+                infer.rollback(m)
+                continue
+            }
             val fitting = ArrayList<Applied>()
             for (c in level) {
                 val m = infer.mark()
@@ -726,7 +733,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 infer.rollback(m)
             }
             // A reference that no candidate can take sends the call to the next level.
-            if (fitting.isEmpty() || args.any(::isReference) && fitting.none { takesReferences(it, args, types) }) continue
+            if (fitting.isEmpty() || refers && fitting.none { takesReferences(it, args, types) }) continue
             if (fitting.size > 1 && builders.isNotEmpty() && args.indices.any { i -> builders.any { mentions(infer.zonk(args[i].expr.type), it) } && !fitting.all { takesAll(it, it.slots[i]) } }) decline("overload in builder inference")
             if (fitting.size > 1 && fitting.any { f -> args.indices.any { i -> args[i].expr !is Deferred && f.candidate.fn.params[f.slots[i]].let { it.vararg ?: it.type }.classType?.symbol?.isSuspendFunction == true && !isSuspend(args[i].expr.type) } }) decline("overload on a suspend conversion")
             val normal = fitting.filter { !it.candidate.fn.lowPriority }

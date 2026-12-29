@@ -227,13 +227,13 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 when {
                     ast.kind(inner).let { it == IF || it == WHEN || it == TRY } -> resolve(n, Builtins.unit, false, statement = true)
                     ast.kind(n) == ANNOTATED_EXPRESSION && ast.kind(inner).let { it == FOR || it == WHILE || it == DO_WHILE } -> {
-                        module.bodies.checkExpression(file, n, scope)
+                        file.bodies.checkExpression(file, n, scope)
                         statement(ast.last(n))
                     }
                     ast.kind(inner) != BINARY_EXPRESSION || isExpression(inner) -> full(n, null)
                     else -> {
                         var around = n
-                        while (around != inner) { if (ast.kind(around) == ANNOTATED_EXPRESSION) module.bodies.checkExpression(file, around, scope); around = ast.last(around) }
+                        while (around != inner) { if (ast.kind(around) == ANNOTATED_EXPRESSION) file.bodies.checkExpression(file, around, scope); around = ast.last(around) }
                         statement(inner)
                     }
                 }
@@ -357,7 +357,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (ast.kind(it) != ANNOTATION_ENTRY && ast.kind(it) != KW_LATEINIT) decline("local modifier")
         }
         // Reflection shows the annotations of a delegated variable.
-        if (module.bodies.checkVariable(file, n, scope).isNotEmpty() && ast.has(n, PROPERTY_DELEGATE)) decline("annotation of a delegated variable")
+        if (file.bodies.checkVariable(file, n, scope).isNotEmpty() && ast.has(n, PROPERTY_DELEGATE)) decline("annotation of a delegated variable")
     }
 
     private fun localProperty(n: Int): Expr {
@@ -406,7 +406,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     /** A type written in a body. */
-    private fun written(n: Int): Type = typeAt(n).also { module.bodies.checkBounds(it) }
+    private fun written(n: Int): Type = typeAt(n).also { file.bodies.checkBounds(it) }
 
     /** The type that the code names at [n]. */
     private fun typeAt(n: Int): Type = module.typeOf(file, n, scope).also { if (reach() > 0) copied(it) }
@@ -417,6 +417,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun learnAssigned(key: Any, declared: Type, value: Expr) {
         val t = infer.zonk(value.type)
+        if (t == Builtins.nothingOrNull) flow = flow.learn(Nulled(key), t)
         if (t is LitType) {
             // A literal has the type of the variable if that is a number type, also one with null.
             val known = declared.with(false)
@@ -564,7 +565,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (f.isInline) decline("local function modifier")
         if (inlined != null) decline("local function in an inline function")
         if (!ast.has(n, BLOCK) && !ast.has(n, EQ)) decline("function without a body")
-        module.bodies.checkLocal(f)
+        file.bodies.checkLocal(f)
         f.visibility = Visibility.LOCAL
         val inner = Frame(frame, frame.owner, f.name)
         inner.symbol = f
@@ -682,16 +683,16 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun localClass(n: Int): Expr {
         if (inlined != null) decline("local class in an inline function")
         val name = ast.name(n)
-        val c = module.bodies.localClass(this, file, n, name, scope, frame)
+        val c = file.bodies.localClass(n, name, scope, frame)
         if (locals().classes.put(name, c) != null || name in locals().variables) decline("redeclaration")
-        module.bodies.resolveLocal(c, inClosure(c.node), around, pendingHere(), 0)
+        file.bodies.resolveLocal(c, inClosure(c.node), around, pendingHere(), 0)
         return DeclareClass(c)
     }
 
     private fun objectLiteral(n: Int): Expr {
         val node = ast.child(n, OBJECT_DECLARATION)
-        val c = module.bodies.localClass(this, file, node, "", scope, frame)
-        module.bodies.resolveLocal(c, inClosure(c.node), around, pendingHere(), reach())
+        val c = file.bodies.localClass(node, "", scope, frame)
+        file.bodies.resolveLocal(c, inClosure(c.node), around, pendingHere(), reach())
         if (reach() > 0) {
             // Another class in the same code goes where the code goes.
             fun shown(t: Type?) { if (t != null && generateSequence(t.classType?.symbol) { it.outer }.none { it is SourceClass && it.home != null }) copied(t) }
@@ -895,6 +896,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val label = label(n)
         val loop = (if (label == null) loops.lastOrNull() else loops.lastOrNull { it.label == label }) ?: decline("jump outside a loop")
         if (loop.frame !== frame) decline("jump out of a lambda")
+        if (flow.dead && !next) loop.left = true
         if (next) loop.continued = flow.join(loop.continued) else loop.broken = flow.join(loop.broken)
         flow = flow.end()
         return Jump(loop, next)
@@ -962,14 +964,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         while (true) {
             when (ast.kind(target)) {
                 PARENTHESIZED, LABELED_EXPRESSION -> Unit
-                ANNOTATED_EXPRESSION -> module.bodies.checkExpression(file, target, scope)
+                ANNOTATED_EXPRESSION -> file.bodies.checkExpression(file, target, scope)
                 else -> break
             }
             target = ast.last(target)
         }
         val right = ast.last(n)
         val safe = if (ast.kind(target) == SAFE_ACCESS_EXPRESSION) target else safeBase(target)
-        if (safe >= 0 && op != EQ && target != ast.first(n)) decline("compound assignment to a safe call in parentheses")
+        if (safe >= 0 && (op != EQ || safe == target) && target != ast.first(n)) decline("assignment to a safe call in parentheses")
         fun change() = if (op == EQ) assign(target, right) else compound(target, binaryNames.getValue(op), right)
         return if (safe == target) assignSafely(target, op, right) else if (safe >= 0) underSafe(safe) { change() } else change()
     }
@@ -1203,6 +1205,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (e.owner?.args.orEmpty().any { it.variance != Variance.INV || it.type is CapturedType } && p.type !is ClassType) decline("write through a projection")
         val k = key(e)
         val c = constructing
+        if (c != null && p.owner === c && isBuilt(e.dispatch, c) && (e.dispatch !is ThisRef || p.delegated) && initializing in 0..p.node && runsNow()) decline("assignment before the declaration")
         val own = c != null && p.owner === c && e.dispatch is ThisRef && (e.dispatch.owner === c)
         if (own && p.origin == Origin.SOURCE && !p.delegated && p.param == null && p.receiver == null) {
             if (initializing in 0..p.node && runsNow()) decline("assignment before the declaration")
@@ -1640,7 +1643,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         reached(p, dispatch, receiver)
         if (reach() > 0) copied(p)
         if (pending.isNotEmpty() && runsNow() && pending.any { it(p) }) decline("property used before it is initialized")
-        if (p.owner == null && p.file === file && initializing >= 0 && constructing == null && p.hasField && p.node >= initializing && runsNow()) decline("property must be initialized")
+        if (p.owner == null && p.file === file && initializing >= 0 && constructing == null && (p.hasField || p.delegated) && p.node >= initializing && runsNow()) decline("property must be initialized")
         p.enumEntry?.let { enum ->
             // Inside its own body an entry is `this`, since the constant is not set before the constructor ends.
             val entry = (enum as? SourceClass)?.entryClasses?.get(p.name)
@@ -1651,7 +1654,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (runsNow() && initializing in 0..p.node && (constructing?.let { p.owner === it && dispatch is ThisRef } ?: (p.owner == null && p.file === file))) decline("property must be initialized")
             if (canSee(p, dispatch, Visibility.PRIVATE)) {
                 if (reach() == 1) decline("explicit backing field in an inline function")
-                val field = module.bodies.explicitField(p)
+                val field = file.bodies.explicitField(p)
                 if (module.ownOnly(field) && (dispatch as? ThisRef)?.owner !== p.owner) decline("private to this")
                 if (reach() == 0) return readField(field, owner, dispatch)
             }
@@ -1665,15 +1668,19 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             e.contexts = p.contextParams.map { contextValue(if (owner == null) it.type else substOf(owner)(it.type)) ?: decline("no value for the context parameter of a property") }
         }
         val c = constructing
-        if (c != null && p.owner === c && dispatch is ThisRef && p.origin == Origin.SOURCE && p.hasField && p.param == null && !p.initialized() && !p.isLateinit &&
+        val own = c != null && p.owner === c && isBuilt(dispatch, c)
+        if (own && p.origin == Origin.SOURCE && p.hasField && p.param == null && !p.initialized() && !p.isLateinit &&
             (frame === constructingFrame || runsNow()) && !p.customGetter && p !in flow.assigned && p.node >= 0) { if (assigning) return e else if (called || ahead == null) e.unset = true else ahead!!.add(p) }
-        if (c != null && p.owner === c && dispatch is ThisRef && p.hasField && p.param == null && p.initialized() && p.node >= initializing && initializing >= 0 && runsNow()) e.unset = true
+        if (own && p.param == null && (p.hasField && p.initialized() || p.delegated) && p.node >= initializing && initializing >= 0 && runsNow()) e.unset = true
         // Its `invoke` can still turn out not to be the function that a call wants.
         if (e.unset && !called) decline("property must be initialized")
         promised(p, e, if (owner == null) Subst.NONE else substOf(owner))
         key(e)?.let { e.type = refine(it, declared) }
         return e
     }
+
+    /** Whether the expression is the instance of [c] whose constructor code is being resolved, for an object also by its name. */
+    private fun isBuilt(e: Expr?, c: SourceClass): Boolean = e is ThisRef || (e as? ObjectRef)?.symbol === c
 
     private fun readField(field: PropertySymbol, owner: ClassType?, dispatch: Expr?): Expr {
         val type = if (owner == null) field.type else infer.approximate(substOf(owner)(field.type), true)
@@ -1715,7 +1722,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun expression(n: Int, expected: Type?, dependent: Boolean, statement: Boolean): Expr = when (ast.kind(n)) {
         BLOCK -> block(n, expected, true, dependent)
-        PARENTHESIZED -> resolve(ast.last(n), expected, dependent)
+        PARENTHESIZED -> resolve(ast.last(n), expected, dependent).also { if (it is Qualifier && it.symbol == null) decline("package in parentheses") }
         REFERENCE_EXPRESSION -> named(ast.name(n)) ?: decline("unresolved reference: ${ast.name(n)}")
         INTEGER_CONSTANT -> integer(ast.raw(n))
         FLOAT_CONSTANT -> floating(ast.raw(n))
@@ -1755,7 +1762,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         LAMBDA_EXPRESSION -> Deferred(n, Builtins.nothing)
         LABELED_EXPRESSION -> labeled(n, expected, dependent, statement)
         ANNOTATED_EXPRESSION -> {
-            module.bodies.checkExpression(file, n, scope)
+            file.bodies.checkExpression(file, n, scope)
             resolve(ast.last(n), expected, dependent, statement)
         }
         OBJECT_LITERAL -> objectLiteral(n)
@@ -2186,6 +2193,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             out = out.join(flow)
         }
         val last = ast.child(n, FINALLY)
+        // K2 takes the code behind the loop for reached then.
+        if (last >= 0 && loops.any { it.left }) decline("unreachable jump through finally")
         val finally = if (last < 0) null else {
             val done = out
             // Jumps out of the body go through `finally`, and one of its own does not depend on them.
@@ -2395,6 +2404,15 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return upper.args.isNotEmpty() && upper.args.all { it.variance == Variance.STAR } && lower.args.none { it.variance == Variance.STAR }
     }
 
+    /** Whether the values of the type are primitive or of a value class. */
+    private fun identityless(t: Type): Boolean = when (val z = infer.zonk(t)) {
+        is LitType -> true
+        is ClassType -> z.symbol.value || z.symbol.id in primitives
+        is FlexType -> identityless(z.lower)
+        is InterType -> z.parts.any { identityless(it) }
+        else -> false
+    }
+
     /** Builds the tree of a chosen call, then completes it unless the call around it will. */
     private fun finish(a: Applied, args: List<CallArg>, expected: Type?, dependent: Boolean, vars: Int, lambdas: Int, types: List<Type>?): Expr {
         val fn = a.candidate.fn
@@ -2413,6 +2431,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (fn.visibility == Visibility.PROTECTED && enclosing().none { inside(it, fn.owner!!) }) decline("protected constructor call")
         }
         (a.candidate.dispatch as? GetLocal)?.local?.let { l -> if (l.inlineable && l.param?.crossinline == false && !inlineUpTo(l.owner as Frame)) decline("inline parameter used in a lambda that is not inlined") }
+        if (fn.owner == null && fn.name == "synchronized" && fn.pack == "kotlin" && args.any { it.expr !is Deferred && identityless(it.expr.type) }) decline("lock on a value without identity")
         onlyInput(fn, a, args)
         for (p in fn.params) p.vararg?.let { v ->
             // `bounded<Nothing>()` makes an array of another type than the function takes.
@@ -2859,7 +2878,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 if (ast.kind(operand) == SAFE_ACCESS_EXPRESSION) decline("prefix step on a safe call")
                 if (safeBase(operand) >= 0) return underSafe(safeBase(operand)) { prefix(n, null) }
                 val place = stepPlace(operand, out)
-                val new = settle(tryOperator(if (op == PLUSPLUS) "inc" else "dec", place.read(), emptyList()) ?: decline("missing operator"))
+                checkStep(place.read())
+                val new = settle(step(op, place.read()) ?: decline("missing operator"))
                 out.add(place.write(new))
                 val result = place.read()
                 out.add(result)
@@ -2877,6 +2897,13 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             }
             else -> decline("prefix operator")
         }
+    }
+
+    private fun step(op: Int, value: Expr): Expr? = tryOperator(if (op == PLUSPLUS) "inc" else "dec", value, emptyList())
+
+    /** A variable that is null and then found not to be has the type `Nothing`, whose `inc` is ambiguous to K2. */
+    private fun checkStep(old: Expr) {
+        if (!admitsNull(infer.zonk(old.type)) && Nulled(key(old) ?: return) in flow.facts) decline("step of an impossible value")
     }
 
     private fun stepPlace(n: Int, out: MutableList<Expr>): Place {
@@ -2912,10 +2939,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     /** Steps the place after the preparation in [out]. The value is the one from before. */
     private fun postfix(op: Int, place: Place, out: MutableList<Expr>): Expr {
         val old = place.read()
+        checkStep(old)
         val l = Local("\$old", inferredType(old), false)
         l.owner = frame
         out.add(SetLocal(l, old, declares = true))
-        val new = settle(tryOperator(if (op == PLUSPLUS) "inc" else "dec", GetLocal(l, l.type), emptyList()) ?: decline("missing operator"))
+        val new = settle(step(op, GetLocal(l, l.type)) ?: decline("missing operator"))
         out.add(place.write(new))
         out.add(GetLocal(l, l.type))
         return Block(out, l.type)
@@ -3264,7 +3292,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 }) decline("projected type argument")
             if (args.size != c.params.size || c.inner) decline("type argument count")
             type = ClassType(c, args, nullable)
-            module.bodies.checkBounds(type)
+            file.bodies.checkBounds(type)
         }
         return sequence {
             val static = namedStatic(c, name)
@@ -3344,7 +3372,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     /** Checks the target against the expected type. Its type parameters become variables, which go to [vars]. */
     private fun referenceTo(r: Named, wanted: Type?, vars: MutableList<InferVar>): Expr? {
         val s = r.symbol
-        if (reach() > 0) { copied(s); if (s.origin == Origin.SOURCE && s.visibility != Visibility.LOCAL && s.isInline && reachOf(s) == 0) decline("reference to a private inline function") }
+        if (reach() > 0) { copied(s); if (s.origin == Origin.SOURCE && s.visibility != Visibility.LOCAL && reachOf(s) == 0) decline("reference to a private declaration in an inline function") }
         val outer = r.view?.let { if (s is FunctionSymbol && s.isConstructor) Subst.of(it.symbol.params, it.args.map { a -> a.type }) else substOf(it) } ?: Subst.NONE
         val generic = if (r.aliased) emptyList() else if (s is FunctionSymbol && s.isConstructor) s.owner!!.let { o -> if (o.inner) o.params.dropLast(o.outer!!.params.size) else o.params } else s.typeParams
         val fresh = generic.map { InferVar(it, s) }

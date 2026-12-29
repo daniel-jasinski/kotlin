@@ -3,6 +3,9 @@ package org.jetbrains.kotlin.direct
 /** A property read through a stable path. */
 data class PropKey(val base: Any?, val prop: PropertySymbol)
 
+/** Stands for what is null in [of], whatever its type says. Remains when a check finds that it is not. */
+data class Nulled(val of: Any)
+
 typealias Facts = List<Pair<Any, Type>>
 
 /** What follows for other values when a variable is `true`, is `false` or is not null. */
@@ -26,7 +29,7 @@ class Flow(
         if (key == null || dead) return this
         val known = facts[key].orEmpty()
         if (type in known) return this
-        val here = Flow(facts + (key to known + type), assigned, touched, false, written, implied)
+        val here = Flow(if (type == Builtins.nothingOrNull && key !is Nulled) facts + (key to known + type) + (Nulled(key) to listOf(type)) else facts + (key to known + type), assigned, touched, false, written, implied)
         return if (key is Local && key.raced.isEmpty() && !admitsNull(type)) implied[key]?.some?.let(here::learn) ?: here else here
     }
 
@@ -81,8 +84,8 @@ class Flow(
         /** Whether the key names one value for as long as it is in sight. */
         fun fixed(key: Any): Boolean = root(key).let { !(it is Local && it.isVar) }
         val START = Flow(emptyMap(), emptySet(), emptySet())
-        private fun root(key: Any): Any? = if (key is PropKey) key.base?.let { root(it) } else key
-        private fun dependsOn(key: Any, target: Any): Boolean = key == target || key is PropKey && key.base != null && dependsOn(key.base, target)
+        private fun root(key: Any): Any? = if (key is PropKey) key.base?.let { root(it) } else if (key is Nulled) root(key.of) else key
+        private fun dependsOn(key: Any, target: Any): Boolean = key == target || key is Nulled && dependsOn(key.of, target) || key is PropKey && key.base != null && dependsOn(key.base, target)
     }
 }
 

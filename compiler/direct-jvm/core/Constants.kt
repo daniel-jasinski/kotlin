@@ -184,6 +184,6 @@ internal object Constants {
 
 /** The value of a constant, resolving its initializer if nothing has yet. */
 internal fun PropertySymbol.constantValue(): Any? {
-    if (constant == null && isConst && origin == Origin.SOURCE) file!!.module.bodies.constant(this)
+    if (constant == null && isConst && origin == Origin.SOURCE) file!!.bodies.constant(this)
     return constant
 }

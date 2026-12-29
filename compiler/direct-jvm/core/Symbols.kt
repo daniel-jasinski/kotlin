@@ -345,6 +345,7 @@ class FunctionSymbol(name: String) : CallableSymbol(name) {
 
     var traits: Traits? = null
     var params: List<Param> = emptyList()
+    @Volatile
     private var type: Type? = null
     private var pending: (() -> Type)? = null
     var result: Type
@@ -397,6 +398,7 @@ class FunctionSymbol(name: String) : CallableSymbol(name) {
 }
 
 class PropertySymbol(name: String) : CallableSymbol(name) {
+    @Volatile
     private var known: Type? = null
     private var pending: (() -> Type)? = null
     var type: Type
