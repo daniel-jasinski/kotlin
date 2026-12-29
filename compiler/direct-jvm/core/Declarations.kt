@@ -8,6 +8,7 @@ import org.jetbrains.kotlin.resolve.constants.evaluate.evalUnaryOp
 class ModuleBodies(private val module: Module) : BodyInference {
     private val running = HashSet<Any>()
     private val checks = Checks(module)
+    private val annotations = Annotations(module, ::resolver)
 
     /** The flow and the reassigned names at the place a local class is declared. */
     private class Place(val flow: Flow, val names: Set<String>, val pending: List<(Any) -> Boolean>, val reach: Int)
@@ -21,6 +22,10 @@ class ModuleBodies(private val module: Module) : BodyInference {
             checks.file(file)
         }
         for (c in module.allClasses()) classBodies(c)
+        for (file in module.files) {
+            for (a in file.aliases) annotations.alias(a)
+            annotations.rest(file)
+        }
     }
 
     private fun place(c: ClassSymbol?): Place? {
@@ -45,7 +50,11 @@ class ModuleBodies(private val module: Module) : BodyInference {
 
     // ---- functions and properties ----
 
-    fun checkLocal(f: FunctionSymbol) = checks.local(f)
+    fun checkLocal(f: FunctionSymbol) { checks.local(f); annotations.local(f) }
+
+    /** Checks the annotations of a local variable or of an expression, which nothing keeps. */
+    fun checkVariable(file: SourceFile, n: Int, scope: Scope) = annotations.variable(file, n, scope)
+    fun checkExpression(file: SourceFile, n: Int, scope: Scope) = annotations.expression(file, n, scope)
     fun checkBounds(t: Type) = checks.bounds(t)
 
     fun function(f: FunctionSymbol) {
@@ -53,6 +62,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         val type = body(f)
         if (!f.inferred) f.result = type
         checks.function(f)
+        annotations.function(f)
     }
 
     override fun inferResult(f: FunctionSymbol): Type {
@@ -143,7 +153,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
     fun property(p: PropertySymbol) {
         val owner = p.owner as SourceClass?
         val ast = p.file!!.ast
-        if (p.param != null) return checks.property(p)
+        if (p.param != null) { annotations.property(p); return checks.property(p) }
         if (p.delegated) delegate(p)
         else if (owner == null && ast.has(p.node, EQ)) {
             if (p.initial == null) initializer(p, null)
@@ -154,7 +164,18 @@ class ModuleBodies(private val module: Module) : BodyInference {
         if (p.setterNode >= 0 && p.setterFrame == null) setter(p)
         if (declared !== p.type) decline("property type")
         if (owner == null && p.hasField && p.initial == null && !p.isLateinit) decline("property must be initialized")
+        annotations.property(p)
         checks.property(p)
+    }
+
+    /** Finds the value of a constant ahead of the class it is in. */
+    fun constant(p: PropertySymbol) {
+        val owner = p.owner as SourceClass? ?: return property(p)
+        if (!p.file!!.ast.has(p.node, EQ)) return
+        if (!running.add(p.name to p)) decline("recursive constant")
+        if (p.initial == null) initializer(p, owner)
+        initialize(p, resolver(p.file!!, p.node, p.scope!!, initFrame(owner)))
+        running.remove(p.name to p)
     }
 
     /** Converts the initializer to the declared type and folds constants. */
@@ -207,7 +228,8 @@ class ModuleBodies(private val module: Module) : BodyInference {
         val param = ast.child(list, VALUE_PARAMETER)
         val typeNode = ast.child(param, TYPE_REFERENCE)
         if (typeNode >= 0 && module.typeOf(p.file!!, typeNode, p.scope!!) != p.type) decline("setter parameter type")
-        if (ast.has(param, EQ) || ast.has(param, MODIFIER_LIST)) decline("setter parameter")
+        ast.each(ast.child(param, MODIFIER_LIST)) { if (ast.kind(it) != ANNOTATION_ENTRY) decline("setter parameter") }
+        if (ast.has(param, EQ)) decline("setter parameter")
         val frame = Frame(null, p.owner, p.name)
         frame.isStatic = p.owner == null
         frame.result = Builtins.unit
@@ -251,7 +273,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         field.hasField = true
         field.fieldName = field.name
         field.fieldStatic = owner == null || owner.isObject
-        val moved = owner != null && owner.companionObject && owner.outer!!.kind != ClassKind.INTERFACE
+        val moved = owner != null && owner.companionObject && !owner.outer!!.isInterface
         field.fieldOwner = if (moved) owner.outer.jvmName else owner?.jvmName ?: p.file!!.facade
         field.jvmOwner = field.fieldOwner
         field.initial = holder
@@ -298,6 +320,8 @@ class ModuleBodies(private val module: Module) : BodyInference {
     private fun classBodies(c: SourceClass) {
         val ast = c.file.ast
         c.memberNames
+        annotations.header(c)
+        for (f in c.constructors) annotations.constructor(c, f)
         initFrame(c)
         if (!c.isInterface) constructors(c)
         else if (c.initializers.isNotEmpty()) decline("interface initializer")
@@ -315,6 +339,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         frame.noReturn = true
         c.staticFrame = frame
         for (entry in c.entries) {
+            annotations.entry(entry, c)
             val sub = c.entryClasses[entry.name]
             if (sub != null) {
                 checks.header(sub)
@@ -395,7 +420,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
             field.hasField = true
             field.visibility = Visibility.PRIVATE
             field.fieldName = field.name
-            val moved = c.companionObject && c.outer!!.kind != ClassKind.INTERFACE
+            val moved = c.companionObject && !c.outer!!.isInterface
             field.fieldOwner = if (moved) c.outer.jvmName else c.jvmName
             field.fieldStatic = c.isObject
             field.initial = e
@@ -546,7 +571,7 @@ internal object Constants {
 
     fun value(e: Expr): Any? = when (e) {
         is Const -> e.value?.takeIf { !isUnsigned(e.type) }?.let { v -> if (e.type is LitType) v else coerce(v, e.type) ?: v }
-        is GetProp -> if (e.prop.isConst) e.prop.constantValue() else null
+        is GetProp -> if (e.prop.isConst && e.dispatch.let { it == null || it is ObjectRef || it is ThisRef }) e.prop.constantValue() else null
         is Concat -> {
             val parts = e.parts.map { value(it) }
             if (parts.any { it == null }) null else parts.joinToString("")
@@ -567,6 +592,6 @@ internal object Constants {
 
 /** The value of a constant, resolving its initializer if nothing has yet. */
 internal fun PropertySymbol.constantValue(): Any? {
-    if (constant == null && origin == Origin.SOURCE && file != null) file!!.module.bodies.property(this)
+    if (constant == null && isConst && origin == Origin.SOURCE) file!!.module.bodies.constant(this)
     return constant
 }

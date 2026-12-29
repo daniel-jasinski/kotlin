@@ -130,16 +130,15 @@ class ClassScope(val symbol: ClassSymbol, parent: Scope, val static: Boolean = f
 }
 
 internal fun nestedClass(symbol: ClassSymbol, name: String): ClassSymbol? {
+    symbol.nested(name)?.let { return it }
     // While the supertypes of a class resolve, only its own nested classes are in sight.
-    val known = if (symbol is SourceClass && symbol.resolving) listOf(symbol) else symbol.ancestry.keys
-    for (ancestor in known) ancestor.nested(name)?.let { if (ancestor !== symbol && symbol is SourceClass && symbol.anonymous) decline("class inherited by an anonymous object"); return it }
-    for (ancestor in known) {
-        val companion = ancestor.companion ?: continue
-        if (companion === symbol) continue
-        if (companion is SourceClass && companion.resolving) { companion.nested(name)?.let { return it }; continue }
-        for (up in companion.ancestry.keys) up.nested(name)?.let { if (up !== companion) decline("class inherited by a companion"); return it }
-    }
-    return null
+    val above = if (symbol is SourceClass && symbol.resolving) null else symbol.ancestry.keys.firstNotNullOfOrNull { it.nested(name) }
+    if (above != null && symbol is SourceClass && symbol.anonymous) decline("class inherited by an anonymous object")
+    val companion = symbol.companion?.takeIf { it !== symbol } ?: return above
+    val beside = companion.nested(name)
+    if (beside != null && above != null) decline("nested class with a namesake above")
+    if (beside == null && above == null && !(companion is SourceClass && companion.resolving) && companion.ancestry.keys.any { it.nested(name) != null }) decline("class inherited by a companion")
+    return beside ?: above
 }
 
 class FileScope(val file: SourceFile) : Scope(null) {
@@ -515,7 +514,6 @@ class Module(val name: String, val library: Library) {
     private fun param(file: SourceFile, n: Int, scope: Scope): Param {
         val ast = file.ast
         val type = typeOf(file, ast.child(n, TYPE_REFERENCE), scope)
-        ast.each(ast.child(n, MODIFIER_LIST)) { if (ast.kind(it) == ANNOTATION_ENTRY) checkAnnotation(ast, it) }
         val vararg = ast.modifier(n, KW_VARARG)
         val whole = if (!vararg) type else arrayOf(type)
         return Param(ast.name(n), whole, ast.has(n, EQ), if (vararg) type else null, ast.modifier(n, KW_CROSSINLINE), ast.modifier(n, KW_NOINLINE)).also { it.node = n }
@@ -528,7 +526,6 @@ class Module(val name: String, val library: Library) {
 
     /** Annotations with a meaning the compiler has to give them, or none at run time. Others need output it does not write. */
     fun checkAnnotation(ast: Ast, n: Int): String = annotationName(ast, n).also {
-        if (it !in ignoredAnnotations && it !in jvmAnnotations) decline("annotation $it")
         if (it == "Deprecated") deprecation(ast, ast.child(n, VALUE_ARGUMENT_LIST), true)
         if (it == "Suppress") for (a in ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT)) if (!plainText(ast, ast.last(a))) decline("annotation argument")
         if (it == "JvmName") stringArgument(ast, n).let { name -> if (name.isNullOrEmpty() || name.any { c -> c in ".;[]/<>:\\" }) decline("illegal JVM name") }
@@ -555,25 +552,26 @@ class Module(val name: String, val library: Library) {
         return true
     }
 
+    /** The annotations of the declaration itself that go by a name the compiler knows. The others are resolved later. */
     fun annotations(ast: Ast, n: Int): Map<String, Int> {
         val list = ast.child(n, MODIFIER_LIST)
         if (list < 0 || !ast.has(list, ANNOTATION_ENTRY)) return emptyMap()
         val result = LinkedHashMap<String, Int>()
         for (a in ast.children(list, ANNOTATION_ENTRY)) {
-            if (ast.has(a, ANNOTATION_TARGET) && !ast.raw(ast.child(a, ANNOTATION_TARGET)).startsWith("param")) result[checkAnnotation(ast, a)] = a
-            else result[checkAnnotation(ast, a)] = a
+            val name = annotationName(ast, a)
+            if (name in ignoredAnnotations || name in jvmAnnotations) if (!ast.has(a, ANNOTATION_TARGET)) result[checkAnnotation(ast, a)] = a
         }
         return result
     }
 
     /** The annotations that the class file and the metadata keep. */
-    private fun notes(ast: Ast, n: Int): List<Note> = annotations(ast, n).mapNotNull { (name, a) ->
-        when (name) {
-            "Deprecated" -> Note("kotlin/Deprecated", true, arguments(ast, a, listOf("message", "replaceWith")))
-            "JvmName" -> Note("kotlin/jvm/JvmName", false, arguments(ast, a, listOf("name")))
-            "ExperimentalStdlibApi" -> Note("kotlin/ExperimentalStdlibApi", false, emptyList())
-            else -> null
-        }
+    private fun notes(ast: Ast, n: Int): List<Note> = annotations(ast, n).mapNotNull { (name, a) -> note(ast, name, a) }
+
+    fun note(ast: Ast, name: String, a: Int): Note? = when (name) {
+        "Deprecated" -> Note("kotlin/Deprecated", true, arguments(ast, a, listOf("message", "replaceWith")))
+        "JvmName" -> Note("kotlin/jvm/JvmName", false, arguments(ast, a, listOf("name")))
+        "ExperimentalStdlibApi" -> Note("kotlin/ExperimentalStdlibApi", false, emptyList())
+        else -> null
     }
 
     private fun arguments(ast: Ast, n: Int, names: List<String>): List<Pair<String, Any>> =
@@ -596,7 +594,6 @@ class Module(val name: String, val library: Library) {
         val all = annotations(ast, n)
         p.jvmField = "JvmField" in all
         p.notes = notes(ast, n)
-        p.annotated = all.keys.any { it != "JvmField" && it != "Volatile" && it != "Transient" }
     }
 
     fun function(file: SourceFile, n: Int, owner: SourceClass?, scope: Scope): FunctionSymbol {
@@ -689,7 +686,7 @@ class Module(val name: String, val library: Library) {
         p.setterVisibility = if (setter >= 0 && explicitVisibility(ast, setter)) visibility(ast, setter) else p.visibility
         for (a in accessors) {
             checkModifiers(ast, a)
-            if (annotations(ast, a).isNotEmpty()) decline("accessor annotation")
+            if (annotations(ast, a).keys.any { it in jvmAnnotations }) decline("accessor annotation")
             if (ast.modifier(a, KW_INLINE)) decline("inline accessor")
         }
         if (ast.modifier(n, KW_INLINE)) decline("inline property")
@@ -743,7 +740,7 @@ class Module(val name: String, val library: Library) {
         if (p.hasField) {
             p.fieldName = p.name
             // A companion keeps its state in static fields of the class around it.
-            val moved = owner != null && owner.companionObject && owner.outer!!.kind != ClassKind.INTERFACE
+            val moved = owner != null && owner.companionObject && !owner.outer!!.isInterface
             p.fieldOwner = if (moved) owner.outer.jvmName else holder
             p.fieldStatic = owner == null || owner.isObject
         }

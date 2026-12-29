@@ -11,7 +11,7 @@ class Checks(private val module: Module) {
 
     private val functionModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_OPERATOR, KW_INFIX, KW_INLINE, KW_TAILREC)
     private val propertyModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_CONST, KW_LATEINIT)
-    private val classModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_SEALED, KW_DATA, KW_INNER, KW_ENUM, KW_FUN, KW_COMPANION, KW_VALUE)
+    private val classModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_SEALED, KW_DATA, KW_INNER, KW_ENUM, KW_FUN, KW_COMPANION, KW_VALUE, KW_ANNOTATION)
     private val visibilities = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC)
     private val inheritance = setOf(KW_FINAL, KW_OPEN, KW_ABSTRACT, KW_SEALED)
 
@@ -46,7 +46,9 @@ class Checks(private val module: Module) {
         if (c.isInterface && (KW_FINAL in m || KW_OPEN in m || KW_ABSTRACT in m)) decline("interface modifiers")
         if (KW_FUN in m && (!c.isInterface || KW_SEALED in m)) decline("fun interface")
         if (c.home != null && !c.anonymous && m.any { it in visibilities }) decline("local class visibility")
-        if (c.isInterface && (c.primaryNode >= 0 || ast.has(ast.child(c.node, CLASS_BODY), SECONDARY_CONSTRUCTOR))) decline("interface constructor")
+        if (KW_ANNOTATION in m && c.kind != ClassKind.ANNOTATION) decline("annotation modifier")
+        if (c.kind == ClassKind.ANNOTATION) annotationClass(c, m)
+        else if (c.isInterface && (c.primaryNode >= 0 || ast.has(ast.child(c.node, CLASS_BODY), SECONDARY_CONSTRUCTOR))) decline("interface constructor")
         if ((c.isObject || c.anonymous) && (c.primaryNode >= 0 || ast.has(ast.child(c.node, CLASS_BODY), SECONDARY_CONSTRUCTOR) || ast.has(c.node, TYPE_PARAMETER_LIST))) decline("object constructor")
         if (c.kind == ClassKind.ENUM && ast.has(c.node, TYPE_PARAMETER_LIST)) decline("generic enum")
         for (p in c.primaryParams) {
@@ -73,6 +75,27 @@ class Checks(private val module: Module) {
         for (k in c.nestedList) if (!names.add(k.name)) decline("redeclaration")
         for (e in c.entries) if (!names.add(e.name)) decline("redeclaration")
     }
+
+    private fun annotationClass(c: SourceClass, m: Set<Int>) {
+        val ast = c.file.ast
+        if (m.any { it !in visibilities && it != KW_ANNOTATION } || c.isLocal || c.superEntries.isNotEmpty() || ast.has(c.node, TYPE_PARAMETER_LIST)) decline("form of an annotation class")
+        ast.each(ast.child(c.node, CLASS_BODY)) { if (ast.kind(it) != CLASS && ast.kind(it) != OBJECT_DECLARATION) decline("member of an annotation class") }
+        if (c.primaryNode >= 0 && ast.has(c.primaryNode, MODIFIER_LIST) && ast.children(ast.child(c.primaryNode, MODIFIER_LIST), ANNOTATION_ENTRY).isEmpty()) decline("constructor visibility")
+        for ((i, p) in c.primary!!.params.withIndex()) {
+            if (!ast.has(c.primaryParams[i], KW_VAL) || ast.has(ast.child(c.primaryParams[i], MODIFIER_LIST), KW_OVERRIDE)) decline("parameter of an annotation class")
+            val t = p.type as? ClassType
+            val s = t?.symbol
+            fun kind(k: ClassSymbol?) = k != null && (k.id == "kotlin/String" || k.id == "kotlin/reflect/KClass" || k.kind == ClassKind.ENUM && k.id != "kotlin/Enum" || k.kind == ClassKind.ANNOTATION && k.id != "kotlin/Annotation")
+            if (t == null || t.nullable) decline("parameter of an annotation class")
+            val fine = if (s!!.id == "kotlin/Array") (p.vararg != null || t.args[0].variance == Variance.INV) && (t.args[0].type as? ClassType).let { it != null && !it.nullable && kind(it.symbol) }
+            else kind(s) || s.id in primitives || s.id in primitiveArrays || s.id in unsignedIntegers || s.id.removeSuffix("Array") in unsignedIntegers
+            if (!fine || nests(s, c, HashSet())) decline("parameter of an annotation class")
+        }
+    }
+
+    /** Whether a value of the annotation class [s] holds one of [c]. */
+    private fun nests(s: ClassSymbol, c: SourceClass, seen: HashSet<ClassSymbol>): Boolean =
+        s === c || s is SourceClass && s.kind == ClassKind.ANNOTATION && seen.add(s) && s.primary!!.params.any { p -> p.type.classType?.symbol?.let { nests(it, c, seen) } == true }
 
     private fun valueClass(c: SourceClass, m: Set<Int>) {
         val ast = c.file.ast
@@ -520,6 +543,7 @@ class Checks(private val module: Module) {
         for (p in f.params) {
             if ((p.noinline || p.crossinline) && p.type.classType?.symbol !is FunctionClass) decline("parameter modifier")
             if (p.vararg != null && (p.vararg.classType?.symbol === Builtins.nothing.symbol || (p.vararg as? ParamType)?.param?.bounds?.any { it.classType?.symbol === Builtins.nothing.symbol } == true)) decline("vararg of Nothing")
+            if (p.vararg?.classType?.symbol.let { it != null && it.value && it.id !in unsignedIntegers }) decline("vararg of a value class")
             if (f.isInline && !p.noinline && p.type.nullable && p.type.classType?.symbol is FunctionClass) decline("nullable inline parameter")
             bounds(p.type)
         }

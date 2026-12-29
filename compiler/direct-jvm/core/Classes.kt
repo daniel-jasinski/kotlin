@@ -94,6 +94,12 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
         return gen
     }
 
+    /** A class for the instances of an annotation class. */
+    fun annotationClass(beside: ClassGen, name: String, annotation: String): ClassGen {
+        hierarchy.add(name, "java/lang/Object", listOf(annotation), false)
+        return open(name, beside.file, null, PUBLIC or FINAL or SYNTHETIC or Opcodes.ACC_SUPER, "java/lang/Object", listOf(annotation)).also { join(it, beside.host!!) }
+    }
+
     /** A static method of [by] that makes a call only that class can make. */
     fun accessor(by: ClassSymbol, opcode: Int, holder: String, name: String, desc: String, full: String, itf: Boolean): String {
         val gen = gens[by.jvmName] ?: decline("accessor in a missing class")
@@ -205,7 +211,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     private fun access(c: SourceClass): Int {
         if (c.kind == ClassKind.ENUM_ENTRY) return FINAL or Opcodes.ACC_SUPER
         var a = if (c.visibility == Visibility.PRIVATE) 0 else PUBLIC
-        if (c.isInterface) return a or Opcodes.ACC_INTERFACE or Opcodes.ACC_ABSTRACT
+        if (c.isInterface) return a or Opcodes.ACC_INTERFACE or Opcodes.ACC_ABSTRACT or if (c.kind == ClassKind.ANNOTATION) Opcodes.ACC_ANNOTATION else 0
         a = a or Opcodes.ACC_SUPER
         val open = c.kind == ClassKind.ENUM && c.entryClasses.isNotEmpty()
         if (c.modality == Modality.FINAL && !open) a = a or FINAL
@@ -570,8 +576,10 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         val back = desc.substringAfter(')')
         val hidden = f.isInline && f.typeParams.any { it.reified }
         val signature = SignatureWriter().method(f.typeParams, params, f.result.takeIf { back != NONE }, isBoxed(back), seen && wildcards(f))
-        return Header(if (seen) collectionSignature(f, name, desc, signature) else signature, hints(if (hidden) Visibility.PRIVATE else f.visibility, listOf(f.result), listOf(back))[0], hints(if (hidden) Visibility.PRIVATE else f.visibility, if (f.receiver == null && asked(f, paramDescs(desc))) params.toMutableList().also { it[0] = it[0].with(true) } else params, paramDescs(desc)), f.notes, hidden = hidden)
+        return Header(if (seen) collectionSignature(f, name, desc, signature) else signature, hints(if (hidden) Visibility.PRIVATE else f.visibility, listOf(f.result), listOf(back))[0], hints(if (hidden) Visibility.PRIVATE else f.visibility, if (f.receiver == null && asked(f, paramDescs(desc))) params.toMutableList().also { it[0] = it[0].with(true) } else params, paramDescs(desc)), f.notes, hidden = hidden, paramNotes = notes(f))
     }
+
+    private fun notes(f: FunctionSymbol): List<List<Note>> = if (f.params.all { it.notes.isEmpty() }) emptyList() else (if (f.receiver != null) listOf(emptyList<Note>()) else emptyList()) + f.params.map { it.notes }
 
     /** Java declares these with wildcards that Kotlin would leave out. */
     private fun wildcards(f: FunctionSymbol): Boolean = f.isOverride && (f.name == "addAll" || f.name == "putAll") && f.owner!!.ancestry.keys.any {
@@ -582,12 +590,13 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         val desc = boxDesc(p, getterDesc(p))
         val receiver = listOfNotNull(p.receiver)
         val back = desc.substringAfter(')')
-        return Header(SignatureWriter().method(p.typeParams, receiver, p.type, isBoxed(back)), hints(p.visibility, listOf(p.type), listOf(back))[0], hints(p.visibility, receiver, paramDescs(desc)), deprecated = p.deprecated)
+        return Header(SignatureWriter().method(p.typeParams, receiver, p.type, isBoxed(back)), hints(p.visibility, listOf(p.type), listOf(back))[0], hints(p.visibility, receiver, paramDescs(desc)), p.getterNotes, deprecated = p.deprecated)
     }
 
     fun setterHeader(p: PropertySymbol): Header {
         val params = listOfNotNull(p.receiver) + p.type
-        return Header(SignatureWriter().method(p.typeParams, params, null), null, hints(p.setterVisibility, params, paramDescs(boxDesc(p, setterDesc(p)))), deprecated = p.deprecated)
+        return Header(SignatureWriter().method(p.typeParams, params, null), null, hints(p.setterVisibility, params, paramDescs(boxDesc(p, setterDesc(p)))), p.setterNotes, deprecated = p.deprecated,
+            paramNotes = if (p.setterParamNotes.isEmpty()) emptyList() else params.dropLast(1).map { emptyList<Note>() } + listOf(p.setterParamNotes))
     }
 
     /** Binds receiver and parameters to the slots they arrive in. */
@@ -985,12 +994,21 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         val desc = fieldDesc(p)
         val delegate = p.name.endsWith("\$delegate")
         val out = declareField(a, p.fieldName!!, raw(desc), if (delegate) null else SignatureWriter().field(p.type, p.isVar), v)
+        for (n in p.fieldNotes) write(n) { d, visible -> out.visitAnnotation(d, visible) }
         if (p.jvmField) out.visitAnnotation("Lkotlin/jvm/JvmField;", false).visitEnd()
         if (!p.isLateinit && !isPrimitive(raw(desc)) && (p.owner as? SourceClass)?.nameless != true) nullability(p.type)?.let { out.visitAnnotation(it, false).visitEnd() }
         out.visitEnd()
     }
 
+    /** A member of an annotation class, which holds the default value as well. */
+    private fun annotationMember(p: PropertySymbol) {
+        val desc = p.getter!!.desc ?: getterDesc(p)
+        val signature = SignatureWriter().method(emptyList(), emptyList(), p.type, false)?.replace("Lkotlin/reflect/KClass<", "Ljava/lang/Class<")
+        method(PUBLIC or Opcodes.ACC_ABSTRACT, p.name, desc, null, header = Header(signature, null, emptyList(), p.getterNotes, default = p.param!!.constant), code = null)
+    }
+
     fun property(p: PropertySymbol) {
+        if (symbol?.kind == ClassKind.ANNOTATION) { annotationMember(p); if (p.annotated) decline("annotation of a member of an annotation class"); return }
         if (p.hasField && p.fieldOwner == name) field(p)
         p.delegateField?.let { if (it.fieldOwner == name) field(it) }
         accessors(p)
@@ -1073,11 +1091,12 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         local?.captures?.forEachIndexed { i, l -> declareField(FINAL or SYNTHETIC, captureName(l, i), raw(module.travel(l)), null, null).visitEnd() }
         if (c.isObject && !c.companionObject) instanceField("INSTANCE", name)
         if (companion != null) instanceField(companion.name, companion.jvmName, companion.visibility == Visibility.PRIVATE)
-        for (e in c.entries) declareField(PUBLIC or STATIC or FINAL or Opcodes.ACC_ENUM, e.name, "L$name;", null, null).visitEnd()
+        for (e in c.entries) declareField(PUBLIC or STATIC or FINAL or Opcodes.ACC_ENUM, e.name, "L$name;", null, null).let { out -> for (n in e.notes) write(n) { d, visible -> out.visitAnnotation(d, visible) }; out.visitEnd() }
         for ((_, field) in c.delegates + companion?.delegates.orEmpty()) if (field.fieldOwner == name) field(field)
         for (p in c.allDeclaredProperties) property(p)
         if (companion != null) for (p in companion.allDeclaredProperties) for (f in listOfNotNull(p.takeIf { it.hasField }, p.delegateField)) if (f.fieldOwner == name) field(f)
-        for (f in c.constructors) if (c.value) valueConstructor(c, f) else constructor(c, f)
+        for (n in c.notes + c.javaNotes) write(n) { d, visible -> cw.visitAnnotation(d, visible) }
+        if (!c.isInterface) for (f in c.constructors) if (c.value) valueConstructor(c, f) else constructor(c, f)
         for (f in c.allDeclaredFunctions) if (f.intrinsic == null) function(f) else if (c.value) valueMember(c, f) else data(c, f)
         if (c.value) valueClass(c)
         if (c.kind == ClassKind.ENUM) enumMembers(c)
@@ -1088,7 +1107,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             toArray(c)
         }
         Bridges(this, c).write()
-        if (c.isInterface) DefaultImpls(this, c).write()
+        if (c.kind == ClassKind.INTERFACE) DefaultImpls(this, c).write()
         staticInit(c, companion)
     }
 
@@ -1159,7 +1178,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         val types = f.params.map { it.type } + body?.captures.orEmpty().filter { !module.closures.isCell(it) }.map { it.type }
         if (c.anonymous) return Header(SignatureWriter().method(emptyList(), types, null), null, emptyList())
         val own = descs.drop((if (c.kind == ClassKind.ENUM) 2 else 0) + if (c.inner || c.needsThis) 1 else 0).take(f.params.size)
-        return Header(SignatureWriter().also { w -> if (c.inner) w.around(c.outer!!) }.method(emptyList(), types, null, hidden = enum), null, if (enum) hints(Visibility.PRIVATE, f.params.map { it.type }, own) else hints(f.visibility, f.params.map { it.type }, own))
+        return Header(SignatureWriter().also { w -> if (c.inner) w.around(c.outer!!) }.method(emptyList(), types, null, hidden = enum), null, if (enum) hints(Visibility.PRIVATE, f.params.map { it.type }, own) else hints(f.visibility, f.params.map { it.type }, own), f.notes, paramNotes = if (f.params.all { it.notes.isEmpty() }) emptyList() else f.params.map { it.notes })
     }
 
     private fun constructor(c: SourceClass, f: FunctionSymbol) {
@@ -1418,6 +1437,88 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         }
     }
 
+    private val annotationInstances = HashMap<ClassSymbol, String>()
+
+    /** The class of the annotation objects that code makes by itself, in the form that Java prescribes for `Annotation`. */
+    fun annotationInstance(c: ClassSymbol): String = annotationInstances.getOrPut(c) {
+        val own = "$name\$annotationImpl\$" + c.id.removePrefix("/").replace('/', '_').replace('.', '_') + "$0"
+        val gen = module.annotationClass(this, own, c.jvmName)
+        cw.visitInnerClass(own, null, null, PUBLIC or STATIC or FINAL)
+        gen.annotationMembers(c)
+        own
+    }
+
+    private fun annotationMembers(c: ClassSymbol) {
+        cw.visitInnerClass(name, null, null, PUBLIC or STATIC or FINAL)
+        val params = c.constructors.single().params
+        val members = params.map { p -> p.name to (annotationDesc(p.type)?.substring(2) ?: descOf(p.type).let { if (raw(it)[0] == '[') raw(it) else it }) }
+        for ((n, d) in members) declareField(Opcodes.ACC_PRIVATE or FINAL, n, raw(d), null, null).visitEnd()
+        fun read(g: MethodGen, i: Int) { g.load(OBJECT, 0); g.mv.visitFieldInsn(Opcodes.GETFIELD, name, members[i].first, members[i].second) }
+        method(PUBLIC, "<init>", "(" + params.joinToString("") { descOf(it.type) } + ")V", null) { g ->
+            g.load(OBJECT, 0)
+            g.special("java/lang/Object", "<init>", "()V")
+            var at = 1
+            for ((i, p) in params.withIndex()) {
+                val d = descOf(p.type)
+                g.load(OBJECT, 0)
+                if (members[i].second == "[Ljava/lang/Class;") g.javaClasses(at) else {
+                    g.load(d, at)
+                    if (members[i].second == "Ljava/lang/Class;") g.static("kotlin/jvm/JvmClassMappingKt", "getJavaClass", "(Lkotlin/reflect/KClass;)Ljava/lang/Class;")
+                }
+                g.mv.visitFieldInsn(Opcodes.PUTFIELD, name, members[i].first, members[i].second)
+                at += sizeOf(d)
+            }
+            g.ret(NONE)
+        }
+        for ((i, m) in members.withIndex()) method(PUBLIC or FINAL, m.first, "()" + m.second, null) { g -> read(g, i); g.ret(m.second) }
+        method(PUBLIC or FINAL, "annotationType", "()Ljava/lang/Class;", null) { g -> g.mv.visitLdcInsn(AsmType.getObjectType(c.jvmName)); g.ret("Ljava/lang/Class;") }
+        method(PUBLIC or FINAL, "hashCode", "()I", null) { g ->
+            g.int(0)
+            for ((i, m) in members.withIndex()) {
+                g.int(127 * m.first.hashCode())
+                read(g, i)
+                hash(g, m.second)
+                g.op(Opcodes.IXOR)
+                g.op(Opcodes.IADD)
+            }
+            g.ret("I")
+        }
+        method(PUBLIC or FINAL, "toString", "()Ljava/lang/String;", null) { g ->
+            g.type(Opcodes.NEW, "java/lang/StringBuilder")
+            g.op(Opcodes.DUP)
+            g.special("java/lang/StringBuilder", "<init>", "()V")
+            fun text(s: String) { g.mv.visitLdcInsn(s); g.virtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;") }
+            text("@" + c.id.removePrefix("/").replace('/', '.') + "(")
+            for ((i, m) in members.withIndex()) {
+                text((if (i > 0) ", " else "") + m.first + "=")
+                read(g, i)
+                appendText(g, m.second)
+            }
+            text(")")
+            g.virtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+            g.ret("Ljava/lang/String;")
+        }
+        method(PUBLIC or FINAL, "equals", "($OBJECT)Z", null) { g ->
+            val different = Label()
+            g.load(OBJECT, 1)
+            g.type(Opcodes.INSTANCEOF, c.jvmName)
+            g.mv.visitJumpInsn(Opcodes.IFEQ, different)
+            for ((i, m) in members.withIndex()) {
+                read(g, i)
+                g.load(OBJECT, 1)
+                g.type(Opcodes.CHECKCAST, c.jvmName)
+                g.iface(c.jvmName, m.first, "()" + m.second)
+                if (m.second[0] == '[') { g.static("java/util/Arrays", "equals", arrayParam(raw(m.second)).let { "($it$it)Z" }); g.mv.visitJumpInsn(Opcodes.IFEQ, different) }
+                else unequal(g, m.second, different)
+            }
+            g.int(1)
+            g.ret("Z")
+            g.mv.visitLabel(different)
+            g.int(0)
+            g.ret("Z")
+        }
+    }
+
     /** Appends the value on the stack to the string builder below it. */
     private fun appendText(g: MethodGen, own: String) {
         var d = own
@@ -1429,7 +1530,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
 
     private fun hash(g: MethodGen, d: String) = when {
         isPrimitive(d) -> g.static(boxOf(d), "hashCode", "($d)I")
-        d[0] == '[' -> g.static("java/util/Arrays", "hashCode", "(${arrayParam(d)})I")
+        d[0] == '[' -> g.static("java/util/Arrays", "hashCode", "(${arrayParam(raw(d))})I")
         isMarked(d) && !marksNull(d) -> g.static(markOf(d), "hashCode-impl", "($d)I")
         else -> { if (isMarked(d)) g.coerce(d, OBJECT); g.static("java/util/Objects", "hashCode", "($OBJECT)I") }
     }

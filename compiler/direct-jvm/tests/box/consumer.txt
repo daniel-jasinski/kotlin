@@ -1,4 +1,9 @@
 # Tests of several modules or files that pass when K2 compiles the code that uses the output of the direct compiler.
+compiler/testData/codegen/box/annotations/annotationWithDefaultArgInDifferentModule.kt
+compiler/testData/codegen/box/annotations/annotations0.kt
+compiler/testData/codegen/box/annotations/instances/AnnotationInstantiationWithArray.kt
+compiler/testData/codegen/box/annotations/instances/annotationInstancesEmptyDefaultLowered.kt
+compiler/testData/codegen/box/annotations/instances/multifileEqHc.kt
 compiler/testData/codegen/box/basics/k42000_1.kt
 compiler/testData/codegen/box/basics/k42000_crossmodule.kt
 compiler/testData/codegen/box/basics/unchecked_cast13.kt
@@ -176,6 +181,10 @@ compiler/testData/codegen/box/enum/multipleModules.kt
 compiler/testData/codegen/box/enum/openMethodNoOverrides.kt
 compiler/testData/codegen/box/equivalentCalls/localEquivalentWins.kt
 compiler/testData/codegen/box/evaluate/enumWithDifferentFileOrder.kt
+compiler/testData/codegen/box/evaluate/serialization/annotationOnFakeOverride.kt
+compiler/testData/codegen/box/evaluate/serialization/annotationOnFakeOverrideProperty.kt
+compiler/testData/codegen/box/evaluate/serialization/annotationOnParameterOnFakeOverride.kt
+compiler/testData/codegen/box/evaluate/serialization/annotationOnSecondParameterOnFakeOverride.kt
 compiler/testData/codegen/box/expression/evaluationOrder/dangerousInline.kt
 compiler/testData/codegen/box/extensionFunctions/extensionFunctionWithInlineModifier.kt
 compiler/testData/codegen/box/extensionFunctions/shared.kt
@@ -476,6 +485,7 @@ compiler/testData/codegen/box/innerClass/inheritanceMultipleModules1.kt
 compiler/testData/codegen/box/innerClass/inheritanceMultipleModules2.kt
 compiler/testData/codegen/box/innerClass/inheritanceMultipleModules3.kt
 compiler/testData/codegen/box/innerClass/multipleModules.kt
+compiler/testData/codegen/box/innerNested/considerPropertyInitValueFromNestedClass.kt
 compiler/testData/codegen/box/innerNested/protectedNestedClass.kt
 compiler/testData/codegen/box/ir/genericCompanion.kt
 compiler/testData/codegen/box/ir/kt40083.kt
@@ -750,6 +760,8 @@ compiler/testData/codegen/boxInline/anonymousObject/kt17972_super2.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt17972_super3.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt19389.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt19399.kt
+compiler/testData/codegen/boxInline/anonymousObject/kt19434.kt
+compiler/testData/codegen/boxInline/anonymousObject/kt19434_2.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt19723.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt29595.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt34656.kt

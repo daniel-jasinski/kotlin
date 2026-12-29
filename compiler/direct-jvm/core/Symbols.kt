@@ -189,6 +189,10 @@ class Param(
     /** The syntax node, for a parameter of a source declaration. */
     var node = -1
     var local: Local? = null
+    var notes: List<Note> = emptyList()
+
+    /** The default value, for a parameter of an annotation class. */
+    var constant: Any? = null
 }
 
 sealed class CallableSymbol(val name: String) {
@@ -311,6 +315,10 @@ class PropertySymbol(name: String) : CallableSymbol(name) {
 
     /** The source annotates the property itself, for which a method carries the annotations. */
     var annotated = false
+    var fieldNotes: List<Note> = emptyList()
+    var getterNotes: List<Note> = emptyList()
+    var setterNotes: List<Note> = emptyList()
+    var setterParamNotes: List<Note> = emptyList()
     var getterNode = -1
     var setterNode = -1
     var getterFrame: Frame? = null

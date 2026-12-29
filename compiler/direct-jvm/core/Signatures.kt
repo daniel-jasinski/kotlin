@@ -233,34 +233,45 @@ private fun afterFirst(signature: String): String {
 }
 
 /** What a method tells other code beside its descriptor. */
-internal class Header(val signature: String?, val result: String?, val params: List<String?>, val notes: List<Note> = emptyList(), deprecated: Boolean = false, hidden: Boolean = false) {
+internal class Header(
+    val signature: String?, val result: String?, val params: List<String?>, val notes: List<Note> = emptyList(), deprecated: Boolean = false, hidden: Boolean = false,
+    /** The annotations of each parameter, or nothing if there are none. */
+    val paramNotes: List<List<Note>> = emptyList(), private val default: Any? = null,
+) {
     val access = (if (deprecated || notes.any { it.id == "kotlin/Deprecated" }) Opcodes.ACC_DEPRECATED else 0) or if (hidden) Opcodes.ACC_SYNTHETIC else 0
 
     fun write(mv: org.jetbrains.org.objectweb.asm.MethodVisitor) {
         for (n in notes) write(n) { desc, visible -> mv.visitAnnotation(desc, visible) }
         result?.let { mv.visitAnnotation(it, false).visitEnd() }
-        if (params.any { it != null }) {
+        default?.let { v -> mv.visitAnnotationDefault().let { value(it, null, v); it.visitEnd() } }
+        if (params.any { it != null } || paramNotes.any { it.isNotEmpty() }) {
             mv.visitAnnotableParameterCount(params.size, false)
+            if (paramNotes.any { it.isNotEmpty() }) mv.visitAnnotableParameterCount(params.size, true)
+            paramNotes.forEachIndexed { i, list -> for (n in list) write(n) { desc, visible -> mv.visitParameterAnnotation(i, desc, visible) } }
             params.forEachIndexed { i, a -> a?.let { mv.visitParameterAnnotation(i, it, false).visitEnd() } }
         }
     }
 }
 
 internal inline fun write(n: Note, visit: (String, Boolean) -> org.jetbrains.org.objectweb.asm.AnnotationVisitor?) {
-    val out = visit("L" + jvmNameOf(n.id) + ";", n.visible) ?: return
+    val out = visit(descOf(n), n.visible) ?: return
     fill(out, n)
 }
 
-private fun jvmNameOf(id: String) = id.replace('.', '$')
+internal fun descOf(n: Note) = "L" + (n.symbol?.jvmName ?: n.id.replace('.', '$')) + ";"
+
+private fun value(to: org.jetbrains.org.objectweb.asm.AnnotationVisitor, name: String?, v: Any) {
+    when (v) {
+        is Note -> fill(to.visitAnnotation(name, descOf(v)), v)
+        is List<*> -> to.visitArray(name).let { list -> for (e in v) value(list, null, e!!); list.visitEnd() }
+        is EntryValue -> to.visitEnum(name, "L${v.enum.jvmName};", v.name)
+        is ClassValue -> to.visit(name, org.jetbrains.org.objectweb.asm.Type.getType(if (v.type.symbol.value) "L${v.type.symbol.jvmName};" else raw(descOf(v.type))))
+        is UnsignedValue -> to.visit(name, v.number)
+        else -> to.visit(name, v)
+    }
+}
 
 internal fun fill(out: org.jetbrains.org.objectweb.asm.AnnotationVisitor, n: Note) {
-    fun value(to: org.jetbrains.org.objectweb.asm.AnnotationVisitor, name: String?, v: Any) {
-        when (v) {
-            is Note -> fill(to.visitAnnotation(name, "L" + jvmNameOf(v.id) + ";"), v)
-            is List<*> -> to.visitArray(name).let { list -> for (e in v) value(list, null, e!!); list.visitEnd() }
-            else -> to.visit(name, v)
-        }
-    }
     for ((name, v) in n.args) value(out, name, v)
     out.visitEnd()
 }

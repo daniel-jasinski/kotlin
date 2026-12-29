@@ -535,7 +535,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             return "L$holder;"
         }
         // The interface receives its companion only after the companion's own initializer.
-        if (c.companionObject && c.outer!!.isInterface && cls.symbol === c) mv.visitFieldInsn(Opcodes.GETSTATIC, c.jvmName, "$\$INSTANCE", d)
+        if (c.companionObject && c.outer!!.isInterface && generateSequence(cls.symbol) { (it.outer ?: it.home?.owner) as SourceClass? }.any { it === c }) mv.visitFieldInsn(Opcodes.GETSTATIC, c.jvmName, "$\$INSTANCE", d)
         else if (c.companionObject) mv.visitFieldInsn(Opcodes.GETSTATIC, c.outer!!.jvmName, c.name, d)
         else mv.visitFieldInsn(Opcodes.GETSTATIC, c.jvmName, "INSTANCE", d)
         return d
@@ -581,6 +581,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         dispatch(e.dispatch, p)
         if (e.receiver != null) paramDescs(d).last().let { r -> if (e.dispatch != null) hold(dispatchDesc(p)) { arg(e.receiver, p.receiver!!, r) } else arg(e.receiver, p.receiver!!, r) }
         invokeMember(p, getter.name, d, e.dispatch, e.viaSuper)
+        if (owner?.kind == ClassKind.ANNOTATION) when (d) {
+            "()Ljava/lang/Class;" -> { static("kotlin/jvm/internal/Reflection", "getOrCreateKotlinClass", "(Ljava/lang/Class;)Lkotlin/reflect/KClass;"); return "Lkotlin/reflect/KClass;" }
+            "()[Ljava/lang/Class;" -> { static("kotlin/jvm/internal/Reflection", "getOrCreateKotlinClasses", "([Ljava/lang/Class;)[Lkotlin/reflect/KClass;"); return "[Lkotlin/reflect/KClass;" }
+        }
         return d.substringAfter(')')
     }
 
@@ -818,6 +822,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val c = e.ctor.owner!!
         if (c.id == "kotlin/Array" || c.id in primitiveArrays) return newArray(e)
         if (c.value) return newValue(e, c)
+        if (c.kind == ClassKind.ANNOTATION) return annotation(e, c)
         val name = c.jvmName
         if (c is SourceClass && c.anonymous) { out.localClass(c, this); reify(name) }
         type(Opcodes.NEW, name)
@@ -828,6 +833,73 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         held.removeLast()
         held.removeLast()
         return "L$name;"
+    }
+
+    /** Kotlin code can call the constructor of an annotation class, which stands for one that implements it. */
+    private fun annotation(e: New, c: ClassSymbol): String {
+        if (travels) decline("annotation instance in an inline function")
+        val f = e.ctor
+        val missing = f.params.indices.filter { e.args[it] == null && f.params[it].default }
+        val args = e.args.copyOf()
+        for (i in missing) args[i] = constant(f.params[i].constant ?: decline("default of a compiled annotation class"), f.params[i].type)
+        val name = cls.annotationInstance(c)
+        type(Opcodes.NEW, name)
+        op(Opcodes.DUP)
+        held.add(Held(OBJECT))
+        held.add(Held(OBJECT))
+        val descs = f.params.map { descOf(it.type) }
+        arguments(args, e.order?.let { it + missing }, e.paramTypes, descs, f.params)
+        held.removeLast()
+        held.removeLast()
+        special(name, "<init>", "(" + descs.joinToString("") + ")V")
+        type(Opcodes.CHECKCAST, c.jvmName)
+        return "L${c.jvmName};"
+    }
+
+    /** Turns an array of Kotlin classes in a slot into one of Java classes. */
+    fun javaClasses(slot: Int) {
+        val at = alloc("I")
+        val to = alloc(OBJECT)
+        val loop = Label()
+        val end = Label()
+        load(OBJECT, slot)
+        op(Opcodes.ARRAYLENGTH)
+        type(Opcodes.ANEWARRAY, "java/lang/Class")
+        store("[Ljava/lang/Class;", to)
+        int(0)
+        store("I", at)
+        mv.visitLabel(loop)
+        load("I", at)
+        load(OBJECT, slot)
+        op(Opcodes.ARRAYLENGTH)
+        mv.visitJumpInsn(Opcodes.IF_ICMPGE, end)
+        load("[Ljava/lang/Class;", to)
+        load("I", at)
+        load(OBJECT, slot)
+        load("I", at)
+        op(Opcodes.AALOAD)
+        static("kotlin/jvm/JvmClassMappingKt", "getJavaClass", "(Lkotlin/reflect/KClass;)Ljava/lang/Class;")
+        op(Opcodes.AASTORE)
+        mv.visitIincInsn(at, 1)
+        mv.visitJumpInsn(Opcodes.GOTO, loop)
+        mv.visitLabel(end)
+        load("[Ljava/lang/Class;", to)
+    }
+
+    /** The expression for the value of an annotation argument. */
+    private fun constant(v: Any, type: Type): Expr = when (v) {
+        is UnsignedValue -> Const(v.number, type)
+        is EntryValue -> GetProp(v.enum.staticProperties(v.name).single(), null, null, type)
+        is ClassValue -> ClassLit(v.type, null, type)
+        is List<*> -> {
+            val element = (type as ClassType).let { if (it.symbol.id == "kotlin/Array") it.args[0].type else out.module.library.classOrNull(it.symbol.id.removeSuffix("Array"))!!.plain(false) }
+            ArrayOf(element, v.map { constant(it!!, element) }, BooleanArray(v.size), type)
+        }
+        is Note -> v.symbol!!.constructors.single().let { f ->
+            val given = v.args.toMap()
+            New(f, null, Array(f.params.size) { i -> given[f.params[i].name]?.let { constant(it, f.params[i].type) } }, type).also { n -> n.paramTypes = f.params.map { it.type } }
+        }
+        else -> Const(v, type)
     }
 
     /** The constructor of a value class is a static method that checks the value and leaves it without a box. */

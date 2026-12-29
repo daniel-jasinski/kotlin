@@ -1,5 +1,38 @@
 # Upstream box tests that pass with the direct compiler. box.sh fails when a listed test
 # stops passing or an unlisted test passes; "--update" adds tests and never removes one.
+compiler/testData/codegen/box/annotations/annotationWithDefaultArgInDifferentModule.kt
+compiler/testData/codegen/box/annotations/annotations0.kt
+compiler/testData/codegen/box/annotations/instances/annotationAnnotationParam.kt
+compiler/testData/codegen/box/annotations/instances/annotationAnyDispatch.kt
+compiler/testData/codegen/box/annotations/instances/annotationEqHc.kt
+compiler/testData/codegen/box/annotations/instances/annotationFromStdlib.kt
+compiler/testData/codegen/box/annotations/instances/annotationInstances.kt
+compiler/testData/codegen/box/annotations/instances/annotationInstancesEmptyDefault.kt
+compiler/testData/codegen/box/annotations/instances/annotationInstancesEmptyDefaultLowered.kt
+compiler/testData/codegen/box/annotations/instances/annotationToString.kt
+compiler/testData/codegen/box/annotations/instances/annotationToStringDefaultsAndEmptyArrays.kt
+compiler/testData/codegen/box/annotations/instances/annotationsUnsignedTypes.kt
+compiler/testData/codegen/box/annotations/instances/arrayContentEqAny.kt
+compiler/testData/codegen/box/annotations/instances/arraysAndKClass.kt
+compiler/testData/codegen/box/annotations/instances/differentOrder.kt
+compiler/testData/codegen/box/annotations/instances/enumAndKClass.kt
+compiler/testData/codegen/box/annotations/instances/enumArray.kt
+compiler/testData/codegen/box/annotations/instances/innerAnnotationInstantiation.kt
+compiler/testData/codegen/box/annotations/instances/mixedArray.kt
+compiler/testData/codegen/box/annotations/instances/multifileEqHc.kt
+compiler/testData/codegen/box/annotations/instances/naNAndZero.kt
+compiler/testData/codegen/box/annotations/instances/nested.kt
+compiler/testData/codegen/box/annotations/instances/nestedAnnotationInstances.kt
+compiler/testData/codegen/box/annotations/instances/nestedDefaults.kt
+compiler/testData/codegen/box/annotations/instances/rearrangedArgumentsInAnnotationCall.kt
+compiler/testData/codegen/box/annotations/instances/typeAliasesAndGenericsInterop.kt
+compiler/testData/codegen/box/annotations/instances/unsignedAndBooleanArrays.kt
+compiler/testData/codegen/box/annotations/instances/varargInAnnotationParameterInstantiation.kt
+compiler/testData/codegen/box/annotations/instances/withDefaults.kt
+compiler/testData/codegen/box/annotations/nestedAnnotation.kt
+compiler/testData/codegen/box/annotations/nestedClassesInAnnotations.kt
+compiler/testData/codegen/box/annotations/parameters.kt
+compiler/testData/codegen/box/annotations/spreadOperatorInAnnotationArguments.kt
 compiler/testData/codegen/box/annotations/typeAnnotations/checkingNotincorporatedInputTypes.kt
 compiler/testData/codegen/box/argumentOrder/argumentOrderInObjectSuperCall.kt
 compiler/testData/codegen/box/argumentOrder/argumentOrderInSuperCall.kt
@@ -1195,6 +1228,8 @@ compiler/testData/codegen/box/deadCodeElimination/kt14357.kt
 compiler/testData/codegen/box/defaultArguments/anonymousObjectInGenericMemberOfGenericClass.kt
 compiler/testData/codegen/box/defaultArguments/callDefaultFromInitializer.kt
 compiler/testData/codegen/box/defaultArguments/complexInheritance.kt
+compiler/testData/codegen/box/defaultArguments/constructor/annotation.kt
+compiler/testData/codegen/box/defaultArguments/constructor/annotationWithEmptyArray.kt
 compiler/testData/codegen/box/defaultArguments/constructor/anonymousObjectAsDefaultParam.kt
 compiler/testData/codegen/box/defaultArguments/constructor/defArgs1.kt
 compiler/testData/codegen/box/defaultArguments/constructor/defArgs1InnerClass.kt
@@ -1506,6 +1541,7 @@ compiler/testData/codegen/box/enum/innerClassMethodInEnumEntryClass2.kt
 compiler/testData/codegen/box/enum/innerWithExistingClassObject.kt
 compiler/testData/codegen/box/enum/interfaceCallNoEntryClass.kt
 compiler/testData/codegen/box/enum/interfaceCallWithEntryClass.kt
+compiler/testData/codegen/box/enum/k54079.kt
 compiler/testData/codegen/box/enum/kt1119.kt
 compiler/testData/codegen/box/enum/kt18731.kt
 compiler/testData/codegen/box/enum/kt18731_2.kt
@@ -1570,12 +1606,17 @@ compiler/testData/codegen/box/escapeAnalysis/test7.kt
 compiler/testData/codegen/box/escapeAnalysis/test8.kt
 compiler/testData/codegen/box/escapeAnalysis/test9.kt
 compiler/testData/codegen/box/escapeAnalysis/zeroOutObjectOnAlloc.kt
+compiler/testData/codegen/box/evaluate/annotationClassWithInner.kt
 compiler/testData/codegen/box/evaluate/complexBooleanConstant.kt
 compiler/testData/codegen/box/evaluate/enumWithDifferentFileOrder.kt
 compiler/testData/codegen/box/evaluate/inJavaPackage.kt
 compiler/testData/codegen/box/evaluate/intrinsicConst/nullableEnumName.kt
 compiler/testData/codegen/box/evaluate/kt56215.kt
 compiler/testData/codegen/box/evaluate/kt9443.kt
+compiler/testData/codegen/box/evaluate/objectConstValInAnnotationArgument.kt
+compiler/testData/codegen/box/evaluate/serialization/annotationOnFakeOverrideProperty.kt
+compiler/testData/codegen/box/evaluate/serialization/annotationOnParameterOnFakeOverride.kt
+compiler/testData/codegen/box/evaluate/serialization/annotationOnSecondParameterOnFakeOverride.kt
 compiler/testData/codegen/box/evaluate/stringConcatenationWithObject.kt
 compiler/testData/codegen/box/evaluate/thisPlusString.kt
 compiler/testData/codegen/box/evaluate/thisPlusStringWithObject.kt
@@ -2225,6 +2266,8 @@ compiler/testData/codegen/box/inlineArgsInPlace/kt49407.kt
 compiler/testData/codegen/box/inlineArgsInPlace/mapSet.kt
 compiler/testData/codegen/box/inlineArgsInPlace/mutableCollectionPlusAssign.kt
 compiler/testData/codegen/box/inlineClasses/UIntSafeAsInt.kt
+compiler/testData/codegen/box/inlineClasses/annotatedMemberExtensionProperty.kt
+compiler/testData/codegen/box/inlineClasses/annotatedMemberExtensionPropertyGeneric.kt
 compiler/testData/codegen/box/inlineClasses/anonymousObjectAsDefaultParam.kt
 compiler/testData/codegen/box/inlineClasses/anonymousObjectAsDefaultParamFull.kt
 compiler/testData/codegen/box/inlineClasses/anonymousObjectAsDefaultParamSingleFile.kt
@@ -2996,6 +3039,7 @@ compiler/testData/codegen/box/innerClass/qualifiedThis.kt
 compiler/testData/codegen/box/innerClass/secondaryConstructor.kt
 compiler/testData/codegen/box/innerClass/simple.kt
 compiler/testData/codegen/box/innerClass/superOuter.kt
+compiler/testData/codegen/box/innerNested/considerPropertyInitValueFromNestedClass.kt
 compiler/testData/codegen/box/innerNested/createNestedClass.kt
 compiler/testData/codegen/box/innerNested/createdNestedInOuterMember.kt
 compiler/testData/codegen/box/innerNested/extenderNestedClass.kt
@@ -3324,6 +3368,7 @@ compiler/testData/codegen/box/objects/initializationOrderConsts.kt
 compiler/testData/codegen/box/objects/initializerBlockResetToDefault.kt
 compiler/testData/codegen/box/objects/innerClassInsideAnonymousObject.kt
 compiler/testData/codegen/box/objects/interfaceCompanion.kt
+compiler/testData/codegen/box/objects/interfaceCompanionObjectReference.kt
 compiler/testData/codegen/box/objects/kt11117.kt
 compiler/testData/codegen/box/objects/kt1186.kt
 compiler/testData/codegen/box/objects/kt1600.kt
@@ -3438,6 +3483,7 @@ compiler/testData/codegen/box/platformTypes/primitives/toString.kt
 compiler/testData/codegen/box/platformTypes/primitives/unaryMinus.kt
 compiler/testData/codegen/box/platformTypes/primitives/unaryPlus.kt
 compiler/testData/codegen/box/primitiveTypes/booleanHashCode.kt
+compiler/testData/codegen/box/primitiveTypes/charToByte.kt
 compiler/testData/codegen/box/primitiveTypes/comparisonWithNullCallsFun.kt
 compiler/testData/codegen/box/primitiveTypes/conversions.kt
 compiler/testData/codegen/box/primitiveTypes/ea35963.kt
@@ -3637,6 +3683,7 @@ compiler/testData/codegen/box/properties/primitiveOverrideDelegateAccessor.kt
 compiler/testData/codegen/box/properties/privateAccessorOfOverriddenProperty.kt
 compiler/testData/codegen/box/properties/privatePropertyInConstructor.kt
 compiler/testData/codegen/box/properties/privatePropertyWithoutBackingField.kt
+compiler/testData/codegen/box/properties/twoAnnotatedExtensionPropertiesWithoutBackingFields.kt
 compiler/testData/codegen/box/properties/typeInferredFromGetter.kt
 compiler/testData/codegen/box/propertyAccess/privateClassesWithPrivateMembers.kt
 compiler/testData/codegen/box/propertyCallableReference/dynamicReceiver.kt
@@ -4442,6 +4489,7 @@ compiler/testData/codegen/box/reflection/classLiterals/lambdaClass.kt
 compiler/testData/codegen/box/reflection/classLiterals/simpleClassLiteral.kt
 compiler/testData/codegen/box/reflection/classes/localClassSimpleName.kt
 compiler/testData/codegen/box/reflection/classes/multiplatformKClassCreation.kt
+compiler/testData/codegen/box/reflection/classes/qualifiedName.kt
 compiler/testData/codegen/box/reflection/classes/qualifiedNameOfStandardClasses.kt
 compiler/testData/codegen/box/reflection/classes/qualifiedNameWithDollars.kt
 compiler/testData/codegen/box/reflection/constructors/constructorName.kt
@@ -4896,6 +4944,7 @@ compiler/testData/codegen/box/typealias/typeAliasConstructorInSuperCall.kt
 compiler/testData/codegen/box/typealias/typeAliasFunction.kt
 compiler/testData/codegen/box/typealias/typeAliasInAnonymousObjectType.kt
 compiler/testData/codegen/box/typealias/typeAliasObject.kt
+compiler/testData/codegen/box/typealias/typeAliasOnTypeAlias.kt
 compiler/testData/codegen/box/typealias/typeAliasSecondaryConstructor.kt
 compiler/testData/codegen/box/typealias/typeAliasUsedAcrossModules.kt
 compiler/testData/codegen/box/unaryOp/callWithCommonType.kt
@@ -4943,6 +4992,7 @@ compiler/testData/codegen/box/unsignedTypes/unsignedLongToString.kt
 compiler/testData/codegen/box/unsignedTypes/unsignedRangeIterator.kt
 compiler/testData/codegen/box/unsignedTypes/unsignedToSignedConversion.kt
 compiler/testData/codegen/box/unsignedTypes/unsignedTypePrefixIncrementDecrementBoxing.kt
+compiler/testData/codegen/box/unsignedTypes/varargsOfUnsignedTypes.kt
 compiler/testData/codegen/box/vararg/emptyVarArg.kt
 compiler/testData/codegen/box/vararg/evaluationOrder.kt
 compiler/testData/codegen/box/vararg/kt10926.kt

@@ -53,6 +53,9 @@ class Ast(val file: String, val text: String, parser: DirectParser) : SyntaxSink
     var size = 0
         private set
 
+    /** The annotation entries of the whole file. */
+    val annotations = ArrayList<Int>(0)
+
     init {
         try {
             parser.parse(text, this)
@@ -72,6 +75,7 @@ class Ast(val file: String, val text: String, parser: DirectParser) : SyntaxSink
 
     private fun add(kind: Short, start: Int, end: Int): Int {
         val i = size++
+        if (kind.toInt() == ANNOTATION_ENTRY) annotations.add(i)
         kinds[i] = kind
         starts[i] = start
         ends[i] = end

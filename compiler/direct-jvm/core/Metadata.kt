@@ -192,11 +192,13 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
 
     private fun Level.valueParam(p: Param): ProtoBuf.ValueParameter.Builder {
         val result = ProtoBuf.ValueParameter.newBuilder()
-        val flags = Flags.getValueParameterFlags(false, p.default, p.crossinline, p.noinline)
+        val flags = Flags.getValueParameterFlags(p.notes.isNotEmpty(), p.default, p.crossinline, p.noinline)
         if (flags != result.flags) result.flags = flags
         result.name = id(p.name)
         result.setType(type(p.type))
         p.vararg?.let { result.setVarargElementType(type(it)) }
+        p.constant?.let { result.setAnnotationParameterDefaultValue(value(it)) }
+        for (n in p.notes) result.addAnnotation(annotation(n))
         return result
     }
 
@@ -234,11 +236,12 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
 
     private fun Level.constructor(f: FunctionSymbol, desc: String): ProtoBuf.Constructor.Builder {
         val result = ProtoBuf.Constructor.newBuilder()
-        val flags = Flags.getConstructorFlags(false, visibility(f.visibility), !f.primary, true, ProtoBuf.ReturnValueStatus.UNSPECIFIED)
+        val flags = Flags.getConstructorFlags(f.notes.isNotEmpty(), visibility(f.visibility), !f.primary, true, ProtoBuf.ReturnValueStatus.UNSPECIFIED)
         if (flags != result.flags) result.flags = flags
         val local = inner(emptyList())
         for (p in f.params) result.addValueParameter(local.valueParam(p))
-        result.setExtension(JvmProtoBuf.constructorSignature, if (f.owner!!.value) method("constructor-impl", desc) else method("<init>", if (f.isHiddenConstructor && f.owner!!.modality != Modality.SEALED) desc.substringBefore(')') + "Lkotlin/jvm/internal/DefaultConstructorMarker;)V" else desc))
+        if (f.owner!!.kind != ClassKind.ANNOTATION) result.setExtension(JvmProtoBuf.constructorSignature, if (f.owner!!.value) method("constructor-impl", desc) else method("<init>", if (f.isHiddenConstructor && f.owner!!.modality != Modality.SEALED) desc.substringBefore(')') + "Lkotlin/jvm/internal/DefaultConstructorMarker;)V" else desc))
+        for (n in f.notes) result.addAnnotation(annotation(n))
         return result
     }
 
@@ -249,19 +252,20 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         val localDelegate = p in gen.localDelegates()
         val shown = visibility(if (localDelegate) Visibility.LOCAL else p.visibility)
         val modality = modality(p.modality)
-        fun accessor(custom: Boolean, v: Visibility) = Flags.getAccessorFlags(false, visibility(v), modality, custom || v != p.visibility, false, false)
-        val annotated = notes.isNotEmpty() || p.jvmField
+        fun accessor(custom: Boolean, v: Visibility, own: List<Note>) = Flags.getAccessorFlags(own.isNotEmpty(), visibility(v), modality, custom || v != p.visibility, false, false)
+        val held = p.fieldNotes + p.delegateField?.fieldNotes.orEmpty()
+        val annotated = notes.isNotEmpty() || p.jvmField || held.isNotEmpty()
         val plain = Flags.getAccessorFlags(annotated, shown, modality, false, false, false)
         val isLocal = p.visibility == Visibility.LOCAL
-        val getter = if (localDelegate) plain else accessor(!isLocal && (p.customGetter || p.delegated) && p !in gen.fromDelegates, p.visibility)
+        val getter = if (localDelegate) plain else accessor(!isLocal && (p.customGetter || p.delegated) && p !in gen.fromDelegates, p.visibility, p.getterNotes)
         if (getter != plain) result.getterFlags = getter
         if (p.isVar) {
             val body = p.setterFrame?.takeIf { p.setterNode >= 0 }
-            val setter = if (localDelegate) plain else accessor(!isLocal && (body != null || p.delegated), p.setterVisibility)
+            val setter = if (localDelegate) plain else accessor(!isLocal && (body != null || p.delegated || p.setterParamNotes.isNotEmpty()), p.setterVisibility, p.setterNotes)
             if (setter != plain) result.setterFlags = setter
             if (Flags.IS_NOT_DEFAULT.get(setter)) {
                 val name = body?.params?.lastOrNull()?.name ?: if (p.delegated) "<set-?>" else "value"
-                result.setSetterValueParameter(local.inner(emptyList()).valueParam(Param(name, p.type)))
+                result.setSetterValueParameter(local.inner(emptyList()).valueParam(Param(name, p.type).also { it.notes = p.setterParamNotes }))
             }
         }
         val constant = p.isConst || !p.isVar && (isPrimitive(descOf(p.type)) || p.type == Builtins.string || p.type.classType.let { it != null && !it.nullable && it.symbol.id in unsignedIntegers }) && p.initial?.let { known(it) } == true
@@ -277,6 +281,10 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         if (!isLocal) signature(p)?.let { result.setExtension(JvmProtoBuf.propertySignature, it) }
         for (n in notes) result.addAnnotation(annotation(n))
         if (p.jvmField) result.addBackingFieldAnnotation(annotation(jvmField))
+        for (n in p.getterNotes) result.addGetterAnnotation(annotation(n))
+        for (n in p.setterNotes) result.addSetterAnnotation(annotation(n))
+        for (n in p.fieldNotes) result.addBackingFieldAnnotation(annotation(n))
+        for (n in p.delegateField?.fieldNotes.orEmpty()) result.addDelegateFieldAnnotation(annotation(n))
         return result
     }
 
@@ -313,6 +321,17 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
             is String -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.STRING; result.stringValue = id(v) }
             is Note -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.ANNOTATION; result.setAnnotation(annotation(v)) }
             is List<*> -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.ARRAY; for (e in v) result.addArrayElement(value(e!!)) }
+            is EntryValue -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.ENUM; result.classId = classId(v.enum); result.enumValueId = id(v.name) }
+            is ClassValue -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.CLASS; result.classId = classId(v.type.symbol) }
+            is UnsignedValue -> return value(v.number).also { it.flags = Flags.IS_UNSIGNED.toFlags(true) }
+            is Float -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.FLOAT; result.floatValue = v }
+            is Double -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.DOUBLE; result.doubleValue = v }
+            is Boolean -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.BOOLEAN; result.intValue = if (v) 1 else 0 }
+            is Char -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.CHAR; result.intValue = v.code.toLong() }
+            is Byte -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.BYTE; result.intValue = v.toLong() }
+            is Short -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.SHORT; result.intValue = v.toLong() }
+            is Int -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.INT; result.intValue = v.toLong() }
+            is Long -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.LONG; result.intValue = v }
             else -> decline("annotation value")
         }
         return result
@@ -343,7 +362,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         val closed = nameless || c.kind == ClassKind.ENUM
         val hidden = nameless || generateSequence(c.outer) { it.outer }.any { it.kind == ClassKind.ENUM_ENTRY }
         val flags = Flags.getClassFlags(
-            c.value, visibility(if (hidden) Visibility.LOCAL else c.visibility), modality(if (closed) Modality.FINAL else c.modality), kind,
+            c.value || c.notes.isNotEmpty(), visibility(if (hidden) Visibility.LOCAL else c.visibility), modality(if (closed) Modality.FINAL else c.modality), kind,
             c.inner, c.data, false, false, c.value, c.declaredFun, c.kind == ClassKind.ENUM,
         )
         if (flags != result.flags) result.flags = flags
@@ -363,7 +382,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         members.addAll(gen.fromDelegates.filterIsInstance<PropertySymbol>().sortedBy { it.name })
         for (m in members) when (m) {
             is FunctionSymbol -> result.addFunction(level.function(m, m.binaryName(), m.desc()))
-            is PropertySymbol -> if (m.enumEntry != null) result.addEnumEntry(ProtoBuf.EnumEntry.newBuilder().setName(id(m.name))) else result.addProperty(level.property(m))
+            is PropertySymbol -> if (m.enumEntry != null) result.addEnumEntry(ProtoBuf.EnumEntry.newBuilder().setName(id(m.name)).also { e -> for (n in m.notes) e.addAnnotation(annotation(n)) }) else result.addProperty(level.property(m))
         }
         for (n in c.nestedList) result.addNestedClassName(id(n.name))
         if (c.modality == Modality.SEALED) for (s in c.sealedInheritors.orEmpty()) result.addSealedSubclassFqName(classId(s))
@@ -375,7 +394,8 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
             if (c.properties(c.underlyingName!!).first { it.param != null }.visibility.let { it != Visibility.PUBLIC }) result.setInlineClassUnderlyingType(level.type(c.underlying!!))
             result.addAnnotation(annotation(jvmInline))
         }
-        if (c.isInterface) result.setExtension(JvmProtoBuf.jvmClassFlags, JvmFlags.getClassFlags(true, true))
+        for (n in c.notes) result.addAnnotation(annotation(n))
+        if (c.kind == ClassKind.INTERFACE) result.setExtension(JvmProtoBuf.jvmClassFlags, JvmFlags.getClassFlags(true, true))
         requirements.serialize()?.let { result.versionRequirementTable = it }
         return result.build()
     }
@@ -436,9 +456,6 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
 
 internal val jvmInline = Note("kotlin/jvm/JvmInline", true, emptyList())
 private val jvmField = Note("kotlin/jvm/JvmField", false, emptyList())
-
-/** An annotation with the values the compiler knows. */
-class Note(val id: String, val visible: Boolean, val args: List<Pair<String, Any>>)
 
 /** The file that lists the facades of each package, by which other modules find top-level declarations. */
 internal fun moduleFile(facades: Collection<String>): ByteArray {

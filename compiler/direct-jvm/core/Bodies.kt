@@ -282,8 +282,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun checkLocalModifiers(n: Int) {
         ast.each(ast.child(n, MODIFIER_LIST)) {
-            if (ast.kind(it) == ANNOTATION_ENTRY) module.checkAnnotation(ast, it) else if (ast.kind(it) != KW_LATEINIT) decline("local modifier")
+            if (ast.kind(it) != ANNOTATION_ENTRY && ast.kind(it) != KW_LATEINIT) decline("local modifier")
         }
+        module.bodies.checkVariable(file, n, scope)
     }
 
     private fun localProperty(n: Int): Expr {
@@ -1288,7 +1289,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         LAMBDA_EXPRESSION -> Deferred(n, Builtins.nothing)
         LABELED_EXPRESSION -> labeled(n, expected, dependent, statement)
         ANNOTATED_EXPRESSION -> {
-            ast.each(n) { if (ast.kind(it) == ANNOTATION_ENTRY) module.checkAnnotation(ast, it) }
+            module.bodies.checkExpression(file, n, scope)
             resolve(ast.last(n), expected, dependent, statement)
         }
         OBJECT_LITERAL -> objectLiteral(n)
@@ -1815,6 +1816,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (reach() > 0) { copied(fn); fn.params.forEach { copied(it.type) } }
         if (fn.isConstructor && !a.candidate.viaSuper) {
             if (fn.owner!!.kind == ClassKind.ENUM) decline("enum constructor call")
+            if (fn.owner!!.kind == ClassKind.ANNOTATION && fn.origin == Origin.JAVA) decline("instance of a Java annotation")
             if (fn.visibility == Visibility.PROTECTED && enclosing().none { inside(it, fn.owner!!) }) decline("protected constructor call")
         }
         (a.candidate.dispatch as? GetLocal)?.local?.let { l -> if (l.inlineable && l.param?.crossinline == false && !inlineUpTo(l.owner as Frame)) decline("inline parameter used in a lambda that is not inlined") }

@@ -364,7 +364,29 @@ class JavaClass(id: String, private val file: ClassFile, private val library: Li
     private fun hasAncestor(id: String): Boolean = ancestry.keys.any { it.id == id }
 
     override val constructors: List<FunctionSymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        if (isInterface || kind == ClassKind.ENUM) emptyList() else methodsByName["<init>"].orEmpty().map { method(it) }
+        if (kind == ClassKind.ANNOTATION) listOf(annotation()) else if (isInterface || kind == ClassKind.ENUM) emptyList() else methodsByName["<init>"].orEmpty().map { method(it) }
+    }
+
+    /** What a use of the annotation class gives values for: `value` first and by position, the others by name. */
+    private fun annotation(): FunctionSymbol {
+        fun plain(t: Type): Type {
+            val c = (if (t is FlexType) t.lower else t) as ClassType
+            return when (c.symbol.id) {
+                "kotlin/Array" -> Builtins.array(plain(c.args[0].type))
+                "java/lang/Class" -> ClassType(library.classOrNull("kotlin/reflect/KClass")!!, c.args, false)
+                else -> c.with(false)
+            }
+        }
+        val f = FunctionSymbol("<init>")
+        f.owner = this
+        f.origin = Origin.JAVA
+        f.isConstructor = true
+        f.result = self
+        f.params = file.methods.filter { it.access and Opcodes.ACC_ABSTRACT != 0 }.sortedBy { it.name != "value" }.map { m ->
+            val type = plain(Reader(m.signature ?: m.desc, params).let { it.params(); it.methodParams(); it.type() })
+            Param(m.name, type, m.hasDefault, vararg = if (m.name == "value" && m.desc.startsWith("()[")) elementOf(type) else null)
+        }
+        return f
     }
 
     override fun functions(name: String): List<FunctionSymbol> = load(name).filter { !it.isStatic }

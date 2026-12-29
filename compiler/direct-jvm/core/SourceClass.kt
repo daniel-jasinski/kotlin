@@ -43,10 +43,9 @@ class SourceClass(
         ast.each(modifiers) {
             when (ast.kind(it)) {
                 KW_INLINE -> decline("inline class")
-                KW_ANNOTATION -> decline("annotation class")
                 KW_EXPECT, KW_ACTUAL -> decline("expect or actual")
                 KW_EXTERNAL -> decline("external")
-                ANNOTATION_ENTRY -> module.checkAnnotation(ast, it)
+                ANNOTATION_ENTRY -> Unit
                 ANNOTATION -> decline("annotation list")
                 CONTEXT_PARAMETER_LIST, CONTEXT_RECEIVER_LIST -> decline("context parameters")
             }
@@ -72,6 +71,11 @@ class SourceClass(
     var superCall: New? = null
     var staticFrame: Frame? = null
     var localName: String? = null
+
+    var notes: List<Note> = emptyList()
+
+    /** What an annotation class tells Java about itself. */
+    var javaNotes: List<Note> = emptyList()
 
     /** The fields behind `by` supertypes. */
     val delegates = ArrayList<Pair<ClassType, PropertySymbol>>()
@@ -103,6 +107,7 @@ class SourceClass(
         when (kind) {
             ClassKind.ENUM_ENTRY -> list.add(outer!!.self)
             ClassKind.ENUM -> list.add(ClassType(module.library.classOrNull("kotlin/Enum")!!, listOf(Arg(Variance.INV, self)), false))
+            ClassKind.ANNOTATION -> list.add(module.library.classOrNull("kotlin/Annotation")!!.plain(false))
             else -> Unit
         }
         for (entry in superEntries) {
@@ -177,7 +182,7 @@ class SourceClass(
     val primaryParams: List<Int> = ast.children(ast.child(primaryNode, VALUE_PARAMETER_LIST), VALUE_PARAMETER)
 
     override val constructors: List<FunctionSymbol> by lazy(LazyThreadSafetyMode.NONE) {
-        if (isInterface) return@lazy emptyList()
+        if (kind == ClassKind.INTERFACE) return@lazy emptyList()
         val result = ArrayList<FunctionSymbol>()
         val secondary = ast.children(body, SECONDARY_CONSTRUCTOR)
         if (primaryNode >= 0 || secondary.isEmpty()) result.add(constructor(primaryNode, primaryParams, true))
@@ -197,11 +202,9 @@ class SourceClass(
         f.jvmOwner = jvmName
         f.result = self
         f.scope = header
-        if (n >= 0 && module.annotations(ast, n).isNotEmpty()) decline("constructor annotation")
         if (n >= 0 && (kind == ClassKind.ENUM && (ast.modifier(n, KW_PUBLIC) || ast.modifier(n, KW_INTERNAL) || ast.modifier(n, KW_PROTECTED)) ||
                 modality == Modality.SEALED && (ast.modifier(n, KW_PUBLIC) || ast.modifier(n, KW_INTERNAL)))) decline("constructor visibility")
-        val probe = module.constructorParams(file, nodes, header)
-        f.params = probe
+        f.params = module.constructorParams(file, nodes, if (kind == ClassKind.ENUM) header else ClassScope(this, header, static = true))
         f.visibility = when {
             kind == ClassKind.ENUM || kind == ClassKind.OBJECT -> Visibility.PRIVATE
             n >= 0 && (ast.modifier(n, KW_PRIVATE) || ast.modifier(n, KW_PROTECTED) || ast.modifier(n, KW_INTERNAL) || ast.modifier(n, KW_PUBLIC)) -> module.visibility(ast, n)
@@ -237,12 +240,12 @@ class SourceClass(
             if (p.isOverride && !ast.modifier(n, KW_PUBLIC) && p.visibility == Visibility.PUBLIC)
                 supertypes.firstNotNullOfOrNull { it.symbol.allProperties(p.name).firstOrNull() }?.let { p.visibility = it.symbol.visibility }
             p.setterVisibility = p.visibility
-            p.hasField = true
+            p.hasField = kind != ClassKind.ANNOTATION
             p.scope = inside
             val notes = module.annotations(ast, n)
             module.annotate(p, ast, n)
             if ("JvmStatic" in notes || "JvmName" in notes) decline("JVM annotation")
-            module.names(p, jvmName)
+            if (kind == ClassKind.ANNOTATION) { p.jvmOwner = jvmName; p.getter = Accessor(p.name, annotationDesc(p.type)) } else module.names(p, jvmName)
             add(p)
         }
         val entries = ast.children(body, ENUM_ENTRY)
@@ -358,7 +361,6 @@ class SourceClass(
         if (kind != ClassKind.ENUM) return@lazy emptyList()
         ast.children(body, ENUM_ENTRY).map { n ->
             val entry = ast.name(n)
-            if (ast.has(ast.child(n, MODIFIER_LIST), ANNOTATION_ENTRY)) decline("enum entry annotation")
             if (ast.has(n, CLASS_BODY)) entryClasses[entry] = SourceClass("$id.$entry", file, n, this, staticInside, "$jvmName\$$entry")
             PropertySymbol(entry).also {
                 it.owner = this
@@ -385,12 +387,12 @@ internal fun Module.constructorParams(file: SourceFile, nodes: List<Int>, scope:
     val ast = file.ast
     val params = nodes.map { n ->
         val type = typeOf(file, ast.child(n, TYPE_REFERENCE), scope)
-        annotations(ast, n)
         val vararg = ast.modifier(n, KW_VARARG)
         Param(ast.name(n), if (vararg) arrayOf(type) else type, ast.has(n, EQ), if (vararg) type else null).also { it.node = n }
     }
     if (params.mapTo(HashSet()) { it.name }.size != params.size) decline("redeclaration")
     if (params.count { it.vararg != null } > 1) decline("several varargs")
+    if (params.any { p -> p.vararg?.classType?.symbol.let { it != null && it.value && it.id !in unsignedIntegers } }) decline("vararg of a value class")
     return params
 }
 

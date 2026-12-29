@@ -254,6 +254,13 @@ internal fun getterDesc(p: PropertySymbol): String {
     return "(" + (if (self) selfDesc(p.owner!!) else "") + (p.receiver?.let { descOf(it) } ?: "") + ")" + if (isPrimitive(r) && boxedResult(p)) "L${boxOf(r)};" else r
 }
 
+/** An annotation class has members of the Java types that annotations hold. Null stands for the usual descriptor. */
+internal fun annotationDesc(t: Type): String? {
+    val c = (t as ClassType).symbol
+    if (c.id == "kotlin/reflect/KClass") return "()Ljava/lang/Class;"
+    return if (c.id == "kotlin/Array" && t.args[0].type.classType?.symbol?.id == "kotlin/reflect/KClass") "()[Ljava/lang/Class;" else null
+}
+
 /** The method that carries the annotations of a property. */
 internal fun annotationsName(p: PropertySymbol) = (p.getter?.name ?: org.jetbrains.kotlin.load.java.JvmAbi.getterName(p.name)) + "\$annotations"
 internal fun annotationsDesc(p: PropertySymbol) = "(" + (p.receiver?.let { descOf(it) } ?: "") + ")V"

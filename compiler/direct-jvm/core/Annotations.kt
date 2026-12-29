@@ -1,0 +1,362 @@
+package org.jetbrains.kotlin.direct
+
+import java.lang.annotation.ElementType
+
+/** An annotation with the values the compiler knows. */
+class Note(val id: String, val visible: Boolean, val args: List<Pair<String, Any>>, val symbol: ClassSymbol? = null)
+
+/** The values of annotation arguments, beside numbers, strings, [Note]s and lists of values. */
+class EntryValue(val enum: ClassSymbol, val name: String)
+class ClassValue(val type: ClassType)
+class UnsignedValue(val number: Number)
+
+/** What the declaration of an annotation class says about its use. */
+class AnnotationRules(val targets: Set<String>, val retention: String)
+
+private val defaultTargets = setOf("CLASS", "PROPERTY", "FIELD", "LOCAL_VARIABLE", "VALUE_PARAMETER", "CONSTRUCTOR", "FUNCTION", "PROPERTY_GETTER", "PROPERTY_SETTER")
+
+/** Annotations the compiler gives a meaning to, or that say nothing about the output. Their arguments are checked by name. */
+private val known = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated", "ExperimentalStdlibApi", "JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline")
+
+/** Those of an annotation class that say how to use it. */
+private val meta = setOf("kotlin/annotation/Target", "kotlin/annotation/Retention", "kotlin/annotation/MustBeDocumented")
+
+/** Reads the rules of a compiled annotation class. */
+internal fun Library.annotationRules(c: ClassSymbol): AnnotationRules = rules.getOrPut(c.jvmName) {
+    val file = path.read(c.jvmName + ".class")?.let { ClassFile(it) } ?: decline("annotation class without a class file")
+    fun find(id: String) = file.annotations.find { it.desc == "L$id;" }
+    for (marker in listOf("kotlin/RequiresOptIn", "kotlin/DslMarker", "kotlin/OptionalExpectation")) if (find(marker) != null && c.name !in known) decline("annotation with a meaning")
+    val retention = find("java/lang/annotation/Retention")?.values?.get("value") as String? ?: "RUNTIME"
+    val own = find(if (c.origin == Origin.JAVA) "java/lang/annotation/Target" else "kotlin/annotation/Target")?.values?.values?.singleOrNull() as List<*>?
+    if (own == null) return@getOrPut AnnotationRules(defaultTargets, retention)
+    if (c.origin != Origin.JAVA) return@getOrPut AnnotationRules(own.mapTo(HashSet()) { it as String }, retention)
+    if ("TYPE_USE" in own) decline("annotation of types")
+    AnnotationRules(own.flatMapTo(HashSet()) {
+        when (it) {
+            "TYPE" -> listOf("CLASS", "FILE")
+            "ANNOTATION_TYPE" -> listOf("ANNOTATION_CLASS")
+            "METHOD" -> listOf("FUNCTION", "PROPERTY_GETTER", "PROPERTY_SETTER")
+            "PARAMETER" -> listOf("VALUE_PARAMETER")
+            "FIELD", "LOCAL_VARIABLE", "CONSTRUCTOR", "TYPE_PARAMETER" -> listOf(it as String)
+            else -> emptyList()
+        }
+    }, retention)
+}
+
+/** Resolves the annotations in the source, checks where they stand and hands them to what carries them. */
+internal class Annotations(private val module: Module, private val resolver: (SourceFile, Int, Scope, Frame) -> BodyResolver) {
+    private class Applied(val symbol: ClassSymbol, val rules: AnnotationRules, val note: Note?, val site: String?) {
+        fun fits(target: String) = target in rules.targets
+    }
+
+    private val done = HashMap<Ast, HashSet<Int>>()
+    private val rules = HashMap<SourceClass, AnnotationRules>()
+
+    // ---- declarations ----
+
+    fun function(f: FunctionSymbol) {
+        val file = f.file!!
+        val scope = f.scope!!
+        if (f.node >= 0) f.notes = plain(file, f.node, scope, if (f.isConstructor) "CONSTRUCTOR" else "FUNCTION")
+        if (!f.isConstructor || !f.primary) for (p in f.params) p.notes = plain(file, p.node, scope, "VALUE_PARAMETER")
+    }
+
+    /** A local function becomes a method that K2 annotates as well, which is left to it. */
+    fun local(f: FunctionSymbol) {
+        for (n in listOf(f.node) + f.params.map { it.node }) if (applied(f.file!!, n, f.scope!!).any { it.note != null }) decline("annotation of a local function")
+    }
+
+    fun variable(file: SourceFile, n: Int, scope: Scope) { plain(file, n, scope, "LOCAL_VARIABLE") }
+
+    fun expression(file: SourceFile, n: Int, scope: Scope) {
+        val all = ArrayList<Applied>()
+        file.ast.each(n) { if (file.ast.kind(it) == ANNOTATION_ENTRY) all.add(apply(file, it, scope)) }
+        distinct(all)
+        if (all.any { it.site != null || !it.fits("EXPRESSION") }) decline("annotation of an expression")
+    }
+
+    fun alias(a: AliasSymbol) { if (plain(a.file!!, a.node, a.file!!.scope, "TYPEALIAS").isNotEmpty()) decline("annotation of an alias") }
+
+    fun constructor(c: SourceClass, f: FunctionSymbol) {
+        if (f.node >= 0) {
+            if (module.annotations(c.file.ast, f.node).keys.any { it.startsWith("Jvm") }) decline("JVM annotation of a constructor")
+            f.notes = plain(c.file, f.node, c.staticInside, "CONSTRUCTOR")
+        }
+        if (!f.primary) for (p in f.params) p.notes = plain(c.file, p.node, c.staticInside, "VALUE_PARAMETER")
+        else for (p in f.params) if (c.allDeclaredProperties.none { it.param === p }) p.notes = plain(c.file, p.node, c.staticInside, "VALUE_PARAMETER", "param")
+    }
+
+    fun entry(e: PropertySymbol, c: SourceClass) {
+        val all = applied(e.file!!, e.node, c.staticInside)
+        if (all.any { it.site != null || !it.fits("PROPERTY") && !it.fits("FIELD") }) decline("annotation target")
+        e.notes = notes(all)
+    }
+
+    fun header(c: SourceClass) {
+        val all = applied(c.file, c.node, c.outside)
+        for (a in all) if (a.site != null || !a.fits("CLASS") && !(c.kind == ClassKind.ANNOTATION && a.fits("ANNOTATION_CLASS"))) decline("annotation target")
+        c.notes = notes(all)
+        if (c.kind == ClassKind.ANNOTATION) declared(c)
+    }
+
+    /** What an annotation class tells Java about itself. */
+    private fun declared(c: SourceClass) {
+        val rules = rules(c)
+        if (rules.retention != "SOURCE" && "EXPRESSION" in rules.targets) decline("retention of an annotation for expressions")
+        val java = ArrayList<Note>()
+        fun entry(kind: String, name: String) = EntryValue(module.library.classOrNull("java/lang/annotation/$kind")!!, name)
+        if (c.notes.any { it.id == "kotlin/annotation/MustBeDocumented" }) java.add(Note("java/lang/annotation/Documented", true, emptyList()))
+        java.add(Note("java/lang/annotation/Retention", true, listOf("value" to entry("RetentionPolicy", if (rules.retention == "BINARY") "CLASS" else rules.retention))))
+        if (c.notes.any { it.id == "kotlin/annotation/Target" }) {
+            val targets = rules.targets.mapNotNull {
+                when (it) {
+                    "CLASS" -> "TYPE"; "ANNOTATION_CLASS" -> "ANNOTATION_TYPE"; "FUNCTION", "PROPERTY_GETTER", "PROPERTY_SETTER" -> "METHOD"; "VALUE_PARAMETER" -> "PARAMETER"; "TYPE" -> "TYPE_USE"
+                    "CONSTRUCTOR", "LOCAL_VARIABLE", "FIELD", "TYPE_PARAMETER" -> it
+                    else -> null
+                }
+            }.distinct().sortedBy { ElementType.valueOf(it) }
+            java.add(Note("java/lang/annotation/Target", true, listOf("value" to targets.map { entry("ElementType", it) })))
+        }
+        c.javaNotes = java
+        for (p in c.primary!!.params) {
+            val value = c.file.ast.after(p.node, EQ).takeIf { it >= 0 } ?: continue
+            p.constant = value(c.file, value, p.type, c.staticInside)
+        }
+    }
+
+    fun property(p: PropertySymbol) {
+        val file = p.file!!
+        val ast = file.ast
+        val owner = p.owner as SourceClass?
+        val param = p.param
+        val scope = if (param != null) owner!!.staticInside else p.scope!!
+        val carried = HashMap<String, ArrayList<Applied>>()
+        fun add(to: String, a: Applied) { carried.getOrPut(to) { ArrayList(1) }.add(a) }
+        val field = p.hasField && owner?.kind != ClassKind.ANNOTATION
+        for (a in applied(file, p.node, scope)) when (a.site) {
+            null -> {
+                val onParam = param != null && a.fits("VALUE_PARAMETER")
+                if (onParam) add("param", a)
+                if (a.fits("PROPERTY")) add("property", a)
+                else if (a.fits("FIELD") && field) add("field", a)
+                else if (!onParam) decline("annotation target")
+            }
+            "param" -> if (param != null && a.fits("VALUE_PARAMETER")) add("param", a) else decline("annotation target")
+            "property" -> if (a.fits("PROPERTY")) add("property", a) else decline("annotation target")
+            "field" -> if (a.fits("FIELD") && field) add("field", a) else decline("annotation target")
+            "delegate" -> if (a.fits("FIELD") && p.delegated) add("delegate", a) else decline("annotation target")
+            "get" -> if (a.fits("PROPERTY_GETTER") && (p.getter != null || a.note == null)) add("get", a) else decline("annotation target")
+            "set" -> if (a.fits("PROPERTY_SETTER") && p.isVar && (p.setter != null || a.note == null)) add("set", a) else decline("annotation target")
+            "setparam" -> if (a.fits("VALUE_PARAMETER") && p.isVar && (p.setter != null || a.note == null)) add("setparam", a) else decline("annotation target")
+            else -> decline("annotation target ${a.site}")
+        }
+        fun accessor(n: Int, to: String, target: String) {
+            if (n < 0) return
+            for (a in applied(file, n, scope)) {
+                if (a.site != null || !a.fits(target) || a.note != null && (if (to == "get") p.getter else p.setter) == null) decline("annotation target")
+                add(to, a)
+            }
+        }
+        accessor(p.getterNode, "get", "PROPERTY_GETTER")
+        accessor(p.setterNode, "set", "PROPERTY_SETTER")
+        if (p.setterNode >= 0) for (n in ast.children(ast.child(p.setterNode, VALUE_PARAMETER_LIST), VALUE_PARAMETER)) accessor(n, "setparam", "VALUE_PARAMETER")
+        for (list in carried.values) distinct(list)
+        fun of(to: String) = notes(carried[to].orEmpty())
+        p.notes = of("property")
+        p.annotated = "property" in carried
+        p.fieldNotes = of("field").filter { it.id != "kotlin/jvm/JvmField" }
+        p.getterNotes = of("get")
+        p.setterNotes = of("set")
+        p.setterParamNotes = of("setparam")
+        p.delegateField?.fieldNotes = of("delegate")
+        param?.notes = of("param")
+    }
+
+    /** Refuses the annotations nothing above has looked at. */
+    fun rest(file: SourceFile) {
+        val seen = done[file.ast].orEmpty()
+        for (n in file.ast.annotations) {
+            if (n in seen) continue
+            val name = annotationName(file.ast, n)
+            if (name !in known) decline("annotation $name")
+            if ((module.classifier(name, file.scope) as? ClassSymbol)?.id.let { it != "kotlin/$name" && it != "kotlin/jvm/$name" } || module.allClasses().any { it.name == name }) decline("annotation name taken")
+        }
+    }
+
+    // ---- entries ----
+
+    private fun plain(file: SourceFile, n: Int, scope: Scope, target: String, site: String? = null): List<Note> {
+        val all = applied(file, n, scope)
+        for (a in all) if (a.site != null && a.site != site || !a.fits(target)) decline("annotation target")
+        return notes(all)
+    }
+
+    private fun notes(all: List<Applied>): List<Note> { distinct(all); return all.mapNotNull { it.note } }
+
+    private fun distinct(all: List<Applied>) { if (all.size > 1 && all.mapTo(HashSet()) { it.symbol }.size != all.size) decline("repeated annotation") }
+
+    private fun applied(file: SourceFile, n: Int, scope: Scope): List<Applied> {
+        val ast = file.ast
+        val list = ast.child(n, MODIFIER_LIST)
+        if (list < 0 || !ast.has(list, ANNOTATION_ENTRY)) return emptyList()
+        return ast.children(list, ANNOTATION_ENTRY).map { apply(file, it, scope) }
+    }
+
+    private fun apply(file: SourceFile, n: Int, scope: Scope): Applied {
+        val ast = file.ast
+        done.getOrPut(ast) { HashSet() }.add(n)
+        val site = ast.child(n, ANNOTATION_TARGET).let { if (it < 0) null else ast.raw(it).trim().removeSuffix(":").trim() }
+        val c = symbol(file, n, scope)
+        val rules = rules(c)
+        val name = annotationName(ast, n)
+        val note = if (name in known) {
+            if (c.id != "kotlin/$name" && c.id != "kotlin/jvm/$name") decline("annotation name taken")
+            module.checkAnnotation(ast, n)
+            module.note(ast, name, n)
+        } else {
+            allowed(c)
+            val args = arguments(file, n, c, scope)
+            if (rules.retention == "SOURCE") null else Note(c.id, rules.retention == "RUNTIME", args, c)
+        }
+        return Applied(c, rules, note, site)
+    }
+
+    private fun symbol(file: SourceFile, n: Int, scope: Scope): ClassSymbol {
+        val ast = file.ast
+        val type = module.typeOf(file, ast.child(ast.child(n, CONSTRUCTOR_CALLEE), TYPE_REFERENCE), scope)
+        if (type !is ClassType || type.nullable || type.args.isNotEmpty() || type.symbol.kind != ClassKind.ANNOTATION) decline("annotation class expected")
+        return type.symbol
+    }
+
+    private fun allowed(c: ClassSymbol) {
+        val pack = c.pack
+        if ((pack == "kotlin" || pack.startsWith("kotlin/")) && c.id !in meta && pack != "kotlin/test") decline("annotation ${c.name}")
+        if (pack.startsWith("java/lang") || pack == "org/jetbrains/annotations") decline("annotation ${c.name}")
+    }
+
+    private fun rules(c: ClassSymbol): AnnotationRules {
+        if (c !is SourceClass) return module.library.annotationRules(c)
+        return rules.getOrPut(c) {
+            val ast = c.file.ast
+            var targets = defaultTargets
+            var retention = "RUNTIME"
+            for (n in ast.children(ast.child(c.node, MODIFIER_LIST), ANNOTATION_ENTRY)) {
+                val s = symbol(c.file, n, c.outside)
+                if (s.id !in meta) continue
+                val value = arguments(c.file, n, s, c.outside).singleOrNull()?.second
+                if (s.name == "Target") targets = (value as List<*>).mapTo(LinkedHashSet()) { (it as EntryValue).name }
+                if (s.name == "Retention" && value != null) retention = (value as EntryValue).name
+            }
+            AnnotationRules(targets, retention)
+        }
+    }
+
+    // ---- arguments ----
+
+    private fun arguments(file: SourceFile, n: Int, c: ClassSymbol, scope: Scope): List<Pair<String, Any>> {
+        val ast = file.ast
+        val params = c.constructors.single().params
+        val given = LinkedHashMap<Param, Any>()
+        var named = false
+        var at = 0
+        for (a in ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT)) {
+            val name = ast.child(a, VALUE_ARGUMENT_NAME)
+            val e = ast.last(a)
+            val spread = ast.has(a, MUL)
+            if (name >= 0) {
+                val wanted = ast.name(ast.last(name))
+                // Positions still count as long as every name stands at its own.
+                if (!named && params.getOrNull(at)?.let { it.name == wanted && it.vararg == null } == true) at++ else named = true
+                val p = params.find { it.name == wanted } ?: decline("unknown annotation argument")
+                if (spread || given.put(p, value(file, e, p.type, scope)) != null) decline("annotation argument")
+                continue
+            }
+            if (named) decline("annotation argument after a named one")
+            val p = params.getOrNull(at) ?: decline("too many annotation arguments")
+            if (p.vararg == null) {
+                if (spread || c.origin == Origin.JAVA && p.name != "value") decline("annotation argument")
+                given[p] = value(file, e, p.type, scope)
+                at++
+                continue
+            }
+            val v = value(file, e, if (spread) p.type else p.vararg, scope)
+            given[p] = (given[p] as List<*>?).orEmpty() + if (spread) v as List<*> else listOf(v)
+        }
+        for (p in params) if (p !in given) {
+            if (p.vararg != null && !p.default) given[p] = emptyList<Any>()
+            else if (!p.default) decline("missing annotation argument")
+        }
+        return given.map { (p, v) -> p.name to v }
+    }
+
+    private fun value(file: SourceFile, n: Int, type: Type, scope: Scope): Any {
+        val ast = file.ast
+        val c = type.classType?.takeIf { !it.nullable }?.symbol ?: decline("annotation argument type")
+        val element = elementOf(type as ClassType)
+        if (ast.kind(n) == COLLECTION_LITERAL_EXPRESSION) {
+            if (element == null) decline("annotation argument")
+            val items = ArrayList<Any>()
+            ast.each(n) { items.add(value(file, it, element, scope)) }
+            return items
+        }
+        if (element != null) return items(file, n, type, element, scope)
+        if (c.kind == ClassKind.ANNOTATION) {
+            if (ast.kind(n) != CALL_EXPRESSION || ast.has(n, TYPE_ARGUMENT_LIST) || ast.has(n, LAMBDA_ARGUMENT)) decline("annotation argument")
+            val name = ast.first(n)
+            if (ast.kind(name) != REFERENCE_EXPRESSION || module.classifier(ast.name(name), scope) !== c || taken(file, ast.name(name))) decline("annotation argument")
+            allowed(c)
+            return Note(c.id, true, arguments(file, n, c, scope), c)
+        }
+        for (i in n until ast.next(n)) if (ast.kind(i) == ANNOTATION_ENTRY) decline("annotation argument")
+        val frame = Frame(null, null, "<annotation>")
+        frame.isStatic = true
+        val r = resolver(file, n, LocalScope(scope), frame)
+        val e = r.full(n, type)
+        r.convertOrDecline(e, type)
+        if (c.kind == ClassKind.ENUM) return EntryValue(c, (e as? GetProp)?.prop?.takeIf { it.enumEntry === c }?.name ?: decline("annotation argument"))
+        if (e is ClassLit) {
+            val of = e.of as? ClassType
+            if (of == null || of.symbol is SourceClass && of.symbol.isLocal) decline("class literal in an annotation")
+            return ClassValue(of)
+        }
+        if (c.id in unsignedIntegers) {
+            val v = (e as? Const)?.value as? Number ?: decline("annotation argument")
+            return UnsignedValue(when (c.name) { "UByte" -> v.toByte(); "UShort" -> v.toShort(); "UInt" -> v.toInt(); else -> v.toLong() })
+        }
+        return Constants.of(e, type) ?: decline("annotation argument")
+    }
+
+    /** `arrayOf(…)` and the like. */
+    private fun items(file: SourceFile, n: Int, type: ClassType, element: Type, scope: Scope): List<Any> {
+        val ast = file.ast
+        val name = if (type.symbol.id == "kotlin/Array") "arrayOf" else type.symbol.name.replaceFirstChar { it.lowercaseChar() } + "Of"
+        val called = if (ast.kind(n) == CALL_EXPRESSION && ast.kind(ast.first(n)) == REFERENCE_EXPRESSION) ast.name(ast.first(n)) else ""
+        if (called != name && !(called == "emptyArray" && name == "arrayOf") || taken(file, called) || module.classifier(called, scope) != null || element.classType?.symbol?.id in unsignedIntegers)
+            decline("annotation argument")
+        if (ast.has(n, TYPE_ARGUMENT_LIST) || ast.has(n, LAMBDA_ARGUMENT)) decline("annotation argument")
+        if (called == "emptyArray") return if (ast.child(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT) < 0) emptyList() else decline("annotation argument")
+        val items = ArrayList<Any>()
+        for (a in ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT)) {
+            if (ast.has(a, VALUE_ARGUMENT_NAME)) decline("annotation argument")
+            if (ast.has(a, MUL)) items.addAll((value(file, ast.last(a), type, scope) as List<*>).map { it!! }) else items.add(value(file, ast.last(a), element, scope))
+        }
+        return items
+    }
+
+    /** Whether code of the module could mean something else by the name of a function. */
+    private fun taken(file: SourceFile, name: String): Boolean = name in functions || file.imports.any { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name && module.classifierByPath(it.path) !is ClassSymbol }
+
+    private val functions: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        val names = HashSet<String>()
+        for (f in module.files) for (g in f.functions) names.add(g.name)
+        for (f in module.files) for (p in f.properties) names.add(p.name)
+        for (c in module.allClasses()) names.addAll(c.memberNames)
+        names
+    }
+
+    private fun elementOf(t: ClassType): Type? = when (t.symbol.id) {
+        "kotlin/Array" -> t.args[0].type
+        in primitiveArrays -> module.library.classOrNull(t.symbol.id.removeSuffix("Array"))!!.plain(false)
+        else -> if (t.symbol.id.endsWith("Array") && t.symbol.id.removeSuffix("Array") in unsignedIntegers) module.library.classOrNull(t.symbol.id.removeSuffix("Array"))!!.plain(false) else null
+    }
+}

@@ -19,7 +19,10 @@ internal class Shape(private val ast: Ast) {
                     modifiers(it, setOf(KW_VARARG))
                 }
             }
-            PRIMARY_CONSTRUCTOR -> modifiers(n, visibilities)
+            PRIMARY_CONSTRUCTOR -> {
+                modifiers(n, visibilities)
+                if (ast.has(n, MODIFIER_LIST) && !ast.has(n, KW_CONSTRUCTOR)) decline("constructor keyword expected")
+            }
             LABELED_EXPRESSION -> if (ast.kind(ast.last(n)) == LABELED_EXPRESSION) decline("several labels")
             FUNCTION -> function(n)
             TYPE_PROJECTION -> if (ast.has(n, MUL) && ast.has(n, MODIFIER_LIST)) decline("projected star")

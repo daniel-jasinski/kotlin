@@ -149,6 +149,7 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
     }
 
     private val markers = ConcurrentHashMap<String, Boolean>()
+    internal val rules = ConcurrentHashMap<String, AnnotationRules>()
 
     /** Whether the annotation class is an opt-in requirement whose violation is an error. */
     fun isOptInMarker(desc: String): Boolean = markers.getOrPut(desc) {
