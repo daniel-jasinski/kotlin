@@ -401,9 +401,12 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     override val underlyingName: String? get() = held?.name
 }
 
-/** `FunctionN`, `KFunctionN` and `SuspendFunctionN`, which have no declaration. */
+/** `FunctionN`, `KFunctionN`, `SuspendFunctionN` and `KSuspendFunctionN`, which have no declaration. */
 class FunctionClass(id: String, val arity: Int, private val family: Int, private val library: Library) : ClassSymbol(id, Origin.BUILTIN) {
-    val suspends get() = family == 2
+    val suspends get() = family >= 2
+
+    /** Whether it is the type of a reference to a function. */
+    val reflective get() = family == 1 || family == 3
 
     /** How many parameters the JVM method has. */
     val inputs get() = if (suspends) arity + 1 else arity
@@ -415,9 +418,9 @@ class FunctionClass(id: String, val arity: Int, private val family: Int, private
     override val supertypes: List<ClassType> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val result = Arg(Variance.INV, params.last().type)
         when (family) {
-            1 -> listOf(
+            1, 3 -> listOf(
                 ClassType(library.classOrNull("kotlin/reflect/KFunction")!!, listOf(result), false),
-                ClassType(library.classOrNull("kotlin/Function$arity")!!, params.map { Arg(Variance.INV, it.type) }, false),
+                ClassType(library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + arity)!!, params.map { Arg(Variance.INV, it.type) }, false),
             )
             else -> listOf(ClassType(library.classOrNull("kotlin/Function")!!, listOf(result), false))
         }
@@ -430,7 +433,7 @@ class FunctionClass(id: String, val arity: Int, private val family: Int, private
         f.isOperator = true
         f.returnStatus = ProtoBuf.ReturnValueStatus.MUST_USE
         f.stableNames = false
-        f.isSuspend = family == 2
+        f.isSuspend = suspends
         f.params = params.dropLast(1).map { Param(it.name.lowercase(), it.type) }
         f.result = params.last().type
     }
@@ -446,10 +449,10 @@ class FunctionClass(id: String, val arity: Int, private val family: Int, private
         return ClassType(library.classOrNull("kotlin/Function$inputs")!!, t.args.dropLast(1) + Arg(Variance.INV, continuation) + Arg(Variance.INV, Builtins.anyOrNull), t.nullable, t.ext)
     }
 
-    override fun functions(name: String): List<FunctionSymbol> = if (name == "invoke" && family != 1) listOf(invoke) else emptyList()
+    override fun functions(name: String): List<FunctionSymbol> = if (name == "invoke" && !reflective) listOf(invoke) else emptyList()
     override fun properties(name: String): List<PropertySymbol> = emptyList()
     override fun nested(name: String): ClassSymbol? = null
     override val companion: ClassSymbol? get() = null
     override val memberNames: Set<String> get() = setOf("invoke")
-    override val jvmName: String get() = if (family == 1) "kotlin/reflect/KFunction" else "kotlin/jvm/functions/Function$inputs"
+    override val jvmName: String get() = if (reflective) "kotlin/reflect/KFunction" else "kotlin/jvm/functions/Function$inputs"
 }

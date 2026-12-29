@@ -434,7 +434,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         for ((i, a) in args.withIndex()) {
             val p = params[slots[i]]
             val wanted = if (p.vararg != null && !a.spread && a.name == null) subst(p.vararg) else if (p.vararg != null && a.name != null && !a.spread) return null else paramTypes[slots[i]]
-            if (!accepts(a.expr, wanted, fn)) return null
+            if (!accepts(a.expr, wanted, fn, if (p.vararg != null && !a.spread) p.vararg else p.type)) return null
         }
         val result = subst(fn.result).let { if (c.alias != null && it is ClassType) ClassType(it.symbol, it.args, it.nullable, it.ext, Written(c.alias, it.args, false)) else it }
         return Applied(c, slots, vars, subst, paramTypes, result, defaults, types != null || vars.isEmpty())
@@ -442,11 +442,11 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     protected fun constructorParams(c: Candidate): List<TypeParam> = c.fn.owner!!.let { o -> if (o.inner) o.params.dropLast(o.outer!!.params.size) else o.params }
 
-    private fun accepts(e: Expr, wanted: Type, fn: FunctionSymbol): Boolean {
+    private fun accepts(e: Expr, wanted: Type, fn: FunctionSymbol, declared: Type): Boolean {
         val t = infer.zonk(wanted)
-        // K2 converts a plain function to a suspend function, which counts against the candidate.
-        if (t.classType?.symbol?.isSuspendFunction == true && (if (e is Deferred) ast.kind(e.node) != LAMBDA_EXPRESSION else memberTypesOrEmpty(e.type).any { it.symbol is FunctionClass && !it.symbol.suspends })) decline("suspend conversion")
-        if (e !is Deferred) return infer.takes(wanted, e.type) || samArgument(e, wanted, fn)
+        if (e !is Deferred) return infer.takes(wanted, e.type) || samArgument(e, wanted, fn) || suspended(e, wanted, declared) != null
+        if (ast.kind(e.node) != CALLABLE_REFERENCE_EXPRESSION && (t.classType?.symbol as? FunctionClass)?.reflective == true) decline("lambda as a reference")
+        if (t.classType?.symbol?.isSuspendFunction == true && ast.kind(e.node) == FUNCTION) decline("anonymous function as a suspend function")
         if (t is VarType) return ast.kind(e.node) != FUNCTION || t.v.uppers.none { it is ClassType && it.symbol is FunctionClass } || decline("anonymous function for a bounded parameter")
         if (ast.kind(e.node) == CALLABLE_REFERENCE_EXPRESSION || ast.kind(e.node) == FUNCTION) {
             val target = functionType(t, fn) ?: return t.isClass("kotlin/Any") || t.symbol?.id?.startsWith("kotlin/reflect/K") == true
@@ -467,6 +467,25 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             return true
         }
         return arity <= 1
+    }
+
+    /**
+     * The type of a normal function after the conversion to a suspend function,
+     * or null if the call does not allow it. The parameter itself has to be
+     * [declared] with a suspend function type. An argument that takes its type
+     * from the parameter, such as an `if`, has to be a suspend function already.
+     */
+    protected fun suspended(e: Expr, wanted: Type, declared: Type): ClassType? {
+        val t = infer.zonk(wanted).classType?.takeIf { it.symbol.isSuspendFunction && !(it.symbol as FunctionClass).reflective } ?: return null
+        val own = infer.zonk(e.type).let { if (it is VarType) return null else it }
+        if (admitsNull(own) && !t.nullable) return null
+        val function = library.classOrNull("kotlin/Function${(t.symbol as FunctionClass).arity}")!!
+        val view = memberTypes(own.with(false)).firstNotNullOfOrNull { infer.view(it, function) } ?: return null
+        if (declared.classType?.symbol?.isSuspendFunction != true) decline("suspend conversion for a type argument")
+        val simple = when (val x = e.real) { is GetLocal, is GetProp, is GetField, is ThisRef, is Cast, is NotNull, is New -> true; is Call -> !own.mentionsVar(); else -> false }
+        if (!simple) decline("suspend conversion of an expression")
+        val result = ClassType(t.symbol, view.args.map { Arg(Variance.INV, if (it.variance == Variance.STAR) Builtins.anyOrNull else it.type) }, admitsNull(own))
+        return if (infer.sub(result, t)) result else null
     }
 
     /** A Java parameter accepts a value of a Kotlin function type where it wants a functional interface. */
@@ -496,6 +515,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             }
             if (fitting.isEmpty()) continue
             if (fitting.size > 1 && builders.isNotEmpty() && args.indices.any { i -> builders.any { mentions(infer.zonk(args[i].expr.type), it) } && !fitting.all { takesAll(it, it.slots[i]) } }) decline("overload in builder inference")
+            if (fitting.size > 1 && fitting.any { f -> args.indices.any { i -> args[i].expr !is Deferred && f.candidate.fn.params[f.slots[i]].let { it.vararg ?: it.type }.classType?.symbol?.isSuspendFunction == true && !isSuspend(args[i].expr.type) } }) decline("overload on a suspend conversion")
             val normal = fitting.filter { !it.candidate.fn.lowPriority }
             val best = specific(normal.ifEmpty { fitting }, args)
             return apply(best.candidate, args, types)!!
@@ -575,6 +595,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         }
         return false
     }
+
+    private fun isSuspend(t: Type): Boolean = memberTypesOrEmpty(t).any { m -> m.symbol.isSuspendFunction || m.symbol.ancestry.keys.any { it.isSuspendFunction } }
 
     private fun memberTypesOrEmpty(t: Type) = infer.zonk(t).let { if (it is VarType) emptyList() else memberTypes(it) }
 

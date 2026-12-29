@@ -57,7 +57,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
                 val written = t.written
                 if (!expand && written != null) return alias(written)
                 val result = ProtoBuf.Type.newBuilder()
-                val suspends = (t.symbol as? FunctionClass)?.takeIf { it.suspends }
+                val suspends = (t.symbol as? FunctionClass)?.takeIf { it.suspends && !it.reflective }
                 val plain = suspends?.plain(t) ?: t
                 if (suspends != null) result.flags = Flags.getTypeFlags(true, false)
                 result.className = classId(plain.symbol)

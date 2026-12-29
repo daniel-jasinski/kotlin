@@ -9,6 +9,9 @@ import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type as AsmType
 
 internal const val CONTINUATION = "Lkotlin/coroutines/Continuation;"
+
+/** Marks a function object as one of a suspend function. */
+internal const val SUSPEND_FUNCTION = "kotlin/coroutines/jvm/internal/SuspendFunction"
 private const val RUNTIME = "kotlin/coroutines/jvm/internal/"
 
 /** `SuspendFunctionN`. For the JVM it is a `FunctionN+1` whose last parameter is the continuation. */

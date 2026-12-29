@@ -399,7 +399,6 @@ class Module(val name: String, val library: Library) {
         }
         is ClassSymbol -> {
             if (!visible(found, scope, file)) decline("invisible type")
-            if (found is FunctionClass && found.suspends) decline("suspend function class by name")
             var full = args
             if (args.size < found.params.size && found.inner) {
                 val outer = found.outer!!

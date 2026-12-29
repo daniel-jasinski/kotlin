@@ -98,7 +98,8 @@ class LambdaExpr(val frame: Frame, override var type: Type) : Expr() {
 /**
  * A reference to [fn] is an object whose method takes [inputs] and evaluates
  * [call]. The call reads the value of [bound] from [receiver]. An [adapted]
- * reference leaves out defaults, collects a vararg or ignores the result.
+ * reference leaves out defaults, collects a vararg, ignores the result or
+ * stands for a suspend function that [fn] is not.
  */
 class FunctionRef(
     val fn: FunctionSymbol, val bound: Expr?, override var type: Type,
@@ -111,6 +112,8 @@ class FunctionRef(
 
     /** The binary name of the class behind it. */
     var name = ""
+
+    val suspends get() = type.classType!!.symbol.isSuspendFunction
 }
 class PropertyRef(val prop: PropertySymbol, val bound: Expr?, override var type: Type) : Expr() {
     var owner: ClassType? = null
@@ -118,6 +121,9 @@ class PropertyRef(val prop: PropertySymbol, val bound: Expr?, override var type:
     var name = ""
 }
 class SamWrap(val value: Expr, override var type: Type) : Expr()
+
+/** A normal function where the callee wants a suspend function: conversion [number] of the code around it. */
+class SuspendWrap(val value: Expr, override var type: Type, val number: Int) : Expr()
 class ClassLit(val of: Type?, val value: Expr?, override var type: Type) : Expr()
 class DeclareClass(val symbol: SourceClass) : Expr() { override var type: Type = Builtins.unit }
 class DeclareFunction(val fn: FunctionSymbol) : Expr() { override var type: Type = Builtins.unit }
@@ -156,6 +162,9 @@ class Frame(val parent: Frame?, val owner: ClassSymbol?, val name: String) {
 
     /** What is known where a `return` leaves the frame. */
     var exit: Flow? = null
+
+    /** How many functions it has converted to suspend functions. */
+    var conversions = 0
 
     /** Set while resolving the arguments of the super constructor of this class. */
     var beforeSuper: ClassSymbol? = null
@@ -220,6 +229,7 @@ internal inline fun Expr.children(visit: (Expr) -> Unit) {
         is FunctionRef -> bound?.let(visit)
         is PropertyRef -> bound?.let(visit)
         is SamWrap -> visit(value)
+        is SuspendWrap -> visit(value)
         is SamOrLambda -> visit(value)
         is ClassLit -> value?.let(visit)
         is Const, is GetLocal, is ThisRef, is SuperRef, is ObjectRef, is Jump, is LambdaExpr, is DeclareClass, is DeclareFunction, is Qualifier, is Deferred -> Unit

@@ -268,6 +268,7 @@ internal class Closures(private val module: Module, private val inliner: InlineP
             is FunctionRef -> { e.bound?.let { walk(it, b) }; if (e.fn.frame?.isLocalFunction == true) edges.add(b to e.fn) }
             is PropertyRef -> { e.bound?.let { walk(it, b) }; if (e.type.isClass("kotlin/reflect/KProperty")) delegated.add(b.cls ?: e.prop.file!!) }
             is SamWrap -> walk(e.value, b)
+            is SuspendWrap -> walk(e.value, b)
             is SamOrLambda -> walk(e.value, b)
             is ClassLit -> e.value?.let { walk(it, b) }
             is DeclareClass -> declare(e.symbol, b)

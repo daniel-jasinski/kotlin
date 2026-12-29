@@ -49,7 +49,8 @@ module. The steps are:
    and Java. `Copies.kt` copies the classes in the body of a library's
    inline function. `Suspend.kt` marks the suspension points of a
    coroutine as K2 does and gives the method to the transformer of K2,
-   which makes the state machine.
+   which makes the state machine. A reference to a suspend function has
+   none: it hands its continuation over and returns what it gets.
 
 A new construct needs a rule for each way K2 can reject it. Without the
 rule, decline. A type that depends on inference can be open until the
@@ -155,7 +156,8 @@ bash box.sh compiler/testData/codegen/box/enum --only inPackage
 ```
 
 Arguments are test data paths relative to the checkout, followed by
-runner options. Without a path the script runs `compiler/testData/codegen/box`.
+runner options. Without a path the script runs `compiler/testData/codegen/box`
+and `testData/box`, which has tests for defects that no upstream test finds.
 Each test ends in one of four states.
 
 * `PASS`: the compiler accepted every module and `box()` returned `OK`.

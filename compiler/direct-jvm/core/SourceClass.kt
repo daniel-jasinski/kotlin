@@ -116,6 +116,7 @@ class SourceClass(
             val n = if (ast.kind(entry) == SUPER_TYPE_CALL_ENTRY) ast.child(ast.child(entry, CONSTRUCTOR_CALLEE), TYPE_REFERENCE) else ast.child(entry, TYPE_REFERENCE)
             val type = module.typeOf(file, n, header)
             if (type !is ClassType || type.nullable || type.args.any { it.variance != Variance.INV }) decline("supertype")
+            if (type.symbol.isInterface && ast.kind(entry) == SUPER_TYPE_CALL_ENTRY) decline("constructor call of an interface")
             if (type.symbol is FunctionClass && type.ext) decline("extension function supertype")
             list.add(type)
         }

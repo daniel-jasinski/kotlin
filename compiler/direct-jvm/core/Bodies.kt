@@ -1865,6 +1865,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 if (once == 2) onceNodes.add(e.node)
                 postponed.add(Postponed(e, wanted, scope, flow, inlined && !p.crossinline, once > 0, a))
             } else if (!infer.check { infer.takes(wanted, e.type) }) {
+                val suspended = suspended(e, wanted, if (p.vararg != null && !arg.spread) p.vararg else p.type)
+                if (suspended != null) {
+                    arg.expr = SuspendWrap(e, suspended, frame.conversions++)
+                    if (p.vararg == null || arg.name != null) values[slot] = arg.expr
+                    continue
+                }
                 val c = infer.zonk(wanted).classType ?: decline("type mismatch")
                 values[slot] = SamWrap(e, ClassType(c.symbol, c.args.map { Arg(Variance.INV, it.type) }, false))
                 if (p.vararg != null) decline("functional interface vararg")
@@ -2586,19 +2592,21 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun functionReference(f: FunctionSymbol, r: Named, subst: Subst, typeArgs: List<Type>, wanted: Type?): Expr? {
-        if (f.isSuspend || wanted?.let { infer.zonk(it).classType?.symbol?.isSuspendFunction } == true) decline("reference as a suspend function")
         if (f.intrinsic != null && f.origin != Origin.SOURCE && f.owner == null) decline("reference to an intrinsic")
         if (f.isConstructor && f.owner!!.modality.let { it == Modality.ABSTRACT || it == Modality.SEALED }) decline("instance of an abstract class")
         val self = listOfNotNull(r.self)
         val target = wanted?.let { functionType(infer.zonk(it), null) }
         val reflective = target?.symbol?.id?.startsWith("kotlin/reflect/") == true
+        if (f.isSuspend && target != null && !target.symbol.isSuspendFunction) return null
+        if (f.isSuspend && f.isInline) decline("reference to an inline suspend function")
+        val converted = !f.isSuspend && target?.symbol?.isSuspendFunction == true
         val result = subst(f.result)
         val inputs = ArrayList<Type>(self)
         val values = arrayOfNulls<Expr>(f.params.size)
         val locals = ArrayList<Local>()
         fun input(t: Type): Expr = Local("p${locals.size}", t, false).let { l -> locals.add(l); GetLocal(l, t) }
         val receiver = r.self?.let { input(it) }
-        var adapted = false
+        var adapted = converted
         var spreads = false
         var unit = false
         if (target == null) for ((i, p) in f.params.withIndex()) { val t = subst(p.type); inputs.add(t); values[i] = input(t) }
@@ -2634,11 +2642,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 adapted = true
                 unit = true
             }
+            if (converted && reflective) return null
+            if (unit && f.isSuspend) decline("reference to a suspend function with ignored result")
             if (adapted && reflective) decline("adapted reference as a KFunction")
         }
-        if (inputs.size > 22) decline("large function type")
-        val plain = ClassType(library.classOrNull("kotlin/Function${inputs.size}")!!, (inputs + if (unit) Builtins.unit else result).map { Arg(Variance.INV, it) }, false)
-        val t = if (adapted) plain else ClassType(library.classOrNull("kotlin/reflect/KFunction${inputs.size}")!!, plain.args, false, ext = f.receiver != null && r.self != null)
+        val suspends = f.isSuspend || converted
+        if (inputs.size > (if (suspends) 21 else 22)) decline("large function type")
+        val plain = ClassType(library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + inputs.size)!!, (inputs + if (unit) Builtins.unit else result).map { Arg(Variance.INV, it) }, false)
+        val t = if (adapted) plain else ClassType(library.classOrNull((if (suspends) "kotlin/reflect/KSuspendFunction" else "kotlin/reflect/KFunction") + inputs.size)!!, plain.args, false, ext = f.receiver != null && r.self != null)
         val sam = target != null && wanted.classType!!.symbol !is FunctionClass
         if (wanted != null && !(if (sam) infer.sub(plain, target) else infer.sub(t, wanted))) return null
         val bound = r.bound?.let { Local("receiver", it.type, false) }
@@ -2650,7 +2661,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             it.receiverType = f.receiver?.let { x -> subst(x) }
             it.owner = r.view
         }
-        val e = FunctionRef(f, r.bound, t, locals, bound, if (unit) Discard(call) else call, (if (spreads) 2 else 0) + if (unit) 8 else 0, adapted)
+        val e = FunctionRef(f, r.bound, t, locals, bound, if (unit) Discard(call) else call, (if (spreads) 2 else 0) + (if (converted) 4 else 0) + if (unit) 8 else 0, adapted)
         e.holder = r.holder
         if (!sam) return e
         val c = wanted.with(false) as ClassType

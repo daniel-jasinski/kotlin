@@ -34,7 +34,7 @@ class Checks(private val module: Module) {
         // Descriptors with such a name could not be taken apart.
         if ('(' in c.jvmName || ')' in c.jvmName) decline("parenthesis in a class name")
         cycle(c)
-        c.ancestry
+        if (c.ancestry.keys.filterIsInstance<FunctionClass>().distinctBy { it.suspends }.size > 1) decline("suspend and other function supertypes")
         val outer = c.outer as SourceClass?
         if (c.home != null && (c.isInterface || c.kind == ClassKind.ENUM || KW_SEALED in m)) decline("local class kind")
         if (KW_PROTECTED in m && (outer == null || outer.isInterface)) decline("protected outside a class")

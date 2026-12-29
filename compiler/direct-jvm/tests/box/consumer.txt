@@ -83,6 +83,7 @@ compiler/testData/codegen/box/closures/subclosuresWithinInitializers.kt
 compiler/testData/codegen/box/companion/delegatedPropertyOnCompanion.kt
 compiler/testData/codegen/box/companion/inlineFunctionCompanionPropertyAccess.kt
 compiler/testData/codegen/box/companion/protectedConstValFromSuperCompanion.kt
+compiler/testData/codegen/box/compileKotlinAgainstKotlin/adaptedSuspendFunctionReference.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/clashingFakeOverrideSignatures.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/classInObject.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/companionObjectInEnum.kt
@@ -819,6 +820,7 @@ compiler/testData/codegen/box/topLevelInitializtion/multimoduleSuspendFunctionIn
 compiler/testData/codegen/box/topLevelInitializtion/resumedLambdaKeepsFileLazy.kt
 compiler/testData/codegen/box/topLevelInitializtion/suspendDefaultArgumentEvaluatedAfterFileInit.kt
 compiler/testData/codegen/box/topLevelInitializtion/suspendDefaultSkippedWhenFileInitFails.kt
+compiler/testData/codegen/box/topLevelInitializtion/suspendFunctionReferenceDoesNotTriggerFileInit.kt
 compiler/testData/codegen/box/topLevelInitializtion/suspendFunctionTriggersFileInit.kt
 compiler/testData/codegen/box/topLevelInitializtion/suspendLambdaDoesNotTriggerFileInit.kt
 compiler/testData/codegen/box/topLevelInitializtion/suspendLambdaInCompanionObjectDoesNotTriggerFileInit.kt
@@ -896,6 +898,7 @@ compiler/testData/codegen/boxInline/anonymousObject/enumWhen/declSiteSeveralMapp
 compiler/testData/codegen/boxInline/anonymousObject/enumWhen/whenMappingInAnonymousObjectMultiModule.kt
 compiler/testData/codegen/boxInline/anonymousObject/fakeOverrideGenericBase.kt
 compiler/testData/codegen/boxInline/anonymousObject/fakeOverrideMultiModule.kt
+compiler/testData/codegen/boxInline/anonymousObject/fakeOverrideReferenceGenericBase.kt
 compiler/testData/codegen/boxInline/anonymousObject/functionExpression.kt
 compiler/testData/codegen/boxInline/anonymousObject/inlineCallInsideInlineLambda.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt13133.kt
@@ -960,6 +963,7 @@ compiler/testData/codegen/boxInline/anonymousObject/safeCall_2.kt
 compiler/testData/codegen/boxInline/anonymousObject/sam.kt
 compiler/testData/codegen/boxInline/anonymousObject/sam/anonymousObjectToSam.kt
 compiler/testData/codegen/boxInline/anonymousObject/sam/kt17091.kt
+compiler/testData/codegen/boxInline/anonymousObject/sam/kt22304.kt
 compiler/testData/codegen/boxInline/anonymousObject/sam/samOnCallSite.kt
 compiler/testData/codegen/boxInline/anonymousObject/sharedFromCrossinline.kt
 compiler/testData/codegen/boxInline/anonymousObject/twoAnonymousObjects.kt
@@ -1014,6 +1018,7 @@ compiler/testData/codegen/boxInline/callableReference/bound/kt18728.kt
 compiler/testData/codegen/boxInline/callableReference/bound/kt18728_2.kt
 compiler/testData/codegen/boxInline/callableReference/bound/kt18728_3.kt
 compiler/testData/codegen/boxInline/callableReference/bound/kt18728_4.kt
+compiler/testData/codegen/boxInline/callableReference/bound/kt30933.kt
 compiler/testData/codegen/boxInline/callableReference/bound/lambdaOnLhs.kt
 compiler/testData/codegen/boxInline/callableReference/bound/map.kt
 compiler/testData/codegen/boxInline/callableReference/bound/mixed.kt
@@ -1152,6 +1157,7 @@ compiler/testData/codegen/boxInline/innerClasses/fakeOverride.kt
 compiler/testData/codegen/boxInline/innerClasses/innerInlineFunCapturesOuter.kt
 compiler/testData/codegen/boxInline/innerClasses/innerInlineFunCapturesOuterByAnotherInlineFun.kt
 compiler/testData/codegen/boxInline/innerClasses/innerInlineFunCapturesOuterDeep.kt
+compiler/testData/codegen/boxInline/innerClasses/innerInlineFunCapturesOuterFunRef.kt
 compiler/testData/codegen/boxInline/innerClasses/innerInlineFunCapturesOuterWithInlineClass.kt
 compiler/testData/codegen/boxInline/innerClasses/innerLambda.kt
 compiler/testData/codegen/boxInline/innerClasses/kt10259.kt
@@ -1408,6 +1414,8 @@ compiler/testData/codegen/boxInline/stackOnReturn/poppedLocalReturn.kt
 compiler/testData/codegen/boxInline/stackOnReturn/poppedLocalReturn2.kt
 compiler/testData/codegen/boxInline/stackOnReturn/returnLong.kt
 compiler/testData/codegen/boxInline/stackOnReturn/tryFinally.kt
+compiler/testData/codegen/boxInline/suspend/callableReference/isAsReified.kt
+compiler/testData/codegen/boxInline/suspend/callableReference/isAsReified2.kt
 compiler/testData/codegen/boxInline/suspend/callableReference/nonTailCall.kt
 compiler/testData/codegen/boxInline/suspend/callableReference/simple.kt
 compiler/testData/codegen/boxInline/suspend/callableReference/unitReturn.kt
@@ -1458,6 +1466,7 @@ compiler/testData/codegen/boxInline/suspend/receiver/inlineSuspendOfNoinlineSusp
 compiler/testData/codegen/boxInline/suspend/receiver/inlineSuspendOfOrdinary.kt
 compiler/testData/codegen/boxInline/suspend/receiver/inlineSuspendOfSuspend.kt
 compiler/testData/codegen/boxInline/suspend/returnValue.kt
+compiler/testData/codegen/boxInline/suspend/stateMachine/crossingCoroutineBoundaries.kt
 compiler/testData/codegen/boxInline/suspend/stateMachine/independentInline.kt
 compiler/testData/codegen/boxInline/suspend/stateMachine/innerLambda.kt
 compiler/testData/codegen/boxInline/suspend/stateMachine/innerLambdaInsideLambda.kt

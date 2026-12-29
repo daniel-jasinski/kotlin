@@ -127,10 +127,11 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
             id.startsWith("kotlin/Function") -> "kotlin/Function" to 0
             id.startsWith("kotlin/reflect/KFunction") -> "kotlin/reflect/KFunction" to 1
             id.startsWith("kotlin/coroutines/SuspendFunction") -> "kotlin/coroutines/SuspendFunction" to 2
+            id.startsWith("kotlin/reflect/KSuspendFunction") -> "kotlin/reflect/KSuspendFunction" to 3
             else -> return null
         }
         val arity = id.removePrefix(prefix).toIntOrNull() ?: return null
-        if (arity > (if (kind == 2) 21 else 22)) decline("large function type")
+        if (arity > (if (kind >= 2) 21 else 22)) decline("large function type")
         return FunctionClass(id, arity, kind, this)
     }
 

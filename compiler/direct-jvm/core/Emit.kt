@@ -118,6 +118,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     /** The slot of the continuation, in code that can suspend. */
     var continuation = -1
+    private var handsOver = false
 
     /** Set for the body of an inline function, which other modules copy. */
     var inline = false
@@ -443,6 +444,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         is FunctionRef -> functionRef(e)
         is PropertyRef -> propertyRef(e)
         is SamWrap -> samWrap(e.value, e.type)
+        is SuspendWrap -> suspendWrap(e)
         is SamOrLambda -> samWrap(e.value, e.type)
         is ClassLit -> classLit(e)
         else -> decline("no code for ${e.javaClass.simpleName}")
@@ -751,7 +753,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
      * empty around it, because nothing of it would be there when it goes on.
      */
     private inline fun suspends(unit: Boolean, prepare: () -> Unit, call: () -> Unit): String {
-        if (continuation < 0) decline("suspend call outside a coroutine")
+        if (continuation < 0 || handsOver) decline("suspend call outside a coroutine")
         isolated(OBJECT) {
             prepare()
             mark(0)
@@ -763,14 +765,27 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     }
 
     /** Boxes what a suspend function gave its own continuation, unless it is suspended again. */
-    fun boxFinished(d: String) {
+    fun boxFinished(d: String) = unlessSuspended {
+        cast(OBJECT, raw(d))
+        coerce(d, OBJECT)
+    }
+
+    /** Runs [change] on the result of a suspend function, but not if that says that the coroutine is suspended. */
+    private inline fun unlessSuspended(change: () -> Unit) {
         val suspended = Mark()
         op(Opcodes.DUP)
         static("kotlin/coroutines/intrinsics/IntrinsicsKt", "getCOROUTINE_SUSPENDED", "()$OBJECT")
         mv.visitJumpInsn(Opcodes.IF_ACMPEQ, suspended)
-        cast(OBJECT, raw(d))
-        coerce(d, OBJECT)
+        change()
         mv.visitLabel(suspended)
+    }
+
+    /** Returns what the suspend function returns, which gets the continuation in the slot. That can be that the coroutine is suspended, whatever the type says. */
+    fun handOver(call: Expr, slot: Int) {
+        continuation = slot
+        handsOver = true
+        value(call)
+        ret(OBJECT)
     }
 
     /** A coroutine goes on with a value in its box, even where the function itself leaves the box out. The code between the marks runs only then. */
@@ -916,6 +931,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (!f.isSuspend) return invoke(f, dispatch, receiver, args, order, viaSuper, types, receiverType) { it() }
         if (continuation < 0) decline("suspend call outside a coroutine")
         val unboxed = f.unboxedResult()
+        if (handsOver) {
+            invoke(f, dispatch, receiver, args, order, viaSuper, types, receiverType) { it() }
+            if (unboxed != null) boxFinished(unboxed) else if (isUnit(settled(f.result))) unlessSuspended { op(Opcodes.POP); coerce(NONE, OBJECT) }
+            return OBJECT
+        }
         isolated(OBJECT) {
             invoke(f, dispatch, receiver, args, order, viaSuper, types, receiverType) { call ->
                 // The caller of the inline function has to replace the call, and marks it if it does not.
@@ -1263,9 +1283,24 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             val m = mutable(c.symbol.id)
             if (m != null) return static("kotlin/jvm/internal/TypeIntrinsics", "is" + if (m == "MutableEntry") "MutableMapEntry" else m, "($OBJECT)Z")
             if (c.symbol is FunctionClass) {
-                if (c.symbol.jvmName == "kotlin/reflect/KFunction" || c.symbol.suspends) decline("test of a function type")
-                int(c.symbol.arity)
-                return static("kotlin/jvm/internal/TypeIntrinsics", "isFunctionOfArity", "(${OBJECT}I)Z")
+                if (c.symbol.reflective) return type(Opcodes.INSTANCEOF, c.symbol.jvmName)
+                val no = Mark()
+                val end = Mark()
+                if (c.symbol.suspends) {
+                    op(Opcodes.DUP)
+                    type(Opcodes.INSTANCEOF, SUSPEND_FUNCTION)
+                    mv.visitJumpInsn(Opcodes.IFEQ, no)
+                }
+                int(c.symbol.inputs)
+                static("kotlin/jvm/internal/TypeIntrinsics", "isFunctionOfArity", "(${OBJECT}I)Z")
+                if (c.symbol.suspends) {
+                    mv.visitJumpInsn(Opcodes.GOTO, end)
+                    mv.visitLabel(no)
+                    op(Opcodes.POP)
+                    int(0)
+                    mv.visitLabel(end)
+                }
+                return
             }
             if (c.symbol === Builtins.nothing.symbol) { op(Opcodes.POP); return int(0) }
         }
@@ -1286,7 +1321,6 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (c != null && c.symbol === Builtins.nothing.symbol && !t.nullable) decline("cast to Nothing")
         val mutable = c?.let { mutable(it.symbol.id) }
         val function = c?.symbol as? FunctionClass
-        if (function?.suspends == true) decline("cast to a suspend function type")
         val own = desc(e.value.type)
         if (boxed(own) == d) gen(e.value, d) else gen(e.value, OBJECT)
         if (e.safe) {
@@ -1308,7 +1342,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (mutable != null) {
             val name = if (mutable == "MutableEntry") "MutableMapEntry" else mutable
             static("kotlin/jvm/internal/TypeIntrinsics", "as$name", "($OBJECT)$d")
-        } else if (function != null && function.jvmName != "kotlin/reflect/KFunction") {
+        } else if (function != null && !function.reflective && !function.suspends) {
             int(function.arity)
             static("kotlin/jvm/internal/TypeIntrinsics", "beforeCheckcastToFunctionOfArity", "(${OBJECT}I)$OBJECT")
             type(Opcodes.CHECKCAST, internalName(d))
@@ -1842,6 +1876,36 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         mv.visitInvokeDynamicInsn(method, "(L$function;)L$owner;", lambdaFactory, AsmType.getType(raw(erased)),
             Handle(Opcodes.H_INVOKESTATIC, cls.name, name, raw(impl), cls.isInterface), AsmType.getType(raw(erased)))
         return "L$owner;"
+    }
+
+    private fun suspendWrap(e: SuspendWrap): String {
+        val function = "kotlin/jvm/functions/Function${settled(e.type).classType!!.args.size}"
+        val wrapper = out.suspendConversion(e, cls, this)
+        reify(wrapper)
+        if (!admitsNull(settled(e.value.type))) {
+            type(Opcodes.NEW, wrapper)
+            op(Opcodes.DUP)
+            hold(OBJECT) { hold(OBJECT) { gen(e.value, OBJECT) } }
+            special(wrapper, "<init>", "($OBJECT)V")
+            return "L$wrapper;"
+        }
+        val none = Mark()
+        val end = Mark()
+        val slot = alloc(OBJECT)
+        gen(e.value, OBJECT)
+        store(OBJECT, slot)
+        load(OBJECT, slot)
+        mv.visitJumpInsn(Opcodes.IFNULL, none)
+        type(Opcodes.NEW, wrapper)
+        op(Opcodes.DUP)
+        load(OBJECT, slot)
+        special(wrapper, "<init>", "($OBJECT)V")
+        mv.visitJumpInsn(Opcodes.GOTO, end)
+        mv.visitLabel(none)
+        op(Opcodes.ACONST_NULL)
+        mv.visitLabel(end)
+        type(Opcodes.CHECKCAST, function)
+        return "L$function;"
     }
 
     private fun functionRef(e: FunctionRef): String {

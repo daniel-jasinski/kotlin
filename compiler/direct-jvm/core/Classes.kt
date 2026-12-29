@@ -48,10 +48,10 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     }
 
     private fun superName(c: SourceClass) = c.supertypes.firstOrNull { !it.symbol.isInterface }?.takeIf { !c.isInterface }?.symbol?.jvmName ?: "java/lang/Object"
-    /** The interfaces of a class, with the markers that tell a Kotlin collection from a mutable one. */
+    /** The interfaces of a class, with the markers that Java types need to tell a Kotlin collection from a mutable one and a suspend function from another. */
     private fun interfaces(c: SourceClass): List<String> = c.supertypes.filter { it.symbol.isInterface }.map { it.symbol.jvmName } .let { (it + markers(c)).distinct() }
 
-    private fun markers(c: SourceClass): List<String> = c.supertypes.filter { it.symbol.isInterface }.mapNotNull { marker(it.symbol.id) }.distinct()
+    private fun markers(c: SourceClass): List<String> = c.supertypes.filter { it.symbol.isInterface }.mapNotNull { if (it.symbol.isSuspendFunction) SUSPEND_FUNCTION else marker(it.symbol.id) }.distinct()
 
     private fun marker(id: String): String? {
         val name = id.removePrefix("kotlin/collections/")
@@ -89,7 +89,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
         synthetic(beside, from.travels, base, superName, interfaces, own, access)
 
     private fun synthetic(beside: ClassGen, travels: Boolean, base: String, superName: String, interfaces: List<String>, own: String?, access: Int): ClassGen {
-        val name = own?.takeIf { it !in gens } ?: "$base$${module.serial("$base$$")}"
+        val name = own?.takeIf { it !in gens } ?: generateSequence { "$base$${module.serial("$base$$")}" }.first { it !in gens && !beside.file.localNames.isTaken(it) }
         hierarchy.add(name, superName, interfaces, false)
         val gen = open(name, beside.file, null, FINAL or Opcodes.ACC_SUPER or access or if (travels) PUBLIC else 0, superName, interfaces)
         gen.travels = travels
@@ -123,7 +123,8 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
             if (gen == null) {
                 val file = classFile(holder) ?: return null
                 val access = (if (desc[0] == '(') file.method(name, desc)?.access else file.fields.find { it.name == name && it.desc == desc }?.access)
-                if (access != null && access and Opcodes.ACC_PROTECTED != 0) decline("protected member in an inline function")
+                // A class without a source is copied as a whole, and the copy inherits the member too.
+                if (access != null && access and Opcodes.ACC_PROTECTED != 0 && (owner != from.name || from.symbol != null)) decline("protected member in an inline function")
                 if (access != null) return null
                 holder = file.superName ?: return null
                 continue
@@ -267,23 +268,45 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     fun functionReference(e: FunctionRef, beside: ClassGen, from: MethodGen): String {
         val f = e.fn
         val sam = e.sam
-        val arity = e.inputs.size
+        val arity = e.inputs.size + if (e.suspends) 1 else 0
         val (iface, method, erased) = if (sam == null) Triple("kotlin/jvm/functions/Function$arity", "invoke", "(" + OBJECT.repeat(arity) + ")" + OBJECT) else {
             val m = single(sam.symbol) ?: decline("functional interface")
             Triple(sam.symbol.jvmName, m.symbol.binaryName(), m.symbol.desc())
         }
         val parent = if (sam != null) "java/lang/Object" else "kotlin/jvm/internal/" + if (e.adapted) "AdaptedFunctionReference" else "FunctionReferenceImpl"
         if (from.env.types !== Subst.NONE) decline("reference in an inline function with reified parameters")
-        val gen = synthetic(beside, from, beside.name + "$" + sanitize(from.plainName), parent, listOf(iface), e.name)
+        val gen = synthetic(beside, from, beside.name + "$" + sanitize(from.plainName), parent, listOf(iface) + if (e.suspends) listOf(SUSPEND_FUNCTION) else emptyList(), e.name)
         val holder = (e.holder ?: f.owner)?.let { holderName(it) } ?: f.jvmOwner
         gen.referenceConstructor(parent, e.bound != null, if (sam == null) arity else -1, holder, if (f.isConstructor) "<init>" else f.name, f.binaryName() + raw(f.desc()), e.flags + if (f.owner == null) 1 else 0)
         gen.method(PUBLIC or FINAL, method, erased, null) { g ->
             var at = 1
             for ((l, d) in e.inputs.zip(paramDescs(erased))) { g.env.slots[l] = Slot(at, d, false); at += sizeOf(d) }
             e.receiver?.let { g.env.slots[it] = Slot(-1, OBJECT, false, "receiver") }
+            if (f.isSuspend) return@method g.handOver(e.call, at)
             val back = erased.substringAfter(')')
             g.gen(e.call, back)
             g.ret(back)
+        }
+        return gen.name
+    }
+
+    /** A class for a suspend function that calls a normal one. K2 makes a local function for this, and the class is a reference to it. */
+    fun suspendConversion(e: SuspendWrap, beside: ClassGen, from: MethodGen): String {
+        if (from.env.types !== Subst.NONE) decline("suspend conversion in an inline function with reified parameters")
+        val t = settled(e.type).classType!!
+        val inputs = t.args.dropLast(1).map { settled(it.type) }
+        val function = "kotlin/jvm/functions/Function${inputs.size}"
+        val parent = "kotlin/jvm/internal/FunctionReferenceImpl"
+        val gen = synthetic(beside, from, beside.name + "$" + sanitize(from.plainName), parent, listOf("kotlin/jvm/functions/Function${inputs.size + 1}", SUSPEND_FUNCTION))
+        val name = "suspendConversion${e.number}"
+        gen.referenceConstructor(parent, true, inputs.size + 1, "kotlin/jvm/internal/Intrinsics\$Kotlin", name, "$name(L$function;" + inputs.joinToString("") { raw(descOf(it)) } + CONTINUATION + ")" + OBJECT, 0)
+        gen.method(PUBLIC or FINAL, "invoke", "(" + OBJECT.repeat(inputs.size + 1) + ")" + OBJECT, null) { g ->
+            g.load(OBJECT, 0)
+            g.mv.visitFieldInsn(Opcodes.GETFIELD, g.cls.name, "receiver", OBJECT)
+            g.mv.visitTypeInsn(Opcodes.CHECKCAST, function)
+            for (i in inputs.indices) g.load(OBJECT, 1 + i)
+            g.iface(function, "invoke", "(" + OBJECT.repeat(inputs.size) + ")" + OBJECT)
+            g.ret(OBJECT)
         }
         return gen.name
     }
@@ -337,7 +360,8 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
 
     /** The class that keeps the state of the suspend function [name] of [beside], which [resume] calls to go on. */
     fun continuation(beside: ClassGen, name: String, desc: String, instance: String?, resume: (MethodGen) -> Unit): ClassGen {
-        val gen = synthetic(beside, beside.travels, beside.name + "$" + sanitize(name.removeSuffix("\$suspendImpl")), "kotlin/coroutines/jvm/internal/ContinuationImpl", emptyList(), null, 0)
+        val base = beside.name + "$" + sanitize(name.removeSuffix("\$suspendImpl"))
+        val gen = synthetic(beside, beside.travels, base, "kotlin/coroutines/jvm/internal/ContinuationImpl", emptyList(), "$base$1", 0)
         gen.inside(beside, name, desc)
         gen.continuationClass(instance, resume)
         return gen

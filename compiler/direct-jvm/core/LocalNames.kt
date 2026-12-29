@@ -9,6 +9,7 @@ internal class LocalNames(private val file: SourceFile) {
     private val ast = file.ast
     private val names = HashMap<Int, String>()
     private val counts = HashMap<String, Int>()
+    private val taken = HashSet<String>()
 
     init {
         ast.each(0) { n -> if (ast.kind(n) == CLASS || ast.kind(n) == OBJECT_DECLARATION) type(n, prefix() + ast.name(n)) else declaration(n, file.facade) }
@@ -17,8 +18,11 @@ internal class LocalNames(private val file: SourceFile) {
     /** The name of a class or callable reference at a node. */
     fun of(n: Int): String = names[n] ?: decline("local class without a name")
 
+    /** Whether the number in the name stands for something in the source. */
+    fun isTaken(name: String): Boolean = name in taken
+
     private fun prefix() = if (file.pack.isEmpty()) "" else file.pack + "/"
-    private fun number(around: String): String = around + "$" + counts.merge(around.uppercase(), 1, Int::plus)
+    private fun number(around: String): String = (around + "$" + counts.merge(around.uppercase(), 1, Int::plus)).also { taken.add(it) }
     private fun children(n: Int, around: String) = ast.each(n) { walk(it, around) }
 
     private fun type(n: Int, own: String) {
@@ -39,7 +43,12 @@ internal class LocalNames(private val file: SourceFile) {
 
     private fun declaration(n: Int, around: String) {
         when (ast.kind(n)) {
-            FUNCTION -> children(n, ast.name(n).let { if (it.isEmpty()) number(around) else around + "$" + sanitize(it) })
+            FUNCTION -> {
+                val own = ast.name(n).let { if (it.isEmpty()) number(around) else around + "$" + sanitize(it) }
+                // The class that keeps the state of a suspend function.
+                if (ast.modifier(n, KW_SUSPEND)) number(own)
+                children(n, own)
+            }
             PROPERTY -> {
                 val own = around + "$" + sanitize(ast.name(n))
                 // A delegated property can need a class of its own.

@@ -3,4 +3,5 @@
 # Arguments are test data paths relative to the checkout, then runner options.
 set -euo pipefail
 source "$(dirname "$0")/harness.sh"
-run_harness DirectBoxRunnerKt box-report.tsv "$root/tests/box/passing.txt" compiler/testData/codegen/box "$@"
+run_harness DirectBoxRunnerKt box-report.tsv "$root/tests/box/passing.txt" \
+    "compiler/testData/codegen/box compiler/direct-jvm/testData/box" "$@"
