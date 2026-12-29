@@ -18,13 +18,15 @@ class DirectCompiler {
     /** Forgets the libraries, for a classpath whose content can change. */
     fun forget() = libraries.clear()
 
-    fun compile(classpath: List<Path>, moduleName: String, sources: List<Path>): Map<String, ByteArray> = try {
-        run(classpath, moduleName, sources)
+    /** The markers in [optIn] need no opt-in in the module, as with the option `-opt-in`. */
+    @JvmOverloads
+    fun compile(classpath: List<Path>, moduleName: String, sources: List<Path>, optIn: Set<String> = emptySet()): Map<String, ByteArray> = try {
+        run(classpath, moduleName, sources, optIn)
     } catch (_: StackOverflowError) {
         decline("nested too deeply")
     }
 
-    private fun run(classpath: List<Path>, moduleName: String, sources: List<Path>): Map<String, ByteArray> {
+    private fun run(classpath: List<Path>, moduleName: String, sources: List<Path>, optIn: Set<String>): Map<String, ByteArray> {
         val library = libraries.getOrPut(classpath) {
             val (standard, others) = classpath.partition { it.fileName.toString().startsWith("kotlin-stdlib") }
             if (standard.isEmpty()) decline("no standard library")
@@ -39,7 +41,7 @@ class DirectCompiler {
                 throw Decline("syntax: ${e.message}")
             }
         }
-        val module = Module(moduleName, library)
+        val module = Module(moduleName, library, optIn)
         module.bodies = ModuleBodies(module)
         module.add(trees)
         module.bodies.resolveAll()

@@ -312,6 +312,10 @@ class Infer {
         is VarType -> emptyList()
     }
 
+    /** What a value is that one of several type checks let pass. Unlike a value of one of two expressions it keeps `*`. */
+    fun joinChecked(types: List<Type>): Type { checked = true; return join(types).also { checked = false } }
+    private var checked = false
+
     /** What the parts of an intersection have in common. */
     fun common(t: InterType): Type = join(t.parts).let { if (it is InterType) common(it) else it }
 
@@ -321,6 +325,7 @@ class Infer {
         val args = symbol.params.indices.map { i ->
             val column = views.map { it.args[i] }
             if (column.all { it == column[0] }) return@map column[0]
+            if (checked && column.all { a -> a.type.let { it is CapturedType && it.arg.variance == Variance.STAR } }) return@map Arg(Variance.STAR, Builtins.anyOrNull)
             if (joining > 3) return@map Arg(Variance.STAR, Builtins.anyOrNull)
             joining++
             try {

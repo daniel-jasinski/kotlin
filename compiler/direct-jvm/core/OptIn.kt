@@ -123,9 +123,11 @@ internal fun Module.markerLevel(c: ClassSymbol): String? {
 /** Refuses a use at [n] unless the code around it has every marker the use needs. */
 internal fun Module.checkUse(file: SourceFile, n: Int, needs: Needs) {
     if (needs === Needs.none) return
-    for (marker in needs.own) if (!optedIn(file, marker, n, false)) decline(if (marker == FORBIDDEN) "deprecated declaration" else "opt-in required")
-    for (marker in needs.types) if (!optedIn(file, marker, n, true)) decline(if (marker == FORBIDDEN) "deprecated declaration" else "opt-in required")
+    for (marker in needs.own) if (!optedIn(file, marker, n, false)) refuse(marker)
+    for (marker in needs.types) if (!optedIn(file, marker, n, true)) refuse(marker)
 }
+
+private fun refuse(marker: String): Nothing = decline(if (marker == FORBIDDEN) "deprecated declaration" else "opt-in required: $marker")
 
 /**
  * Whether the file, the declaration at [n] or one around it opts in to a
@@ -134,6 +136,7 @@ internal fun Module.checkUse(file: SourceFile, n: Int, needs: Needs) {
  */
 private fun Module.optedIn(file: SourceFile, marker: String, n: Int, whole: Boolean): Boolean {
     if (marker == FORBIDDEN) return false
+    if (marker.replace('/', '.').replace('$', '.') in optIn) return true
     val ast = file.ast
     fun holds(list: Int) = ast.children(list, ANNOTATION_ENTRY).any { a -> opens(file, a, marker) }
     var found = false

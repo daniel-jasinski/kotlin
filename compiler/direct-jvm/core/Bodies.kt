@@ -608,7 +608,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             loops.removeLast()
             checkLoopAssignments(before)
             val endless = condition is Const && condition.value == true
-            flow = if (endless) (if (loop.broken == null) flow.end() else loop.broken!!) else join(exit.withAssignments(before), loop.broken)
+            flow = if (endless) (if (loop.broken == null) flow.end() else loop.broken!!) else exit.withAssignments(before).join(loop.broken)
             return loop
         }
         val loop = Loop(null, label, true)
@@ -627,7 +627,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             }
             val condition = conditionOf(n)
             loop.test = condition
-            flow = join(condition.no ?: flow, loop.broken)
+            flow = (condition.no ?: flow).join(loop.broken)
             if (condition is Const && condition.value == true) flow = loop.broken ?: flow.end()
         }
         loops.removeLast()
@@ -635,7 +635,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return loop
     }
 
-    private fun join(a: Flow, b: Flow?): Flow = if (b == null) a else a.join(b)
+    private fun Flow.join(other: Flow?): Flow = if (other == null) this else join(other, ::shared)
+
+    /** What a value of one of two types is in any case. A class that is out of sight here does not count. */
+    private fun shared(a: List<Type>, b: List<Type>): List<Type> {
+        val t = infer.joinChecked(listOf(a, b).map { if (it.size == 1) it[0] else InterType(it) })
+        val parts = if (t is InterType) t.parts else listOf(t)
+        return if (parts.all { p -> memberTypes(p).all { module.visible(it.symbol, scope, file) } }) parts.filter { it != Builtins.anyOrNull } else emptyList()
+    }
 
     private fun checkLoopAssignments(before: Flow) {
         // An outer value assigned in a loop would be assigned again on the next turn.
@@ -736,7 +743,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         loops.removeLast()
         checkLoopAssignments(before)
-        flow = join(before, loop.broken)
+        flow = before.join(loop.broken)
         for (e in out) if (e.line == 0) e.line = ast.line(ast.start(n))
         Block(out, Builtins.unit)
     }
@@ -769,7 +776,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val label = label(n)
         val loop = (if (label == null) loops.lastOrNull() else loops.lastOrNull { it.label == label }) ?: decline("jump outside a loop")
         if (loop.frame !== frame) decline("jump out of a lambda")
-        if (next) loop.continued = join(flow, loop.continued) else loop.broken = join(flow, loop.broken)
+        if (next) loop.continued = flow.join(loop.continued) else loop.broken = flow.join(loop.broken)
         flow = flow.end()
         return Jump(loop, next)
     }
@@ -811,7 +818,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         // K2 settles the result of such a lambda before the body of the builder.
         if (builds != before && target.isLambda && (expected == null || expected.mentionsVar()) && ast.parent(n).let { ast.kind(it) != BLOCK || ast.last(it) != n || ast.kind(ast.parent(it)) != FUNCTION_LITERAL }) decline("return of a builder call")
         if (operand >= 0) target.explicit.add(value!!.type)
-        target.exit = join(flow, target.exit)
+        target.exit = flow.join(target.exit)
         flow = flow.end()
         return Return(target, value)
     }
@@ -2081,7 +2088,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val list = ast.child(n, TYPE_ARGUMENT_LIST)
         val types = if (list < 0) null else ast.children(list, TYPE_PROJECTION).map {
             if (ast.has(it, MUL) || ast.has(it, MODIFIER_LIST)) decline("projected type argument")
-            written(ast.child(it, TYPE_REFERENCE))
+            val written = ast.child(it, TYPE_REFERENCE)
+            if (ast.raw(written) == "_") INFERRED else written(written)
         }
         // The receiver is read before the arguments, so nothing they reveal about it counts.
         val after = flow
@@ -2111,8 +2119,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         (a.candidate.dispatch as? GetLocal)?.local?.let { l -> if (l.inlineable && l.param?.crossinline == false && !inlineUpTo(l.owner as Frame)) decline("inline parameter used in a lambda that is not inlined") }
         onlyInput(fn, a)
-        if (types == null) { fn.result; if (fn.typeParams.any { it.named }) decline("not enough information to infer a type") }
-        reified(fn, a, types)
+        if (types == null || INFERRED in types) { fn.result; if (fn.typeParams.any { it.named }) decline("not enough information to infer a type") }
+        reified(fn, a)
         fn.owner?.let { if (fn.isConstructor && it.modality != Modality.FINAL && it.modality != Modality.OPEN && !a.candidate.viaSuper) decline("instance of an abstract class") }
         open.addAll(a.vars)
         val extra = if (a.candidate.invoke && a.candidate.receiver != null && fn.receiver == null) 1 else 0
@@ -2134,6 +2142,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (e is GetLocal && e.local.inlineable && e.local.param?.crossinline == false && p.crossinline && fn.isInline) decline("inline parameter passed as crossinline")
             if (e is LambdaExpr && infer.zonk(wanted).let { it is VarType && it.v.uppers.any { u -> u is ClassType && u.symbol is FunctionClass } }) decline("anonymous function for a bounded parameter")
             if (e is Deferred) {
+                // K2 resolves a lambda that a lambda returns at another time then.
+                if (types != null && INFERRED in types && functionType(infer.zonk(wanted), null)?.args?.last()?.type?.let { infer.zonk(it) }.let { it is ClassType && it.symbol is FunctionClass && it.mentionsVar() }) decline("inferred type argument with a lambda that returns a lambda")
                 val inlined = expands(fn, slot)
                 val once = inPlace(fn, slot)
                 if (once == 2) onceNodes.add(e.node)
@@ -2160,11 +2170,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val inOrder = written.indices.all { it == 0 || written[it] > written[it - 1] }
         val order = if (inOrder) null else (a.contexts.indices + written).toIntArray()
         val result = a.result
-        val typeArgs = if (types != null) types else a.vars.map { it.type as Type }
         val e: Expr = when {
             fn.intrinsic == "sam" -> SamOrLambda(values[0]!!, result)
             fn.isConstructor -> New(fn, a.candidate.dispatch, values, result).also { it.order = order; it.paramTypes = a.paramTypes }
-            else -> Call(called(fn, values), a.candidate.dispatch, if (extra == 1) null else a.candidate.receiver, values, result, typeArgs, a.candidate.viaSuper).also {
+            else -> Call(called(fn, values), a.candidate.dispatch, if (extra == 1) null else a.candidate.receiver, values, result, a.typeArgs, a.candidate.viaSuper).also {
                 it.order = order
                 it.paramTypes = a.paramTypes
                 it.receiverType = fn.receiver?.let { r -> a.subst(r) }
@@ -2214,7 +2223,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     /** Arguments of reified parameters must be known at run time. */
-    private fun reified(fn: FunctionSymbol, a: Applied, types: List<Type>?) {
+    private fun reified(fn: FunctionSymbol, a: Applied) {
         if (a.candidate.alias != null) {
             if (fn.owner?.id == "kotlin/Array") later { known(infer.zonk(a.paramTypes[1]).classType!!.args.last().type.let { val z = infer.zonk(it); if (z is FlexType) z.lower else z }) }
             return
@@ -2222,7 +2231,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val params = if (fn.isConstructor) (if (fn.owner!!.id == "kotlin/Array") fn.owner!!.params else return) else fn.typeParams
         for ((i, p) in params.withIndex()) {
             if (!p.reified && !fn.isConstructor) continue
-            val t = types?.get(i) ?: a.vars[i].type
+            val t = a.typeArgs[i]
             later {
                 val z = infer.zonk(t).let { if (it is FlexType) it.lower else it }
                 if (!(z.nullable && z.isClass("kotlin/Nothing") && fn.isTypeOf)) known(z)

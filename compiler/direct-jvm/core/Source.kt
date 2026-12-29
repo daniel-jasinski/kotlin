@@ -218,7 +218,7 @@ internal fun SourceFile.sees(s: CallableSymbol): Boolean = !s.hidden && when (s.
     else -> true
 }
 
-class Module(val name: String, val library: Library) {
+class Module(val name: String, val library: Library, val optIn: Set<String>) {
     val files = ArrayList<SourceFile>()
     private val classes = HashMap<String, SourceClass>()
     private val aliases = HashMap<String, AliasSymbol>()

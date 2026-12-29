@@ -58,12 +58,21 @@ internal class Shape(private val ast: Ast) {
         if ((start until end).any { ast.text[it] != '_' }) return
         val holder = ast.parent(n)
         val unused = end - start == 1 && when (ast.kind(holder)) {
+            REFERENCE_EXPRESSION -> inferred(holder)
             DESTRUCTURING_DECLARATION_ENTRY -> true
             PROPERTY -> ast.kind(ast.parent(holder)).let { it == BLOCK || it == WHEN } && ast.has(holder, KW_VAL) && ast.has(holder, EQ) && !ast.has(holder, PROPERTY_DELEGATE)
             VALUE_PARAMETER -> ast.kind(ast.parent(holder)).let { it == CONTEXT_PARAMETER_LIST || it == FOR } || ast.kind(ast.parent(ast.parent(holder))).let { it == FUNCTION_LITERAL || it == CATCH || it == PROPERTY_ACCESSOR || it == FUNCTION && !ast.has(ast.parent(ast.parent(holder)), IDENTIFIER) }
             else -> false
         }
         if (!unused) decline("reserved name")
+    }
+
+    /** Whether the name at [n] is a whole type argument of a call. */
+    private fun inferred(n: Int): Boolean {
+        val type = ast.parent(ast.parent(n))
+        val p = ast.parent(type)
+        return ast.kind(ast.parent(n)) == USER_TYPE && ast.kind(type) == TYPE_REFERENCE && ast.raw(type) == "_" && ast.kind(p) == TYPE_PROJECTION && !ast.has(p, MODIFIER_LIST) &&
+            ast.kind(ast.parent(ast.parent(p))) == CALL_EXPRESSION
     }
 
     private fun functionType(n: Int) {

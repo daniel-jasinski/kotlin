@@ -9,10 +9,10 @@ import org.jetbrains.kotlin.direct.DirectCompiler
  * compiler and the test framework against the unshaded one. The facade calls
  * [compile] reflectively, and only JDK types cross the boundary.
  *
- * A request is the classpath, the module name and then the source paths. The
- * result maps each output path to its bytes. A refusal is reported as an
- * [UnsupportedOperationException] whose message starts with [DECLINED],
- * followed by the reason. Every other exception is a defect.
+ * A request is the classpath, the module name, the opt-in markers and then
+ * the source paths. The result maps each output path to its bytes. A refusal
+ * is reported as an [UnsupportedOperationException] whose message starts with
+ * [DECLINED], followed by the reason. Every other exception is a defect.
  */
 class DirectBridge {
     // A compiler serves one thread.
@@ -24,7 +24,7 @@ class DirectBridge {
         // A jar does not change during a run. A directory holds the fresh output of another test module.
         val stable = classpath.all { it.toString().endsWith(".jar") }
         return try {
-            compiler.compile(classpath, request[1], request.drop(2).map { Path.of(it) })
+            compiler.compile(classpath, request[1], request.drop(3).map { Path.of(it) }, request[2].split(' ').toSet())
         } catch (e: Decline) {
             throw UnsupportedOperationException("$DECLINED${e.reason.lineSequence().first()}")
         } finally {

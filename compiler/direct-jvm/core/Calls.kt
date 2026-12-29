@@ -29,8 +29,11 @@ class Candidate(
 /** A candidate with its arguments matched to parameters and its type parameters replaced by variables. */
 class Applied(
     val candidate: Candidate, val slots: IntArray, val vars: List<InferVar>, val subst: Subst, val paramTypes: List<Type>, val result: Type, val defaults: Boolean,
-    val direct: Boolean, val contexts: List<Expr>,
+    val typeArgs: List<Type>, val contexts: List<Expr>,
 )
+
+/** Stands for `_` among the type arguments of a call. */
+internal val INFERRED: Type = InferVar(TypeParam("_", Variance.INV)).type
 
 /** Overload resolution and type inference for the calls of one body. */
 abstract class CallResolver(val module: Module, val file: SourceFile) {
@@ -476,13 +479,14 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         }
 
         val generic = if (c.alias != null) c.alias.params else if (fn.isConstructor && fn.owner != null) constructorParams(c) else fn.typeParams
-        val vars = if (types == null) generic.map { InferVar(it) } else emptyList()
-        val own = Subst.of(generic, if (types == null) vars.map { it.type } else types)
+        val vars = ArrayList<InferVar>()
+        val typeArgs = generic.mapIndexed { i, p -> types?.get(i)?.takeIf { it !== INFERRED } ?: InferVar(p).also { vars.add(it) }.type }
+        val own = Subst.of(generic, typeArgs)
         val outer = c.owner?.let { if (fn.isConstructor) Subst.of(it.symbol.params, it.args.map { a -> a.type }) else substOf(it) } ?: Subst.NONE
         val subst = if (c.alias != null) aliased(c, own) else if (own === Subst.NONE) outer else if (outer === Subst.NONE) own else own.then(outer)
         for ((i, p) in generic.withIndex()) for (bound in p.bounds) if (bound != Builtins.anyOrNull) {
             val b = subst(bound)
-            if (!infer.sub(if (types == null) vars[i].type else types[i], b)) return null
+            if (!infer.sub(typeArgs[i], b)) return null
         }
         if (c.alias != null) for (p in fn.owner?.params ?: fn.typeParams) for (bound in p.bounds) if (bound != Builtins.anyOrNull && !infer.sub(subst(ParamType(p, false)), subst(bound))) return null
         for (v in vars) v.bounds = v.uppers.size
@@ -501,7 +505,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         }
         val values = (0 until contexts).map { contextValue(paramTypes[it]) ?: return null }
         val result = subst(fn.result).let { if (c.alias != null && it is ClassType) ClassType(it.symbol, it.args, it.nullable, it.ext, Written(c.alias, c.alias.params.map { p -> Arg(Variance.INV, own(ParamType(p, false))) }, false), it.contexts) else it }
-        return Applied(c, slots, vars, subst, paramTypes, result, defaults, types != null || vars.isEmpty(), values)
+        return Applied(c, slots, vars, subst, paramTypes, result, defaults, typeArgs, values)
     }
 
     /**

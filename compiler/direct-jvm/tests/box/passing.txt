@@ -2,6 +2,7 @@
 # stops passing or an unlisted test passes; "--update" adds tests and never removes one.
 compiler/direct-jvm/testData/box/aliasConstructors.kt
 compiler/direct-jvm/testData/box/bareTypes.kt
+compiler/direct-jvm/testData/box/commonSmartCasts.kt
 compiler/direct-jvm/testData/box/contextParameters.kt
 compiler/direct-jvm/testData/box/dataObjects.kt
 compiler/direct-jvm/testData/box/delegatedExtensions.kt
@@ -9,12 +10,14 @@ compiler/direct-jvm/testData/box/deprecationLevels.kt
 compiler/direct-jvm/testData/box/destructuringForms.kt
 compiler/direct-jvm/testData/box/explicitBackingFields.kt
 compiler/direct-jvm/testData/box/genericReferences.kt
+compiler/direct-jvm/testData/box/inferredTypeArguments.kt
 compiler/direct-jvm/testData/box/inlineDefaultLambdas.kt
 compiler/direct-jvm/testData/box/inlineProperties.kt
 compiler/direct-jvm/testData/box/inlinedReferences.kt
 compiler/direct-jvm/testData/box/javaCollections.kt
 compiler/direct-jvm/testData/box/lambdaResults.kt
 compiler/direct-jvm/testData/box/literalsInBranches.kt
+compiler/direct-jvm/testData/box/moduleOptIn.kt
 compiler/direct-jvm/testData/box/namedVarargs.kt
 compiler/direct-jvm/testData/box/optInMarkers.kt
 compiler/direct-jvm/testData/box/overloadByLambdaResult.kt
@@ -5525,6 +5528,7 @@ compiler/testData/codegen/box/regressions/kt5786_privateWithDefault.kt
 compiler/testData/codegen/box/regressions/kt5953.kt
 compiler/testData/codegen/box/regressions/kt6153.kt
 compiler/testData/codegen/box/regressions/kt68727.kt
+compiler/testData/codegen/box/regressions/kt71119.kt
 compiler/testData/codegen/box/regressions/kt7401.kt
 compiler/testData/codegen/box/regressions/kt789.kt
 compiler/testData/codegen/box/regressions/kt79516.kt
@@ -5988,6 +5992,8 @@ compiler/testData/codegen/box/unaryOp/callWithCommonType.kt
 compiler/testData/codegen/box/unaryOp/intrinsic.kt
 compiler/testData/codegen/box/unaryOp/intrinsicNullable.kt
 compiler/testData/codegen/box/underscoredTypeArguments/backTicked.kt
+compiler/testData/codegen/box/underscoredTypeArguments/lambdaInputType.kt
+compiler/testData/codegen/box/underscoredTypeArguments/simple.kt
 compiler/testData/codegen/box/unit/UnitValue.kt
 compiler/testData/codegen/box/unit/closureReturnsNullableUnit.kt
 compiler/testData/codegen/box/unit/ifElse.kt
@@ -6879,6 +6885,7 @@ compiler/testData/codegen/boxJvm/reflection/annotations/spread.kt
 compiler/testData/codegen/boxJvm/reflection/builtins/charSequenceAndNumber.kt
 compiler/testData/codegen/boxJvm/reflection/builtins/charSequenceAndNumberIntersectionOverride.kt
 compiler/testData/codegen/boxJvm/reflection/builtins/collections.kt
+compiler/testData/codegen/boxJvm/reflection/builtins/constructors.kt
 compiler/testData/codegen/boxJvm/reflection/builtins/enumNameOrdinal.kt
 compiler/testData/codegen/boxJvm/reflection/builtins/functionClassMembers.kt
 compiler/testData/codegen/boxJvm/reflection/builtins/kotlinCollectionSubclasses.kt
@@ -7092,6 +7099,7 @@ compiler/testData/codegen/boxJvm/reflection/mapping/types/inlineClassInSignature
 compiler/testData/codegen/boxJvm/reflection/mapping/types/inlineClassPrimaryVal.kt
 compiler/testData/codegen/boxJvm/reflection/mapping/types/innerGenericTypeArgument.kt
 compiler/testData/codegen/boxJvm/reflection/mapping/types/memberFunctions.kt
+compiler/testData/codegen/boxJvm/reflection/mapping/types/oldReflectWithoutKTypeParameterBase.kt
 compiler/testData/codegen/boxJvm/reflection/mapping/types/overrideAnyWithPrimitive.kt
 compiler/testData/codegen/boxJvm/reflection/mapping/types/parameterizedTypeArgument.kt
 compiler/testData/codegen/boxJvm/reflection/mapping/types/parameterizedTypes.kt
@@ -7325,6 +7333,7 @@ compiler/testData/codegen/boxJvm/typeMapping/genericTypeWithNothing.kt
 compiler/testData/codegen/boxJvm/typeMapping/kt309.kt
 compiler/testData/codegen/boxJvm/typeMapping/typeParameterMultipleBounds.kt
 compiler/testData/codegen/boxJvm/typealias/outerClassArgumentsThroughTypealias.kt
+compiler/testData/codegen/boxJvm/underscoredTypeArguments/dependentTypeParameters.kt
 compiler/testData/codegen/boxJvm/unsignedTypes/jvm8Intrinsics/unsignedIntCompare_jvm8.kt
 compiler/testData/codegen/boxJvm/unsignedTypes/jvm8Intrinsics/unsignedIntDivide_jvm8.kt
 compiler/testData/codegen/boxJvm/unsignedTypes/jvm8Intrinsics/unsignedIntRemainder_jvm8.kt

@@ -5,10 +5,12 @@ import java.net.URLClassLoader
 import java.util.concurrent.Executors
 import org.jetbrains.kotlin.cli.jvm.config.jvmClasspathRoots
 import org.jetbrains.kotlin.cli.jvm.config.jvmModularRoots
+import org.jetbrains.kotlin.config.AnalysisFlags
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.config.JvmDefaultMode
 import org.jetbrains.kotlin.config.LanguageFeature
 import org.jetbrains.kotlin.config.LanguageVersionSettingsImpl
+import org.jetbrains.kotlin.config.languageVersionSettings
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.ASSERTIONS_MODE
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.JDK_KIND
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.LAMBDAS
@@ -47,7 +49,8 @@ internal object DirectCompiler {
     private val entry: Method by lazy { bridge.javaClass.getMethod("compile", Array<String>::class.java) }
 
     fun compile(input: DirectInput): Map<String, ByteArray> {
-        val request = listOf(input.classpath.joinToString(File.pathSeparator) { it.absolutePath }, input.module.name) +
+        val optIn = input.configuration.languageVersionSettings.getFlag(AnalysisFlags.optIn)
+        val request = listOf(input.classpath.joinToString(File.pathSeparator) { it.absolutePath }, input.module.name, optIn.joinToString(" ")) +
             input.sources.map { it.absolutePath }
         val result = try {
             entry.invoke(bridge, request.toTypedArray())
