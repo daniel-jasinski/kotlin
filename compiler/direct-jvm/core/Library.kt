@@ -31,6 +31,7 @@ class AliasSymbol(val id: String, val params: List<TypeParam>, expand: () -> Typ
     var visibility = Visibility.PUBLIC
     var file: SourceFile? = null
     var node = -1
+    var optIn: List<String> = emptyList()
     private var expanding = false
     val target: Type by lazy(LazyThreadSafetyMode.PUBLICATION) {
         if (expanding && file != null) decline("recursive alias")
@@ -156,15 +157,18 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
         }
     }
 
-    private val markers = ConcurrentHashMap<String, Boolean>()
+    private val markers = ConcurrentHashMap<String, String>()
     internal val rules = ConcurrentHashMap<String, AnnotationRules>()
 
     /** Whether the annotation class is an opt-in requirement whose violation is an error. */
-    fun isOptInMarker(desc: String): Boolean = markers.getOrPut(desc) {
-        val bytes = if (desc.startsWith("Lorg/jetbrains/annotations/")) null else path.read(desc.substring(1, desc.length - 1) + ".class")
+    fun isOptInMarker(desc: String): Boolean = markerLevel(desc.substring(1, desc.length - 1)) == "ERROR"
+
+    /** The level of an opt-in requirement, null for any other annotation class. */
+    fun markerLevel(name: String): String? = markers.getOrPut(name) {
+        val bytes = if (name.startsWith("org/jetbrains/annotations/")) null else path.read("$name.class")
         val marker = bytes?.let { ClassFile(it) }?.annotations?.find { it.desc == "Lkotlin/RequiresOptIn;" }
-        marker != null && marker.values["level"] != "WARNING"
-    }
+        if (marker == null) "" else marker.values["level"] as String? ?: "ERROR"
+    }.ifEmpty { null }
 
     internal fun idOf(id: org.jetbrains.kotlin.name.ClassId): String =
         id.packageFqName.asString().replace('.', '/') + "/" + id.relativeClassName.asString()
@@ -201,7 +205,7 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
             for (s in sources) for (a in s.proto!!.typeAliasList) {
                 val alias = s.names.getString(a.name)
                 val scope = s.scope(a.typeParameterList, null)
-                index[alias] = AliasSymbol("$name/$alias", scope.own) { scope.type(a.expandedType(s.table)) }
+                index[alias] = AliasSymbol("$name/$alias", scope.own) { scope.type(a.expandedType(s.table)) }.also { it.optIn = s.optIn(a) }
             }
             index
         }

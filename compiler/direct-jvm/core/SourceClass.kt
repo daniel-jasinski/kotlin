@@ -53,6 +53,8 @@ class SourceClass(
         }
     }
 
+    override val optIn: List<String> by lazy(LazyThreadSafetyMode.NONE) { module.markers(file, node, outside) + outer?.optIn.orEmpty() }
+
     private var holding = false
     override val underlying: Type? by lazy(LazyThreadSafetyMode.NONE) {
         if (!value) return@lazy null

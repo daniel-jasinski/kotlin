@@ -1,0 +1,3 @@
+// K2: this declaration needs opt-in. Its usage must be marked with '@kotlin.ExperimentalStdlibApi' or '@OptIn(kotlin.ExperimentalStdlibApi::cla...
+import kotlin.time.*
+@ExperimentalStdlibApi class C { class N }; @OptIn(ExperimentalStdlibApi::class) val n = C.N(); val k = n

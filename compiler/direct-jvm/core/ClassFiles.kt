@@ -106,7 +106,12 @@ class ClassFileField(val access: Int, val name: String, val desc: String, val si
 }
 
 class AnnotationData(val desc: String, val visible: Boolean = true) {
-    val values = HashMap<String, Any?>(2)
+    /** The arguments. An enum entry is there by its name, and the class of it is in [enums]. */
+    val values = LinkedHashMap<String, Any?>(2)
+    val enums = HashMap<String, String>(0)
+
+    /** The JVM name of the annotation class. */
+    val name: String get() = desc.substring(1, desc.length - 1)
 }
 
 /** A class file without its code. */
@@ -181,15 +186,16 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION) {
 
     internal class Values(private val data: AnnotationData) : AnnotationVisitor(Opcodes.API_VERSION) {
         override fun visit(name: String?, value: Any?) { data.values[name ?: "value"] = value }
-        override fun visitEnum(name: String?, descriptor: String, value: String) { data.values[name ?: "value"] = value }
+        override fun visitEnum(name: String?, descriptor: String, value: String) { data.values[name ?: "value"] = value; data.enums[name ?: "value"] = descriptor }
         override fun visitArray(name: String?): AnnotationVisitor {
             val list = ArrayList<Any?>()
             data.values[name ?: "value"] = list
             return object : AnnotationVisitor(Opcodes.API_VERSION) {
                 override fun visit(name: String?, value: Any?) { list.add(value) }
-                override fun visitEnum(name: String?, descriptor: String, value: String) { list.add(value) }
+                override fun visitEnum(at: String?, descriptor: String, value: String) { list.add(value); data.enums[name ?: "value"] = descriptor }
+                override fun visitAnnotation(at: String?, descriptor: String): AnnotationVisitor = AnnotationData(descriptor).let { list.add(it); Values(it) }
             }
         }
-        override fun visitAnnotation(name: String?, descriptor: String): AnnotationVisitor? = null
+        override fun visitAnnotation(name: String?, descriptor: String): AnnotationVisitor = AnnotationData(descriptor).let { data.values[name ?: "value"] = it; Values(it) }
     }
 }

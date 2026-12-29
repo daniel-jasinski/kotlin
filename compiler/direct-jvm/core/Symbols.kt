@@ -35,6 +35,12 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
     open val sealedInheritors: List<ClassSymbol>? get() = null
     open val entries: List<PropertySymbol> get() = emptyList()
 
+    /** The opt-in markers of the class and of those around it. */
+    open val optIn: List<String> get() = emptyList()
+
+    /** The opt-in markers a direct subclass needs. */
+    open val subclassOptIn: List<String> get() = emptyList()
+
     /** Whether the class has `@RestrictsSuspension`. */
     open val restrictsSuspension: Boolean get() = false
 
@@ -219,7 +225,12 @@ sealed class CallableSymbol(val name: String) {
 
     /** Set for an extension that wins over a member. */
     var hidesMembers = false
+    /** The opt-in markers a library puts on the declaration, see [Module.needs]. */
     var optIn: List<String> = emptyList()
+    internal var needs: Needs? = null
+
+    /** What [Module.ownOnly] found out. */
+    var ownOnly: Boolean? = null
 
     /** The class file with the bytecode of an inline member, when it is not [jvmOwner]. */
     var body: String? = null
@@ -230,6 +241,9 @@ sealed class CallableSymbol(val name: String) {
     var returnStatus: org.jetbrains.kotlin.metadata.ProtoBuf.ReturnValueStatus? = null
     var notes: List<Note> = emptyList()
     val deprecated: Boolean get() = notes.any { it.id == "kotlin/Deprecated" }
+
+    /** Whether the member of a source is there only for code that is already compiled. */
+    val isHidden: Boolean get() = hidden && origin == Origin.SOURCE
 
     /** Whether nothing can override the member, whatever its declaration says. */
     val closed: Boolean get() = modality == Modality.FINAL || (owner as? SourceClass)?.let { it.modality == Modality.FINAL && it.kind != ClassKind.ENUM || it.kind == ClassKind.OBJECT } == true

@@ -308,6 +308,9 @@ class Module(val name: String, val library: Library) {
         return typeOf(file, type, scope, suspends = true)
     }
 
+    /** Set while the variance rules look at a type, which skip what has `@UnsafeVariance`. */
+    var unchecked = false
+
     fun typeOf(file: SourceFile, n: Int, scope: Scope, suspends: Boolean = false): Type {
         val ast = file.ast
         if (n < 0) decline("absent type")
@@ -317,7 +320,7 @@ class Module(val name: String, val library: Library) {
                 if (ast.has(modifiers, KW_SUSPEND)) return suspendType(file, n, scope)
                 ast.each(modifiers) {
                     when (ast.kind(it)) {
-                        ANNOTATION_ENTRY -> if (annotationName(ast, it) != "UnsafeVariance") decline("type annotation")
+                        ANNOTATION_ENTRY -> if (annotationName(ast, it) != "UnsafeVariance") decline("type annotation") else if (unchecked) return Builtins.any
                         else -> decline("type modifier")
                     }
                 }
@@ -351,14 +354,21 @@ class Module(val name: String, val library: Library) {
         }
     }
 
-    private fun userType(file: SourceFile, n: Int, scope: Scope): Type {
-        val ast = file.ast
+    /** The class, alias or type parameter that a type names, without its arguments. */
+    fun named(file: SourceFile, n: Int, scope: Scope): Any? = named(file.ast, chain(file.ast, n), scope)
+
+    /** The parts of a type with dots in its name, outermost first. */
+    private fun chain(ast: Ast, n: Int): List<Int> {
         val names = ArrayList<Int>()
         var level = n
         while (level >= 0) {
             names.add(0, level)
             level = ast.child(level, USER_TYPE)
         }
+        return names
+    }
+
+    private fun named(ast: Ast, names: List<Int>, scope: Scope): Any? {
         fun name(i: Int) = ast.name(ast.child(names[i], REFERENCE_EXPRESSION))
         var at = 0
         var found: Any? = classifier(name(0), scope)
@@ -372,11 +382,25 @@ class Module(val name: String, val library: Library) {
             at++
             found = (found as? ClassSymbol ?: decline("qualified type")).nested(name(at))
         }
-        if (found == null) decline("unresolved type: ${name(at)}")
+        return found
+    }
+
+    private fun userType(file: SourceFile, n: Int, scope: Scope): Type {
+        val ast = file.ast
+        val names = chain(ast, n)
+        val found = named(ast, names, scope) ?: decline("unresolved type: ${ast.name(ast.child(names.last(), REFERENCE_EXPRESSION))}")
         // Own arguments come first, then those of the outer classes.
         val args = ArrayList<Arg>()
         for (i in names.lastIndex downTo 0) for (p in ast.children(ast.child(names[i], TYPE_ARGUMENT_LIST), TYPE_PROJECTION)) args.add(projection(file, p, scope))
-        return instantiate(found, args, scope, file).also { if (it.hasEmptyArray()) decline("array of Nothing") }
+        return instantiate(found, args, scope, file).also { if (it.hasEmptyArray()) decline("array of Nothing"); mentioned(file, n, found, it) }
+    }
+
+    private fun mentioned(file: SourceFile, n: Int, found: Any, type: Type) {
+        val ast = file.ast
+        val needed = if (found is AliasSymbol) found.optIn + ArrayList<String>().also { markers(type, it) } else (found as? ClassSymbol)?.optIn.orEmpty()
+        if (needed.isNotEmpty()) checkUse(file, n, Needs(emptyList(), needed))
+        val c = type.classType?.symbol
+        if (c?.kind == ClassKind.ANNOTATION && markerLevel(c) != null && ast.kind(ast.parent(ast.parent(ast.parent(n)))) != ANNOTATION_ENTRY) decline("opt-in marker as a type")
     }
 
     private fun projection(file: SourceFile, p: Int, scope: Scope): Arg {
@@ -534,25 +558,36 @@ class Module(val name: String, val library: Library) {
 
     /** Annotations with a meaning the compiler has to give them, or none at run time. Others need output it does not write. */
     fun checkAnnotation(ast: Ast, n: Int): String = annotationName(ast, n).also {
-        if (it == "Deprecated") deprecation(ast, ast.child(n, VALUE_ARGUMENT_LIST), true)
+        if (it == "Deprecated") deprecation(ast, n, true)
         if (it == "Suppress") for (a in ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT)) if (!plainText(ast, ast.last(a))) decline("annotation argument")
         if (it == "JvmName") stringArgument(ast, n).let { name -> if (name.isNullOrEmpty() || name.any { c -> c in ".;[]/<>:\\" }) decline("illegal JVM name") }
     }
 
-    /** Only a message, a replacement and the default level say nothing about how uses compile. */
-    private fun deprecation(ast: Ast, list: Int, outer: Boolean) {
+    /** Checks what `@Deprecated` says. A level other than the default changes how uses resolve, so that only some declarations can have it. */
+    private fun deprecation(ast: Ast, n: Int, outer: Boolean) {
+        val list = ast.child(n, VALUE_ARGUMENT_LIST)
+        val given = HashSet<String>()
         for ((i, a) in ast.children(list, VALUE_ARGUMENT).withIndex()) {
             val e = ast.last(a)
             val name = ast.child(a, VALUE_ARGUMENT_NAME).let { if (it < 0) null else ast.name(ast.last(it)) }
             val fine = when {
                 ast.has(a, MUL) -> false
+                outer && ast.kind(e) == DOT_QUALIFIED_EXPRESSION && (if (name == null) i == 2 else name == "level") ->
+                    level(ast, e) == "WARNING" || level(ast, e) != null && ast.kind(ast.parent(ast.parent(n))) in setOf(FUNCTION, PROPERTY, CLASS, OBJECT_DECLARATION)
                 plainText(ast, e) -> if (outer) (if (name == null) i == 0 else name == "message") else name == null || name == "expression"
-                outer && ast.kind(e) == CALL_EXPRESSION && ast.name(ast.first(e)) == "ReplaceWith" && (if (name == null) i == 1 else name == "replaceWith") -> { deprecation(ast, ast.child(e, VALUE_ARGUMENT_LIST), false); true }
+                outer && ast.kind(e) == CALL_EXPRESSION && ast.name(ast.first(e)) == "ReplaceWith" && (if (name == null) i == 1 else name == "replaceWith") -> { deprecation(ast, e, false); true }
                 else -> false
             }
-            if (!fine) decline("deprecation")
+            if (!fine || !given.add(name ?: if (outer) listOf("message", "replaceWith", "level")[i] else "$i")) decline("deprecation")
         }
     }
+
+    private fun level(ast: Ast, e: Int): String? =
+        ast.raw(e).removePrefix("kotlin.").let { if (it.startsWith("DeprecationLevel.")) it.substringAfter('.') else null }?.takeIf { it == "WARNING" || it == "ERROR" || it == "HIDDEN" }
+
+    /** The level of a `@Deprecated` annotation. */
+    fun deprecationLevel(ast: Ast, n: Int): String =
+        ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).firstNotNullOfOrNull { a -> ast.last(a).takeIf { ast.kind(it) == DOT_QUALIFIED_EXPRESSION }?.let { level(ast, it) } } ?: "WARNING"
 
     private fun plainText(ast: Ast, n: Int): Boolean {
         if (ast.kind(n) != STRING_TEMPLATE) return false
@@ -572,15 +607,16 @@ class Module(val name: String, val library: Library) {
         return result
     }
 
+    private fun hides(ast: Ast, notes: Map<String, Int>) = notes["Deprecated"].let { it != null && deprecationLevel(ast, it) == "HIDDEN" }
+
     /** The annotations that the class file and the metadata keep. */
     private fun notes(ast: Ast, n: Int): List<Note> = annotations(ast, n).mapNotNull { (name, a) -> note(ast, name, a) }
 
     fun note(ast: Ast, name: String, a: Int): Note? = when (name) {
-        "Deprecated" -> Note("kotlin/Deprecated", true, arguments(ast, a, listOf("message", "replaceWith")))
+        "Deprecated" -> Note("kotlin/Deprecated", true, arguments(ast, a, listOf("message", "replaceWith", "level")))
         "JvmName" -> Note("kotlin/jvm/JvmName", false, arguments(ast, a, listOf("name")))
         "JvmStatic" -> Note("kotlin/jvm/JvmStatic", true, emptyList())
         "JvmOverloads" -> Note("kotlin/jvm/JvmOverloads", false, emptyList())
-        "ExperimentalStdlibApi" -> Note("kotlin/ExperimentalStdlibApi", false, emptyList())
         else -> null
     }
 
@@ -588,7 +624,7 @@ class Module(val name: String, val library: Library) {
         ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).mapIndexed { i, a ->
             val e = ast.last(a)
             val given = ast.child(a, VALUE_ARGUMENT_NAME)
-            val value: Any = if (ast.kind(e) != CALL_EXPRESSION) text(ast, e) else {
+            val value: Any = if (ast.kind(e) == STRING_TEMPLATE) text(ast, e) else if (ast.kind(e) != CALL_EXPRESSION) EntryValue(library.classOrNull("kotlin/DeprecationLevel")!!, level(ast, e)!!) else {
                 val all = ast.children(ast.child(e, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).map { ast.last(it) }
                 if (all.isEmpty()) decline("deprecation")
                 Note("kotlin/ReplaceWith", true, listOf("expression" to text(ast, all[0]), "imports" to all.drop(1).map { text(ast, it) }))
@@ -660,6 +696,7 @@ class Module(val name: String, val library: Library) {
         f.jvmOwner = owner?.jvmName ?: file.facade
         f.notes = notes(ast, n)
         val notes = annotations(ast, n)
+        f.hidden = hides(ast, notes)
         notes["JvmName"]?.let { f.jvmName = stringArgument(ast, it) ?: decline("JvmName argument"); f.explicitName = true }
         f.traits = traits(notes.keys)
         when {
@@ -723,6 +760,7 @@ class Module(val name: String, val library: Library) {
         if (ast.modifier(n, KW_INLINE)) decline("inline property")
         if (ast.has(n, BACKING_FIELD)) decline("explicit backing field")
         val notes = annotations(ast, n)
+        p.hidden = hides(ast, notes)
         if ("JvmName" in notes) decline("JVM annotation")
         annotate(p, ast, n)
         p.hasField = !p.delegated && p.modality != Modality.ABSTRACT && owner?.kind != ClassKind.INTERFACE &&
@@ -783,7 +821,7 @@ class Module(val name: String, val library: Library) {
     }
 }
 
-private val ignoredAnnotations = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated", "ExperimentalStdlibApi")
+private val ignoredAnnotations = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated")
 private val jvmAnnotations = setOf("JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline")
 
 /** The JVM name of a builtin function whose Java counterpart is called something else. */
@@ -798,15 +836,10 @@ internal fun builtinName(f: FunctionSymbol): String? = when (f.owner?.id) {
     else -> null
 }
 
-/** Whether the file, the declaration [n] or one around it opts in to a marker. */
-internal fun Module.optedIn(file: SourceFile, marker: String, n: Int): Boolean {
-    val ast = file.ast
-    fun optsIn(list: Int) = ast.children(list, ANNOTATION_ENTRY).any { a -> annotationName(ast, a) == "OptIn" && ast.raw(a).contains(Regex("\\b$marker::class")) }
-    return optsIn(file.annotations) || generateSequence(n) { ast.parent(it).takeIf { up -> up >= 0 } }.any { ast.has(it, MODIFIER_LIST) && optsIn(ast.child(it, MODIFIER_LIST)) }
-}
-
 /** The type of an `is` test. Its arguments must follow from the type of the value, because they are gone at run time. */
-internal fun Module.typeOfErased(file: SourceFile, n: Int, scope: Scope, value: Type): Type {
+internal fun Module.typeOfErased(file: SourceFile, n: Int, scope: Scope, tested: Expr): Type {
+    val value = tested.type
+    typeWithout(file, n, scope)?.let { return completed(it, tested) }
     val t = typeOf(file, n, scope)
     if (t is ParamType) { if (!t.param.reified) decline("test of an erased type"); return t }
     if (t !is ClassType) decline("test type")
@@ -818,6 +851,51 @@ internal fun Module.typeOfErased(file: SourceFile, n: Int, scope: Scope, value: 
     for ((i, v) in vars.withIndex()) if (t.args[i].variance != Variance.INV || infer.solve(v) != t.args[i].type) decline("test of an erased type")
     return t
 }
+
+/** The generic class that `is List` or `as List` names without type arguments, or null if the type is complete. */
+internal fun Module.typeWithout(file: SourceFile, n: Int, scope: Scope): ClassSymbol? {
+    val ast = file.ast
+    val nullable = ast.child(n, NULLABLE_TYPE)
+    val type = ast.child(if (nullable >= 0) nullable else n, USER_TYPE)
+    if (type < 0 || ast.has(n, MODIFIER_LIST) || (type until ast.next(type)).any { ast.kind(it) == TYPE_ARGUMENT_LIST }) return null
+    val c = when (val found = named(file, type, scope)) {
+        is ClassSymbol -> found
+        // `ArrayList` is an alias of the class in Java.
+        is AliasSymbol -> found.target.let { t -> if (t is ClassType && !t.nullable && t.args.isNotEmpty() && t.args == found.params.map { Arg(Variance.INV, it.type) }) t.symbol else return null }
+        else -> return null
+    }
+    if (c.params.isEmpty() || c.inner) return null
+    if (!visible(c, scope, file)) decline("invisible type")
+    checkUse(file, n, Needs(emptyList(), c.optIn))
+    return c
+}
+
+/** The type of the class whose arguments all follow from those of the value. */
+internal fun completed(c: ClassSymbol, e: Expr): ClassType {
+    if (e is GetLocal && e.type != e.local.type || e is GetProp && e.type != e.declared || e is ThisRef) decline("type argument count")
+    val value = e.type
+    val from = (if (value is FlexType) value.lower else value) as? ClassType ?: decline("type argument count")
+    val view = if (c === from.symbol) c.self else c.ancestry[from.symbol] ?: decline("type argument count")
+    val found = HashMap<TypeParam, Arg>()
+    fun match(t: ClassType, u: ClassType) {
+        for ((i, a) in t.args.withIndex()) {
+            val p = a.type
+            val b = u.args[i]
+            if (!mentions(p, c)) continue
+            if (a.variance != Variance.INV) decline("type argument count")
+            val given = if (p.nullable && b.type.nullable) Arg(b.variance, b.type.with(false)) else if (p.nullable) decline("type argument count") else b
+            when {
+                p is ParamType -> if (found.put(p.param, given).let { it != null && it != given }) decline("type argument count")
+                p is ClassType && given.variance == Variance.INV && (given.type as? ClassType)?.symbol === p.symbol -> match(p, given.type)
+                else -> decline("type argument count")
+            }
+        }
+    }
+    match(view, from)
+    return ClassType(c, c.params.map { found[it] ?: decline("type argument count") }, false)
+}
+
+private fun mentions(t: Type, c: ClassSymbol): Boolean = t is ParamType && t.param in c.params || t is ClassType && t.args.any { mentions(it.type, c) }
 
 private fun known(t: ClassType): Boolean = t.args.all { a -> a.variance == Variance.STAR || a.type.let { it is ClassType && known(it) || it is ParamType && it.param.reified } }
 

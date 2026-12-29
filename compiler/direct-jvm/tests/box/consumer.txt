@@ -4,6 +4,7 @@ compiler/testData/codegen/box/annotations/annotations0.kt
 compiler/testData/codegen/box/annotations/instances/AnnotationInstantiationWithArray.kt
 compiler/testData/codegen/box/annotations/instances/annotationInstancesEmptyDefaultLowered.kt
 compiler/testData/codegen/box/annotations/instances/multifileEqHc.kt
+compiler/testData/codegen/box/annotations/typeAnnotations/unsafeVarianceInDependency.kt
 compiler/testData/codegen/box/basics/k42000_1.kt
 compiler/testData/codegen/box/basics/k42000_crossmodule.kt
 compiler/testData/codegen/box/basics/unchecked_cast13.kt
@@ -297,6 +298,7 @@ compiler/testData/codegen/box/fakeOverride/substitutionInLocal.kt
 compiler/testData/codegen/box/fakeOverride/superCallToLocalIntersectionFakeOverride.kt
 compiler/testData/codegen/box/fakeOverride/varianceOverload.kt
 compiler/testData/codegen/box/finally/returnNullFromInlined.kt
+compiler/testData/codegen/box/fir/deserializedOptInDeprecated.kt
 compiler/testData/codegen/box/fir/inferenceWithTypeAliasFromOtherModule.kt
 compiler/testData/codegen/box/fir/missingDependencyClassInTypeArguments.kt
 compiler/testData/codegen/box/fir/nestedClassTypeParameterDeserialization.kt

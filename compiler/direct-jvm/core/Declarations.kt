@@ -261,7 +261,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         if (p.delegateField != null) return
         val ast = p.file!!.ast
         val owner = p.owner as SourceClass?
-        if (p.receiver != null || p.typeParams.isNotEmpty()) decline("delegated extension property")
+        if (p.typeParams.isNotEmpty()) decline("delegated generic property")
         if (owner?.kind == ClassKind.INTERFACE) decline("delegated interface property")
         val field = PropertySymbol(p.name + "\$delegate")
         p.delegateField = field
@@ -272,7 +272,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         r.initializing = p.node
         fun self(): Expr = if (owner == null) Const(null, Builtins.nothingOrNull) else ThisRef(owner, owner.self)
         val before = r.currentFlow.touched
-        val (holder, _) = r.delegate(ast.last(ast.child(p.node, PROPERTY_DELEGATE)), p, self(), p.declaredType)
+        val (holder, _) = r.delegate(ast.last(ast.child(p.node, PROPERTY_DELEGATE)), p, self(), p.declaredType, p.receiver ?: self().type)
         settled(r, before)
         field.owner = owner
         field.file = p.file
@@ -287,8 +287,9 @@ class ModuleBodies(private val module: Module) : BodyInference {
         field.initial = holder
         val get = Frame(null, owner, p.name)
         get.isStatic = owner == null
-        val gr = resolver(p.file!!, p.node, p.scope!!, get)
-        val read = gr.delegateRead(GetField(field, if (owner == null) null else self(), field.type), p, self())
+        fun receiver(frame: Frame) = frame.receiver?.let { GetLocal(it, it.type) } ?: self()
+        val gr = resolver(p.file!!, p.node, accessorScope(p, get), get)
+        val read = gr.delegateRead(GetField(field, if (owner == null) null else self(), field.type), p, receiver(get))
         val type = p.declaredType ?: gr.inferredType(read)
         gr.convertOrDecline(read, type)
         p.delegateType = type
@@ -303,8 +304,8 @@ class ModuleBodies(private val module: Module) : BodyInference {
             val value = Local("<set-?>", type, false)
             value.owner = set
             set.params = listOf(value)
-            val sr = resolver(p.file!!, p.node, p.scope!!, set)
-            set.body = Discard(sr.delegateWrite(GetField(field, if (owner == null) null else self(), field.type), p, self(), GetLocal(value, type)).also { it.line = read.line })
+            val sr = resolver(p.file!!, p.node, accessorScope(p, set), set)
+            set.body = Discard(sr.delegateWrite(GetField(field, if (owner == null) null else self(), field.type), p, receiver(set), GetLocal(value, type)).also { it.line = read.line })
             p.setterFrame = set
         }
     }

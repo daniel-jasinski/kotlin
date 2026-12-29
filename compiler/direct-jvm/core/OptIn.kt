@@ -1,0 +1,138 @@
+package org.jetbrains.kotlin.direct
+
+/** The mark of a declaration whose use is an error whatever the code around it says. */
+internal const val FORBIDDEN = "deprecated"
+
+/**
+ * The opt-in markers that the use of a declaration needs, by JVM name.
+ *
+ * [own] are those of the declaration itself. [types] are those of the classes
+ * it is in or mentions. A value of such a class can go on to other places, so
+ * that only an opt-in of the whole declaration around the use counts for them.
+ */
+class Needs(val own: List<String>, val types: List<String>) {
+    /** What an override needs. That of a deprecated member is fine. */
+    val overriding: Needs get() = if (FORBIDDEN !in own) this else Needs(own - FORBIDDEN, types)
+
+    companion object { val none = Needs(emptyList(), emptyList()) }
+}
+
+internal fun Module.needs(s: CallableSymbol): Needs {
+    s.needs?.let { return it }
+    val types = LinkedHashSet<String>()
+    s.owner?.let { types.addAll(it.optIn) }
+    s.receiver?.let { markers(it, types) }
+    for (p in s.typeParams) for (b in p.bounds) markers(b, types)
+    val own = if (s.origin == Origin.SOURCE) declared(s) else s.optIn
+    when (s) {
+        is FunctionSymbol -> { for (p in s.params) markers(p.type, types); markers(s.result, types) }
+        is PropertySymbol -> markers(s.type, types)
+    }
+    return (if (own.isEmpty() && types.isEmpty()) Needs.none else Needs(own, types.toList())).also { s.needs = it }
+}
+
+internal fun markers(t: Type, into: MutableCollection<String>) {
+    if (t !is ClassType) return
+    into.addAll(t.symbol.optIn)
+    for (a in t.args) markers(a.type, into)
+}
+
+/** The markers in the source of a function or property. */
+private fun Module.declared(s: CallableSymbol): List<String> {
+    val file = (if (s is FunctionSymbol) s.file else (s as PropertySymbol).file) ?: return emptyList()
+    val c = s.owner as? SourceClass
+    val scope = c?.staticInside ?: file.scope
+    val node = if (s is FunctionSymbol) s.node else (s as PropertySymbol).node
+    if (node >= 0) return markers(file, node, scope)
+    // What the compiler adds to a data class shows what its properties hold.
+    return if (c != null && c.data) c.primary!!.params.flatMap { markers(file, it.node, scope) } else emptyList()
+}
+
+/** The opt-in markers among the annotations of a declaration whose violation is an error. */
+internal fun Module.markers(file: SourceFile, node: Int, scope: Scope): List<String> {
+    val ast = file.ast
+    val list = ast.child(node, MODIFIER_LIST)
+    if (list < 0 || !ast.has(list, ANNOTATION_ENTRY)) return emptyList()
+    return ast.children(list, ANNOTATION_ENTRY).mapNotNull { a ->
+        val name = annotationName(ast, a)
+        // No code can use a hidden function or property, so that the mark is for classes.
+        if (name == "Deprecated" && deprecationLevel(ast, a) != "WARNING") return@mapNotNull FORBIDDEN
+        if (name in harmless) return@mapNotNull null
+        val c = named(file, ast.child(ast.child(ast.child(a, CONSTRUCTOR_CALLEE), TYPE_REFERENCE), USER_TYPE), scope) as? ClassSymbol
+        c?.jvmName?.takeIf { markerLevel(c) == "ERROR" }
+    }
+}
+
+/** Common annotations that need no look at their class. Another class of such a name is refused elsewhere. */
+private val harmless = setOf("Suppress", "OptIn", "Deprecated", "JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "JvmInline")
+
+/** `ERROR` or `WARNING` for the class of an opt-in marker, null for any other class. */
+internal fun Module.markerLevel(c: ClassSymbol): String? {
+    if (c.kind != ClassKind.ANNOTATION) return null
+    if (c !is SourceClass) return if (c.origin == Origin.JAVA) null else library.markerLevel(c.jvmName)
+    val ast = c.file.ast
+    val a = ast.children(ast.child(c.node, MODIFIER_LIST), ANNOTATION_ENTRY).find { annotationName(ast, it) == "RequiresOptIn" } ?: return null
+    val warns = ast.children(ast.child(a, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).any {
+        var e = ast.last(it)
+        if (ast.kind(e) == DOT_QUALIFIED_EXPRESSION) e = ast.last(e)
+        ast.kind(e) == REFERENCE_EXPRESSION && ast.name(e) == "WARNING"
+    }
+    return if (warns) "WARNING" else "ERROR"
+}
+
+/** Refuses a use at [n] unless the code around it has every marker the use needs. */
+internal fun Module.checkUse(file: SourceFile, n: Int, needs: Needs) {
+    if (needs === Needs.none) return
+    for (marker in needs.own) if (!optedIn(file, marker, n, false)) decline(if (marker == FORBIDDEN) "deprecated declaration" else "opt-in required")
+    for (marker in needs.types) if (!optedIn(file, marker, n, true)) decline(if (marker == FORBIDDEN) "deprecated declaration" else "opt-in required")
+}
+
+/**
+ * Whether the file, the declaration at [n] or one around it opts in to a
+ * marker or has it. With [whole], what an expression or a local declaration
+ * says about itself does not count.
+ */
+private fun Module.optedIn(file: SourceFile, marker: String, n: Int, whole: Boolean): Boolean {
+    if (marker == FORBIDDEN) return false
+    val ast = file.ast
+    fun holds(list: Int) = ast.children(list, ANNOTATION_ENTRY).any { a -> opens(file, a, marker) }
+    var found = false
+    var at = n
+    while (at >= 0) {
+        if (whole && ast.kind(at) == BLOCK) found = false
+        if (!found && ast.has(at, MODIFIER_LIST) && holds(ast.child(at, MODIFIER_LIST))) found = true
+        if (!whole && ast.kind(at) == ANNOTATED_EXPRESSION && holds(at)) found = true
+        at = ast.parent(at)
+    }
+    return found || holds(file.annotations)
+}
+
+/** Whether an annotation is the marker itself or an `@OptIn` that names it. */
+private fun Module.opens(file: SourceFile, a: Int, marker: String): Boolean {
+    val ast = file.ast
+    val simple = marker.substringAfterLast('/').substringAfterLast('$')
+    if (annotationName(ast, a) != "OptIn") {
+        if (annotationName(ast, a) != simple) return false
+        val type = ast.child(ast.child(ast.child(a, CONSTRUCTOR_CALLEE), TYPE_REFERENCE), USER_TYPE)
+        return means(file, ast.raw(type).split('.').map { it.trim() }, marker, simple)
+    }
+    return ast.children(ast.child(a, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).any { arg ->
+        val e = ast.last(arg)
+        ast.kind(e) == CLASS_LITERAL_EXPRESSION && means(file, file.path(ast.first(e)), marker, simple)
+    }
+}
+
+/** Whether a name in the file is that of the marker. Where two classes share a simple name, only a full name tells. */
+private fun Module.means(file: SourceFile, path: List<String>, marker: String, simple: String): Boolean {
+    if (path.lastOrNull() != simple) return false
+    var found = if (path.size == 1) classifier(simple, file.scope) else classifier(path[0], file.scope)?.let { first ->
+        path.drop(1).fold(first as Any?) { c, name -> (c as? ClassSymbol)?.nested(name) }
+    } ?: classifierByPath(path.joinToString("/"))
+    if (path.size == 1) {
+        val namesakes = allClasses().filter { it.name == simple }
+        if (namesakes.any { it.jvmName != marker }) return false
+        // The marker can be in a class around the use.
+        if (found == null) found = namesakes.singleOrNull()
+    }
+    return (found as? ClassSymbol)?.jvmName == marker
+}

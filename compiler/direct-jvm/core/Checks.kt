@@ -59,6 +59,7 @@ class Checks(private val module: Module) {
             if (c.data && KW_VARARG in pm) decline("data class vararg")
         }
         for (t in c.supertypes) {
+            if (t.symbol.subclassOptIn.isNotEmpty()) module.checkUse(c.file, c.node, Needs(emptyList(), t.symbol.subclassOptIn))
             bounds(t)
             if (c.kind == ClassKind.CLASS && t.symbol.ancestry.containsKey(Builtins.throwable.symbol) && generic(c)) decline("generic throwable")
             if (c.visibility != Visibility.LOCAL) exposure(t, effective(c), "supertype", c)
@@ -181,34 +182,10 @@ class Checks(private val module: Module) {
 
     /** A declared `in` or `out` parameter stands only in positions that allow it. */
     private fun variance(c: SourceClass) {
-        if (c.params.all { it.variance == Variance.INV }) return
-        fun check(t: Type, position: Variance) {
-            when (t) {
-                is ParamType -> if (t.param in c.params && t.param.variance != Variance.INV && t.param.variance != position) decline("variance conflict")
-                is ClassType -> for ((i, a) in t.args.withIndex()) {
-                    if (a.variance == Variance.STAR) continue
-                    val use = if (a.variance == Variance.INV) t.symbol.params[i].variance else a.variance
-                    check(a.type, when (use) {
-                        Variance.OUT -> position
-                        Variance.IN -> if (position == Variance.OUT) Variance.IN else if (position == Variance.IN) Variance.OUT else Variance.INV
-                        else -> Variance.INV
-                    })
-                }
-                else -> Unit
-            }
-        }
-        for (t in c.supertypes) check(t, Variance.OUT)
-        for (f in c.allDeclaredFunctions) {
-            if (f.visibility == Visibility.PRIVATE) decline("private member of a variant class")
-            if (f.intrinsic != null) continue
-            f.receiver?.let { check(it, Variance.IN) }
-            for (p in f.params) check(p.type, Variance.IN)
-            check(f.result, Variance.OUT)
-        }
-        for (p in c.allDeclaredProperties) {
-            if (p.visibility == Visibility.PRIVATE && p.isVar) decline("private member of a variant class")
-            check(p.type, if (p.isVar && p.setterVisibility != Visibility.PRIVATE) Variance.INV else Variance.OUT)
-            p.receiver?.let { check(it, Variance.IN) }
+        if (!variant(c)) return
+        if (c.supertypes.any { !stands(it, Variance.OUT) }) decline("variance conflict")
+        for (s in c.allDeclaredFunctions + c.allDeclaredProperties) {
+            if (s.visibility != Visibility.PRIVATE && !(s is FunctionSymbol && s.intrinsic != null) && !module.stands(s)) decline("variance conflict")
         }
     }
 
@@ -401,7 +378,7 @@ class Checks(private val module: Module) {
         if (s.owner === c) return
         if (s is FunctionSymbol && s.params.isNotEmpty() && c.supertypes.size > 1) defaults(c, s, substOf(m.owner))
         if (s.modality == Modality.ABSTRACT) {
-            if (concrete && !implemented(c, s.owner!!)) decline("abstract member is not implemented")
+            if (concrete && !implemented(c, s.owner!!) && !hasJavaBody(c.superclass, s)) decline("abstract member is not implemented")
         }
         // Two unrelated supertypes that both bring the member need an override that decides.
         val others = c.supertypes.flatMap { t ->
@@ -488,6 +465,8 @@ class Checks(private val module: Module) {
         for (m in visible) {
             val o = m.symbol
             if (o.modality == Modality.FINAL || o.isStatic) decline("final member overridden")
+            // An annotation of the primary constructor says nothing about its properties.
+            module.checkUse(c.file, if (s is FunctionSymbol) s.node else if ((s as PropertySymbol).param != null) c.node else s.node, module.needs(o).overriding)
             if (rank(s.visibility) < rank(o.visibility) || o.visibility == Visibility.INTERNAL && s.visibility == Visibility.PROTECTED) decline("weaker visibility")
             if (o.visibility == Visibility.PACKAGE && o.owner!!.pack != c.pack) decline("package-private override")
             if (s is PropertySymbol && s.isVar && (o as PropertySymbol).isVar && rank(s.setterVisibility) < rank(o.setterVisibility)) decline("weaker setter visibility")
@@ -525,6 +504,8 @@ class Checks(private val module: Module) {
     }
 
     private fun import(file: SourceFile, i: Import) {
+        val around = module.classifierByPath(if (i.star) i.path else i.path.substringBeforeLast('/', "")) as? ClassSymbol
+        if (around != null && FORBIDDEN in around.optIn) decline("deprecated declaration")
         val home = i.path.substringBeforeLast('/', "")
         val name = i.path.substringAfterLast('/')
         if (i.star) {

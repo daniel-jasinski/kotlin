@@ -27,6 +27,10 @@ private val renamed = mapOf(
     "getCause()Ljava/lang/Throwable;" to "kotlin/Throwable", "name()Ljava/lang/String;" to "kotlin/Enum", "ordinal()I" to "kotlin/Enum",
 )
 
+/** Whether a class has the body for a member of a Kotlin collection from a Java class above it. */
+internal fun hasJavaBody(c: ClassSymbol?, s: CallableSymbol): Boolean =
+    s.origin == Origin.BUILTIN && generateSequence(c) { it.superclass }.firstNotNullOfOrNull { (it as? JavaClass)?.stands(s) } == true
+
 class JavaClass(id: String, private val file: ClassFile, private val library: Library) : ClassSymbol(id, Origin.JAVA) {
     override val jvmName: String = file.name
     override val outer: ClassSymbol? by lazy(LazyThreadSafetyMode.PUBLICATION) { file.outerName?.let { library.classByJavaName(it) } }
@@ -274,6 +278,7 @@ class JavaClass(id: String, private val file: ClassFile, private val library: Li
             m.access and (Opcodes.ACC_FINAL or Opcodes.ACC_STATIC) != 0 -> Modality.FINAL
             else -> Modality.OPEN
         }
+        for (a in m.annotations) if (library.isOptInMarker(a.desc)) symbol.optIn = symbol.optIn + a.name
         symbol.isStatic = m.access and Opcodes.ACC_STATIC != 0
         symbol.isPolymorphic = m.access and Opcodes.ACC_NATIVE != 0 && (jvmName == "java/lang/invoke/MethodHandle" || jvmName == "java/lang/invoke/VarHandle") && varargs && types.size == 1
         symbol.jvmOwner = jvmName
@@ -365,6 +370,14 @@ class JavaClass(id: String, private val file: ClassFile, private val library: Li
         }.map { method(it).let { f -> if (f.isStatic) f else inherit(f) } }
     }
 
+    /** Whether the class has a body for a member of a Kotlin collection that its Java method, hidden here, stands for. Null if it does not declare one. */
+    fun stands(s: CallableSymbol): Boolean? {
+        val name = if (s is FunctionSymbol) builtinName(s) ?: s.name else when (s.name) { "keys" -> "keySet"; "entries" -> "entrySet"; else -> s.name }
+        val params = (s as? FunctionSymbol)?.params.orEmpty().map { it.type.isClass("kotlin/Int") }
+        val m = methodsByName[name].orEmpty().find { m -> m.access and Opcodes.ACC_STATIC == 0 && paramDescs(m.desc).map { it == "I" } == params } ?: return null
+        return m.access and Opcodes.ACC_ABSTRACT == 0
+    }
+
     private val collections = setOf("kotlin/collections/MutableList", "kotlin/collections/MutableSet", "kotlin/collections/MutableMap")
     private val pure = setOf(
         "java/util/ArrayList", "java/util/LinkedList", "java/util/HashSet", "java/util/TreeSet", "java/util/LinkedHashSet", "java/util/HashMap", "java/util/TreeMap",
@@ -409,6 +422,7 @@ class JavaClass(id: String, private val file: ClassFile, private val library: Li
     private val fields: List<PropertySymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         file.fields.filter { it.access and (Opcodes.ACC_SYNTHETIC or Opcodes.ACC_PRIVATE) == 0 }.map { f ->
             PropertySymbol(f.name).also {
+                it.optIn = f.annotations.filter { a -> library.isOptInMarker(a.desc) }.map { a -> a.name }
                 it.owner = this
                 it.origin = Origin.JAVA
                 it.visibility = visibility(f.access)

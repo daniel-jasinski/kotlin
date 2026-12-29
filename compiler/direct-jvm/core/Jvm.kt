@@ -11,6 +11,9 @@ internal const val VOID = "Ljava/lang/Void;"
 /** Descriptor of a value that is not there: Unit left on no stack. */
 internal const val NONE = "V"
 
+/** The descriptor of the method that starts a program. */
+internal const val PROGRAM = "([Ljava/lang/String;)V"
+
 private val boxes = mapOf(
     "I" to "java/lang/Integer", "J" to "java/lang/Long", "S" to "java/lang/Short", "B" to "java/lang/Byte",
     "C" to "java/lang/Character", "Z" to "java/lang/Boolean", "F" to "java/lang/Float", "D" to "java/lang/Double",

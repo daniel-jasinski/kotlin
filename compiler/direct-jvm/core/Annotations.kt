@@ -16,16 +16,20 @@ class AnnotationRules(val targets: Set<String>, val retention: String)
 private val defaultTargets = setOf("CLASS", "PROPERTY", "FIELD", "LOCAL_VARIABLE", "VALUE_PARAMETER", "CONSTRUCTOR", "FUNCTION", "PROPERTY_GETTER", "PROPERTY_SETTER")
 
 /** Annotations the compiler gives a meaning to, or that say nothing about the output. Their arguments are checked by name. */
-private val known = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated", "ExperimentalStdlibApi", "JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline")
+private val known = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated", "JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline")
 
 /** Those of an annotation class that say how to use it. */
-private val meta = setOf("kotlin/annotation/Target", "kotlin/annotation/Retention", "kotlin/annotation/MustBeDocumented")
+private val meta = setOf("kotlin/annotation/Target", "kotlin/annotation/Retention", "kotlin/annotation/MustBeDocumented", "kotlin/RequiresOptIn")
+
+/** What the declaration of an opt-in marker may not list, and the places where the compiler takes one. */
+private val unmarkable = setOf("EXPRESSION", "FILE", "TYPE", "TYPE_PARAMETER")
+private val marked = setOf("CLASS", "ANNOTATION_CLASS", "FUNCTION", "CONSTRUCTOR", "PROPERTY")
 
 /** Reads the rules of a compiled annotation class. */
 internal fun Library.annotationRules(c: ClassSymbol): AnnotationRules = rules.getOrPut(c.jvmName) {
     val file = path.read(c.jvmName + ".class")?.let { ClassFile(it) } ?: decline("annotation class without a class file")
     fun find(id: String) = file.annotations.find { it.desc == "L$id;" }
-    for (marker in listOf("kotlin/RequiresOptIn", "kotlin/DslMarker", "kotlin/OptionalExpectation")) if (find(marker) != null && c.name !in known) decline("annotation with a meaning")
+    for (marker in listOf("kotlin/DslMarker", "kotlin/OptionalExpectation")) if (find(marker) != null && c.name !in known) decline("annotation with a meaning")
     val retention = find("java/lang/annotation/Retention")?.values?.get("value") as String? ?: "RUNTIME"
     val own = find(if (c.origin == Origin.JAVA) "java/lang/annotation/Target" else "kotlin/annotation/Target")?.values?.values?.singleOrNull() as List<*>?
     if (own == null) return@getOrPut AnnotationRules(defaultTargets, retention)
@@ -45,8 +49,8 @@ internal fun Library.annotationRules(c: ClassSymbol): AnnotationRules = rules.ge
 
 /** Resolves the annotations in the source, checks where they stand and hands them to what carries them. */
 internal class Annotations(private val module: Module, private val resolver: (SourceFile, Int, Scope, Frame) -> BodyResolver) {
-    private class Applied(val symbol: ClassSymbol, val rules: AnnotationRules, val note: Note?, val site: String?, val throws: List<String> = emptyList()) {
-        fun fits(target: String) = target in rules.targets
+    private class Applied(val symbol: ClassSymbol, val rules: AnnotationRules, val note: Note?, val site: String?, val throws: List<String>, val marker: Boolean) {
+        fun fits(target: String) = target in rules.targets && (!marker || target in marked)
     }
 
     private val done = HashMap<Ast, HashSet<Int>>()
@@ -110,6 +114,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
     private fun declared(c: SourceClass) {
         val rules = rules(c)
         if (rules.retention != "SOURCE" && "EXPRESSION" in rules.targets) decline("retention of an annotation for expressions")
+        if (module.markerLevel(c) != null && (rules.retention == "SOURCE" || rules.targets.any { it in unmarkable })) decline("opt-in marker")
         val java = ArrayList<Note>()
         fun entry(kind: String, name: String) = EntryValue(module.library.classOrNull("java/lang/annotation/$kind")!!, name)
         if (c.notes.any { it.id == "kotlin/annotation/MustBeDocumented" }) java.add(Note("java/lang/annotation/Documented", true, emptyList()))
@@ -142,6 +147,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
         val field = p.hasField && owner?.kind != ClassKind.ANNOTATION
         for (a in applied(file, p.node, scope)) when (a.site) {
             null -> {
+                if (a.marker && param != null) decline("annotation target")
                 val onParam = param != null && a.fits("VALUE_PARAMETER")
                 if (onParam) add("param", a)
                 if (a.fits("PROPERTY")) add("property", a)
@@ -223,6 +229,8 @@ internal class Annotations(private val module: Module, private val resolver: (So
         val note = if (name in known) {
             if (c.id != "kotlin/$name" && c.id != "kotlin/jvm/$name") decline("annotation name taken")
             module.checkAnnotation(ast, n)
+            if (name == "Deprecated" && module.classifier("DeprecationLevel", file.scope).let { it != null && (it as? ClassSymbol)?.id != "kotlin/DeprecationLevel" }) decline("deprecation")
+            if (name == "OptIn") arguments(file, n, c, scope)
             module.note(ast, name, n)
         } else {
             allowed(c)
@@ -230,7 +238,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
             if (rules.retention == "SOURCE") null else Note(c.id, rules.retention == "RUNTIME", args, c)
         }
         val throws = if (name != "Throws") emptyList() else (arguments(file, n, c, scope).single().second as List<*>).map { raw(descOf((it as ClassValue).type)).removeSurrounding("L", ";") }.distinct()
-        return Applied(c, rules, note, site, throws)
+        return Applied(c, rules, note, site, throws, module.markerLevel(c) != null)
     }
 
     private fun symbol(file: SourceFile, n: Int, scope: Scope): ClassSymbol {
@@ -242,6 +250,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
 
     private fun allowed(c: ClassSymbol) {
         val pack = c.pack
+        if (module.markerLevel(c) != null) return
         if ((pack == "kotlin" || pack.startsWith("kotlin/")) && c.id !in meta && pack != "kotlin/test") decline("annotation ${c.name}")
         if (pack.startsWith("java/lang") || pack == "org/jetbrains/annotations") decline("annotation ${c.name}")
     }

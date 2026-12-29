@@ -1,0 +1,3 @@
+// K2: this declaration needs opt-in. Its usage must be marked with '@kotlin.io.path.ExperimentalPathApi' or '@OptIn(kotlin.io.path.Experimental...
+import kotlin.io.path.*
+fun f(p: java.nio.file.Path) { p.deleteRecursively() }

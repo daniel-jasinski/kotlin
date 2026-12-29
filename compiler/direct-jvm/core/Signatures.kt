@@ -242,6 +242,9 @@ private fun afterFirst(signature: String): String {
     return signature.substring(at + 1)
 }
 
+/** Whether the annotations hide a member from all but compiled code. */
+internal fun hides(notes: List<Note>): Boolean = notes.any { n -> n.id == "kotlin/Deprecated" && n.args.any { (it.second as? EntryValue)?.name == "HIDDEN" } }
+
 /** What a method tells other code beside its descriptor. */
 internal class Header(
     val signature: String?, val result: String?, val params: List<String?>, val notes: List<Note> = emptyList(), deprecated: Boolean = false, hidden: Boolean = false,
@@ -249,7 +252,7 @@ internal class Header(
     val paramNotes: List<List<Note>> = emptyList(), private val default: Any? = null, traits: Traits? = null,
 ) {
     val throws: Array<String>? = traits?.throws?.takeIf { it.isNotEmpty() }?.toTypedArray()
-    val access = (if (traits?.synchronized == true) Opcodes.ACC_SYNCHRONIZED else 0) or (if (deprecated || notes.any { it.id == "kotlin/Deprecated" }) Opcodes.ACC_DEPRECATED else 0) or if (hidden) Opcodes.ACC_SYNTHETIC else 0
+    val access = (if (traits?.synchronized == true) Opcodes.ACC_SYNCHRONIZED else 0) or (if (deprecated || notes.any { it.id == "kotlin/Deprecated" }) Opcodes.ACC_DEPRECATED else 0) or if (hidden || hides(notes)) Opcodes.ACC_SYNTHETIC else 0
 
     fun write(mv: org.jetbrains.org.objectweb.asm.MethodVisitor) {
         for (n in notes) write(n) { desc, visible -> mv.visitAnnotation(desc, visible) }

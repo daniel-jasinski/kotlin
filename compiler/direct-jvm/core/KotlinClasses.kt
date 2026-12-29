@@ -156,16 +156,29 @@ class ProtoSource(
         for (a in annotations) when (a.desc) {
             "Lkotlin/Deprecated;" -> when (a.values["level"]) {
                 "HIDDEN" -> symbol.hidden = true
-                "ERROR" -> symbol.optIn = symbol.optIn + "deprecated"
+                "ERROR" -> symbol.optIn = symbol.optIn + FORBIDDEN
             }
             "Lkotlin/DeprecatedSinceKotlin;" ->
-                if (reached(a.values["hiddenSince"])) symbol.hidden = true else if (reached(a.values["errorSince"])) symbol.optIn = symbol.optIn + "deprecated"
+                if (reached(a.values["hiddenSince"])) symbol.hidden = true else if (reached(a.values["errorSince"])) symbol.optIn = symbol.optIn + FORBIDDEN
             "Lkotlin/internal/LowPriorityInOverloadResolution;" -> symbol.lowPriority = true
             "Lkotlin/internal/HidesMembers;" -> symbol.hidesMembers = true
             "Lkotlin/OverloadResolutionByLambdaReturnType;" -> (symbol as? FunctionSymbol)?.lambdaOverload = true
-            else -> if (library.isOptInMarker(a.desc)) symbol.optIn = symbol.optIn + a.desc
+            else -> if (library.isOptInMarker(a.desc)) symbol.optIn = symbol.optIn + a.name
         }
     }
+
+    /** What the annotations of a class or an alias ask of its uses. */
+    fun optIn(annotations: List<AnnotationData>): List<String> = annotations.mapNotNull { a ->
+        when (a.desc) {
+            "Lkotlin/Deprecated;" -> FORBIDDEN.takeIf { a.values["level"] == "HIDDEN" || a.values["level"] == "ERROR" }
+            "Lkotlin/DeprecatedSinceKotlin;" -> FORBIDDEN.takeIf { reached(a.values["hiddenSince"]) || reached(a.values["errorSince"]) }
+            else -> a.name.takeIf { library.isOptInMarker(a.desc) }
+        }
+    }
+
+    fun classAnnotations(proto: ProtoBuf.Class): List<AnnotationData> = file?.annotations ?: proto.getExtension(BuiltInSerializerProtocol.classAnnotation).map { data(it) }
+
+    fun optIn(a: ProtoBuf.TypeAlias): List<String> = optIn(a.annotationList.map { data(it) })
 
     fun function(f: ProtoBuf.Function, owner: KotlinClass?): FunctionSymbol {
         val scope = scope(f.typeParameterList, owner?.scope)
@@ -338,6 +351,11 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     override val value = Flags.IS_VALUE_CLASS.get(proto.flags)
     override val functional = Flags.IS_FUN_INTERFACE.get(proto.flags)
     override val restrictsSuspension: Boolean get() = source.restrictsSuspension
+    override val optIn: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { source.optIn(source.classAnnotations(proto)) + outer?.optIn.orEmpty() }
+    override val subclassOptIn: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val markers = source.classAnnotations(proto).find { it.desc == "Lkotlin/SubclassOptInRequired;" }?.values?.get("markerClass") as List<*>?
+        markers.orEmpty().map { it.toString() }.filter { library.isOptInMarker(it) }.map { it.removeSurrounding("L", ";") }
+    }
     override val jvmName: String = if (origin == Origin.BUILTIN) {
         val mapped = JavaToKotlinClassMap.mapKotlinToJava(FqNameUnsafe(id.replace('/', '.')))
         mapped?.let { library.idOf(it).replace('.', '$') } ?: id.replace('.', '$')

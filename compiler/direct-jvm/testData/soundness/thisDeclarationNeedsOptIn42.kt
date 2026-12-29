@@ -1,0 +1,3 @@
+// K2: this declaration needs opt-in. Its usage must be marked with '@kotlin.concurrent.atomics.ExperimentalAtomicApi' or '@OptIn(kotlin.concurr...
+import kotlin.concurrent.atomics.*
+fun f(x: Any) = x as List<AtomicInt>

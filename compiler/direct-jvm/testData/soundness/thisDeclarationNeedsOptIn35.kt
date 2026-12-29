@@ -1,0 +1,3 @@
+// K2: this declaration needs opt-in. Its usage must be marked with '@kotlin.ExperimentalStdlibApi' or '@OptIn(kotlin.ExperimentalStdlibApi::cla...
+enum class E { @ExperimentalStdlibApi A, B }
+fun f(e: E) = when (e) { E.A -> 1; E.B -> 2 }

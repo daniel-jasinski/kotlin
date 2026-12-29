@@ -193,9 +193,9 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         return ClassMapperLite.mapClass(if (t.symbol is SourceClass && t.symbol.isLocal) return null else t.symbol.id.removePrefix("/"))
     }
 
-    private fun Level.valueParam(p: Param): ProtoBuf.ValueParameter.Builder {
+    private fun Level.valueParam(p: Param, default: Boolean = p.default): ProtoBuf.ValueParameter.Builder {
         val result = ProtoBuf.ValueParameter.newBuilder()
-        val flags = Flags.getValueParameterFlags(p.notes.isNotEmpty(), p.default, p.crossinline, p.noinline)
+        val flags = Flags.getValueParameterFlags(p.notes.isNotEmpty(), default, p.crossinline, p.noinline)
         if (flags != result.flags) result.flags = flags
         result.name = id(p.name)
         result.setType(type(p.type))
@@ -225,7 +225,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         result.setReturnType(local.type(f.result))
         for (p in f.typeParams) result.addTypeParameter(local.param(p))
         f.receiver?.let { result.setReceiverType(local.type(it, upper = false)) }
-        for (p in f.params) result.addValueParameter(local.valueParam(p))
+        for (p in f.params) result.addValueParameter(local.valueParam(p, p.default && kind != ProtoBuf.MemberKind.DELEGATION))
         val plain = buildString {
             append('(')
             for (t in listOfNotNull(f.receiver) + f.params.map { it.type }) append(plainDesc(t) ?: "?")

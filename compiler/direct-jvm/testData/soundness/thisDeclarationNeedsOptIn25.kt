@@ -1,0 +1,3 @@
+// K2: this declaration needs opt-in. Its usage must be marked with '@kotlin.ExperimentalStdlibApi' or '@OptIn(kotlin.ExperimentalStdlibApi::cla...
+class C { @ExperimentalStdlibApi operator fun iterator() = listOf(1).iterator() }
+fun f(c: C) { for (x in c) println(x) }

@@ -278,8 +278,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     /** Code copied elsewhere can only use what is visible there. */
     private fun copied(s: CallableSymbol) {
         if (s.isInline && s.origin == Origin.SOURCE && reach() > 0 && reachOf(s.visibility, s.owner) == 0) decline("private inline function in another inline function")
-        if (reach() == 2 && s.origin == Origin.SOURCE && s.visibility != Visibility.LOCAL && generateSequence(s.owner) { it.outer }.none { it is SourceClass && it.home != null } && reachOf(s.visibility, s.owner) < 3) decline("hidden declaration in a public inline function")
-        if (s.visibility == Visibility.PROTECTED && reach() > 0) decline("protected member in an inline function")
+        if (s.visibility == Visibility.PROTECTED && reach() > 0 && inlined?.visibility != Visibility.PROTECTED) decline("protected member in an inline function")
+        val widest = if (inlined?.visibility == Visibility.PROTECTED) 2 else 3
+        if (reach() == 2 && s.origin == Origin.SOURCE && s.visibility != Visibility.LOCAL && generateSequence(s.owner) { it.outer }.none { it is SourceClass && it.home != null } && reachOf(s.visibility, s.owner) < widest) decline("hidden declaration in a public inline function")
     }
 
     private fun copied(t: Type) {
@@ -380,13 +381,21 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return SetLocal(hidden, holder, declares = true)
     }
 
-    /** Resolves a delegate expression and its getValue. The returned function reads through a given holder. */
-    fun delegate(n: Int, p: PropertySymbol, self: Expr, declared: Type?): Pair<Expr, (Expr) -> Expr> {
+    /** Resolves a delegate expression and its getValue for a receiver of type [on]. The returned function reads through a given holder. */
+    fun delegate(n: Int, p: PropertySymbol, self: Expr, declared: Type?, on: Type = self.type): Pair<Expr, (Expr) -> Expr> {
         val vars = open.size
         val lambdas = postponed.size
         var holder = resolve(n, null, true).let { if (it is Deferred) full(n, null) else it }
         if (holder is Qualifier) holder = instance(holder)
         if (infer.zonk(holder.type).let { it is VarType || it.mentionsVar() && ast.kind(n) in setOf(IF, WHEN, TRY) }) decline("delegate inference")
+        val asked = infer.zonk(holder.type).classType?.takeIf { it.mentionsVar() }
+        if (asked != null) {
+            // What the delegate asks of its receiver can determine its type arguments too.
+            val (get, owner) = members(asked, "getValue") { c, m -> c.allFunctions(m) }.singleOrNull { it.first.receiver == null } ?: (null to null)
+            if (get != null && get.params.size == 2 && get.typeParams.isEmpty()) {
+                if (members(asked, "provideDelegate") { c, m -> c.allFunctions(m) }.isNotEmpty() || !infer.sub(on, substOf(owner!!)(get.params[0].type))) decline("delegate inference")
+            }
+        }
         if (declared != null && infer.zonk(holder.type).mentionsVar()) {
             // The declared type can determine the delegate's own type arguments, as in `by lazy { null }`.
             val lazy = infer.zonk(holder.type).classType
@@ -415,7 +424,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun kProperty(): Type = ClassType(library.classOrNull("kotlin/reflect/KProperty")!!, listOf(Arg(Variance.STAR, Builtins.anyOrNull)), false)
 
     private fun destructuring(n: Int): Expr {
-        if (ast.has(n, MODIFIER_LIST) || ast.raw(n).trimStart().let { it.startsWith("[") || it.substringAfter("va").drop(1).trimStart().startsWith("[") }) decline("positional destructuring")
+        if (ast.has(n, MODIFIER_LIST)) decline("destructuring modifier")
         val value = full(ast.last(n), null)
         val holder = Local("\$destruct", inferredType(value), false)
         holder.owner = frame
@@ -427,16 +436,24 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun components(n: Int, holder: Local, isVar: Boolean, body: MutableList<Expr>) {
         var i = 0
-        for (entry in ast.children(n, DESTRUCTURING_DECLARATION_ENTRY)) {
+        val entries = ast.children(n, DESTRUCTURING_DECLARATION_ENTRY)
+        // `(val a, val b)` takes the properties of these names. `val (a, b)`, `val [a, b]` and `[val a, val b]` go by position.
+        val full = entries.any { ast.has(it, KW_VAL) || ast.has(it, KW_VAR) }
+        val named = full && ast.text.substring(ast.start(n), ast.start(entries[0])).trimEnd().endsWith('(')
+        for (entry in entries) {
             i++
-            if (ast.has(entry, KW_VAL) || ast.has(entry, KW_VAR) || ast.has(entry, EQ)) decline("name-based destructuring")
+            if (full != (ast.has(entry, KW_VAL) || ast.has(entry, KW_VAR)) || full && (ast.has(n, KW_VAL) || ast.has(n, KW_VAR)) || !named && ast.has(entry, EQ) || ast.has(entry, MODIFIER_LIST)) decline("destructuring form")
             val name = ast.name(entry)
-            if (name == "_" && ast.raw(ast.child(entry, IDENTIFIER)) == "_") continue
-            val value = tryOperator("component$i", GetLocal(holder, holder.type), emptyList()) ?: decline("missing component")
+            val unused = name == "_" && ast.raw(ast.child(entry, IDENTIFIER)) == "_"
+            if (unused && named) decline("destructuring form")
+            if (unused) continue
+            val from = GetLocal(holder, holder.type)
+            val source = if (ast.has(entry, EQ)) ast.last(entry).also { if (ast.kind(it) != REFERENCE_EXPRESSION) decline("destructuring form") } else entry
+            val value = if (named) selectName(from, ast.name(source)) else tryOperator("component$i", from, emptyList()) ?: decline("missing component")
             val typeNode = ast.child(entry, TYPE_REFERENCE)
             val type = if (typeNode >= 0) module.typeOf(file, typeNode, scope) else inferredType(value)
             convertOrDecline(value, type)
-            val l = Local(name, type, isVar)
+            val l = Local(name, type, isVar || ast.has(entry, KW_VAR))
             define(l)
             body.add(SetLocal(l, value, declares = true).also { it.line = ast.line(ast.start(entry)) })
         }
@@ -1150,6 +1167,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     /** Declines an object that its own constructor or an enum constant uses too early. */
     private fun existing(e: Expr?) {
         if (e !is ObjectRef) return
+        checkUse(e.symbol)
         if (frame.beforeSuper === e.symbol && generateSequence(frame) { it.parent }.all { it.parent == null || it.exactlyOnce }) decline("object used before it exists")
         if (pending.isNotEmpty() && runsNow() && pending.any { it(e.symbol) }) decline("companion used before it exists")
         if (reach() > 0) copied(e.type)
@@ -1165,7 +1183,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         Visibility.INTERNAL -> s.origin == Origin.SOURCE
         Visibility.LOCAL -> s.origin == Origin.SOURCE
         Visibility.PACKAGE -> (s.owner?.pack ?: s.pack) == file.pack
-        Visibility.PRIVATE -> if (s.owner == null) s.file === file else s.origin == Origin.SOURCE && s.owner!!.sharer.let { c -> enclosing().any { inside(it, c) } }
+        Visibility.PRIVATE -> if (s.owner == null) s.file === file else if (module.ownOnly(s) && (dispatch as? ThisRef)?.owner !== s.owner) decline("private to this") else s.origin == Origin.SOURCE && s.owner!!.sharer.let { c -> enclosing().any { inside(it, c) } }
         Visibility.PROTECTED -> {
             val owner = s.owner!!
             enclosing().any { c ->
@@ -1341,12 +1359,15 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun checkUse(s: CallableSymbol) {
-        for (marker in s.optIn) {
-            if (marker == "deprecated") decline("deprecated declaration")
-            val name = marker.substringAfterLast('/').substringAfterLast('$').removeSuffix(";")
-            if (!module.optedIn(file, name, root)) decline("opt-in required")
-        }
+        module.checkUse(file, if (here >= 0) here else root, module.needs(s))
     }
+
+    private fun checkUse(c: ClassSymbol) {
+        if (c.optIn.isNotEmpty()) module.checkUse(file, if (here >= 0) here else root, Needs(emptyList(), c.optIn))
+    }
+
+    /** The expression that is being resolved. */
+    private var here = -1
 
     override fun readProperty(p: PropertySymbol, owner: ClassType?, dispatch: Expr?, receiver: Expr?): Expr {
         checkUse(p)
@@ -1385,7 +1406,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
      * caller still checks the result.
      */
     private fun resolve(n: Int, expected: Type?, dependent: Boolean, statement: Boolean = false): Expr {
+        val around = here
+        here = n
         val e = expression(n, expected, dependent, statement)
+        here = around
         if (e.line == 0) e.line = lineOf(n)
         if (e.type.isClass("kotlin/Nothing") && !e.type.nullable && e !is Deferred) flow = flow.end()
         if (reach() > 0 && e !is Deferred) copied(infer.zonk(e.type))
@@ -1421,7 +1445,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         BINARY_WITH_TYPE -> cast(n)
         IS_EXPRESSION -> {
             val value = full(ast.first(n), null)
-            isTest(value, module.typeOfErased(file, ast.child(n, TYPE_REFERENCE), scope, value.type), ast.kind(ast.first(ast.child(n, OPERATION_REFERENCE))) == NOT_IS)
+            isTest(value, module.typeOfErased(file, ast.child(n, TYPE_REFERENCE), scope, value), ast.kind(ast.first(ast.child(n, OPERATION_REFERENCE))) == NOT_IS)
         }
         IF -> conditional(n, expected, dependent, statement)
         WHEN -> whenExpression(n, expected, dependent, statement)
@@ -1495,7 +1519,6 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun template(n: Int): Expr {
-        if (ast.has(n, STRING_INTERPOLATION_PREFIX) || ast.has(n, INTERPOLATION_PREFIX)) decline("interpolation prefix")
         val parts = ArrayList<Expr>()
         val text = StringBuilder()
         fun flush() {
@@ -1504,6 +1527,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         ast.each(n) { part ->
             when (ast.kind(part)) {
+                // The parser already took account of the number of signs.
+                STRING_INTERPOLATION_PREFIX, INTERPOLATION_PREFIX -> Unit
                 LITERAL_STRING_TEMPLATE_ENTRY -> text.append(ast.raw(part))
                 ESCAPE_STRING_TEMPLATE_ENTRY -> text.append(escape(ast.raw(part)))
                 SHORT_STRING_TEMPLATE_ENTRY, LONG_STRING_TEMPLATE_ENTRY -> {
@@ -1585,12 +1610,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun cast(n: Int): Expr {
-        val target = written(ast.last(n))
-        val safe = ast.kind(ast.first(ast.child(n, OPERATION_REFERENCE))) == AS_SAFE
         val before = casting
-        casting = if (target is ClassType) ClassType(target.symbol, target.args, target.nullable, target.ext) else target.with(!target.nullable).with(target.nullable)
+        val short = module.typeWithout(file, ast.last(n), scope)
+        val declared = if (short == null) written(ast.last(n)) else null
+        val safe = ast.kind(ast.first(ast.child(n, OPERATION_REFERENCE))) == AS_SAFE
+        casting = if (declared is ClassType) ClassType(declared.symbol, declared.args, declared.nullable, declared.ext) else declared?.let { it.with(!it.nullable).with(it.nullable) }
         val value = full(ast.first(n), if (ast.kind(ast.first(n)) == CALLABLE_REFERENCE_EXPRESSION) null else casting)
         casting = before
+        val target = declared ?: completed(short!!, value).with(ast.has(ast.last(n), NULLABLE_TYPE))
         // A literal keeps its own type, so that `1 as Long` fails.
         (value.type as? LitType)?.let { convertOrDecline(value, it.default()) }
         val k = key(value)
@@ -1677,22 +1704,25 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val bodies = ArrayList<Expr>()
         val subjectKey = subject?.let { key(it) } ?: (subject as? GetLocal)?.local
         val covered = Coverage()
-        val hasElse = entries.isNotEmpty() && ast.has(entries.last(), KW_ELSE)
-        val exhaustive = hasElse || subject != null && exhaustive(n, entries, subject, covered)
+        val hasElse = entries.isNotEmpty() && ast.has(entries.last(), KW_ELSE) && !ast.has(entries.last(), WHEN_ENTRY_GUARD)
+        val exhaustive = hasElse || subject != null && exhaustive(n, entries.filter { !ast.has(it, WHEN_ENTRY_GUARD) }, subject, covered)
         val asValue = !statement
         if (asValue && !exhaustive) return if (n in tails) Block(listOf(whenEntries(n, subject, null, false, true)), Builtins.unit) else decline("when is not exhaustive")
         if (statement && !exhaustive && subject != null && mustBeExhaustive(subject.type)) decline("when is not exhaustive")
         var out: Flow? = null
         for ((i, entry) in entries.withIndex()) {
-            if (ast.has(entry, WHEN_ENTRY_GUARD)) decline("when guard")
+            val guard = ast.child(entry, WHEN_ENTRY_GUARD)
+            if (guard >= 0 && (subject == null || (entry + 1 until ast.next(entry)).count { ast.parent(it) == entry && ast.kind(it) in conditionKinds } > 1)) decline("when guard")
             val body = ast.last(entry)
             if (ast.has(entry, KW_ELSE)) {
+                if (guard >= 0) conditions.add(guard(guard)) else {
                 if (i != entries.lastIndex) decline("else is not last")
                 conditions.add(null)
+                }
             } else {
                 var condition: Expr? = null
                 for (c in entry + 1 until ast.next(entry)) {
-                    if (ast.parent(c) != entry || c == body) continue
+                    if (ast.parent(c) != entry || c == body || c == guard) continue
                     if (ast.kind(c) == ARROW) break
                     val before = flow
                     if (condition != null) flow = condition.no ?: flow
@@ -1702,7 +1732,17 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                         it.no = test.no ?: flow
                     }
                 }
-                conditions.add(condition ?: decline("when entry"))
+                if (condition == null) decline("when entry")
+                if (guard >= 0) {
+                    val before = flow
+                    flow = condition.yes ?: before
+                    val test = guard(guard)
+                    condition = Logic(true, condition, test).also {
+                        it.yes = test.yes ?: flow
+                        it.no = (condition.no ?: before).join(test.no ?: flow)
+                    }
+                }
+                conditions.add(condition)
             }
             val start = flow
             val c = conditions.last()
@@ -1723,6 +1763,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return result ?: Block(emptyList(), Builtins.unit)
     }
 
+    /** What has to hold besides the condition of an entry. */
+    private fun guard(n: Int): Expr = convertOrDecline(full(ast.last(n), Builtins.boolean), Builtins.boolean)
+
     private fun whenCondition(c: Int, subject: Expr?, k: Any?): Expr {
         fun again(): Expr = when (subject) {
             is GetLocal -> readLocal(subject.local).also { e -> k?.let { e.type = refine(it, e.type) } }
@@ -1737,7 +1780,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             }
             WHEN_CONDITION_IS_PATTERN -> {
                 val value = again()
-                isTest(value, module.typeOfErased(file, ast.child(c, TYPE_REFERENCE), scope, value.type), ast.has(c, NOT_IS))
+                isTest(value, module.typeOfErased(file, ast.child(c, TYPE_REFERENCE), scope, value), ast.has(c, NOT_IS))
             }
             WHEN_CONDITION_IN_RANGE -> {
                 val negated = ast.kind(ast.first(ast.child(c, OPERATION_REFERENCE))) == NOT_IN
@@ -1762,7 +1805,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         for (entry in entries) ast.each(entry) { c ->
             when (ast.kind(c)) {
                 WHEN_CONDITION_IS_PATTERN -> if (!ast.has(c, NOT_IS)) {
-                    val target = module.typeOfErased(file, ast.child(c, TYPE_REFERENCE), scope, subject.type)
+                    val target = module.typeOfErased(file, ast.child(c, TYPE_REFERENCE), scope, subject)
                     (target as? ClassType)?.symbol?.let { types.add(it) }
                     if (admitsNull(target)) values.add(null)
                 }
@@ -1917,10 +1960,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val self = SuperRef(c, parent)
         if (ast.kind(right) == REFERENCE_EXPRESSION) {
             val e = memberProperties(self, name).singleOrNull() as? GetProp ?: synthetic(self, name) as? GetProp ?: decline("unresolved super member")
-            if ((e.prop.javaGetter?.modality ?: e.prop.modality) == Modality.ABSTRACT) decline("abstract super member")
+            if ((e.prop.javaGetter?.modality ?: e.prop.modality) == Modality.ABSTRACT && !hasJavaBody(parent.symbol, e.prop)) decline("abstract super member")
             return GetProp(e.prop, self, null, e.type, true).also { it.declared = e.declared; it.owner = e.owner }
         }
-        return callWith(right, sequenceOf(memberFunctions(self, name, true).filter { it.fn.modality != Modality.ABSTRACT || decline("abstract super member") }), expected, dependent)
+        return callWith(right, sequenceOf(memberFunctions(self, name, true).filter { it.fn.modality != Modality.ABSTRACT || hasJavaBody(parent.symbol, it.fn) || decline("abstract super member") }), expected, dependent)
     }
 
     private fun arguments(n: Int): List<CallArg> {
@@ -2612,6 +2655,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val e = resolve(operand, null, false)
             if (e is Qualifier) {
                 val c = e.symbol ?: decline("package class literal")
+                checkUse(c)
                 if (c.id == "kotlin/Array") decline("array class literal")
                 return literal(if (c.params.isEmpty()) c.plain(false) else ClassType(c, c.params.map { Arg(Variance.STAR, Builtins.anyOrNull) }, false))
             }
@@ -2927,6 +2971,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return e
     }
 }
+
+private val conditionKinds = setOf(WHEN_CONDITION_WITH_EXPRESSION, WHEN_CONDITION_IS_PATTERN, WHEN_CONDITION_IN_RANGE)
 
 /** Whether the declaration itself gives the property a value. */
 internal fun PropertySymbol.initialized(): Boolean = file!!.ast.has(node, EQ)

@@ -1,0 +1,3 @@
+// K2: this declaration needs opt-in. Its usage must be marked with '@kotlin.ExperimentalStdlibApi' or '@OptIn(kotlin.ExperimentalStdlibApi::cla...
+class C { @ExperimentalStdlibApi operator fun plus(o: C) = o; @ExperimentalStdlibApi operator fun component1() = 1 }
+fun f(c: C) { val (a) = c }

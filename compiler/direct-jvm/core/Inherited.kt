@@ -19,13 +19,23 @@ private fun ClassGen.annotate(copy: CallableSymbol, s: CallableSymbol) {
     for (m in methods(s)) {
         val method = module.classFile(s.owner!!.jvmName)?.method(m.name, raw(m.desc)) ?: continue
         fun notes(all: List<AnnotationData>) = all.filter { !it.desc.startsWith("Lorg/jetbrains/annotations/") }.map {
-            if (it.values.isNotEmpty() || s.origin == Origin.JAVA) decline("annotation of an inherited member")
-            Note(it.desc.substring(1, it.desc.length - 1).replace('$', '.'), it.visible, emptyList(), module.module.library.classByJavaName(it.desc.substring(1, it.desc.length - 1)))
+            if (s.origin == Origin.JAVA) decline("annotation of an inherited member")
+            module.module.library.note(it)
         }
         if (method.paramAnnotations.values.any { notes(it).isNotEmpty() }) decline("annotation of an inherited member")
         val notes = notes(method.annotations)
         if (copy is FunctionSymbol) copy.notes = notes else if (m.setter) (copy as PropertySymbol).setterNotes = notes else (copy as PropertySymbol).getterNotes = notes
     }
+}
+
+private fun Library.note(a: AnnotationData): Note = Note(a.name.replace('$', '.'), a.visible, a.values.map { (name, value) -> name to argument(value, a.enums[name]) }, classByJavaName(a.name))
+
+private fun Library.argument(value: Any?, enum: String?): Any = when {
+    value is List<*> -> value.map { argument(it, enum) }
+    enum != null -> EntryValue(classByJavaName(enum.substring(1, enum.length - 1)) ?: decline("annotation of an inherited member"), value as String)
+    value is AnnotationData -> note(value)
+    value is String || value is Number || value is Boolean || value is Char -> value
+    else -> decline("annotation of an inherited member")
 }
 
 /** An inherited member in the terms of [c], where [view] is the supertype that declares it. */
@@ -270,7 +280,7 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
             giveBack(g, target.desc, own.desc)
         }
         val inner = gen.headerOf(own)
-        val header = Header(gen.staticSignature(c, s, own.setter), inner.result, listOf(if (c.isLocal) null else NOT_NULL) + inner.params, inner.notes + Note("java/lang/Deprecated", true, emptyList()), deprecated = true,
+        val header = Header(gen.staticSignature(c, s, own.setter), inner.result, listOf(if (c.isLocal || s.isHidden) null else NOT_NULL) + inner.params, inner.notes + Note("java/lang/Deprecated", true, emptyList()), deprecated = true, hidden = s.isHidden,
             paramNotes = if (inner.paramNotes.isEmpty()) emptyList() else listOf(emptyList<Note>()) + inner.paramNotes)
         out.method(PUBLIC or STATIC or varargs(s), own.name, full, null, header = header) { g ->
             gen.atClass(g)
@@ -461,7 +471,7 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
         if (own || s.modality == Modality.FINAL) blocked.add(m.name + m.desc)
         var name = m.name
         var desc = m.desc
-        val noted = if (own) s.notes.filter { it.id == "kotlin/IgnorableReturnValue" } else emptyList()
+        val noted = if (own) gen.headerOf(m).notes else emptyList()
         if (special != null) {
             val mine = if (own) m else methods(copyInto(c, s, view)).first { it.setter == m.setter }
             val java = special.method

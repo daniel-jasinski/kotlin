@@ -125,11 +125,13 @@ class Infer {
 
     private fun subtype(a: Type, b: Type): Boolean {
         if (a == b) return true
-        if (b is FlexType && b.lower is VarType && a !is FlexType && a.nullable) return lower(b.lower.v, a)
+        if (b is FlexType && b.lower is VarType && a !is FlexType && (a.nullable || a is VarType && !a.definite)) return lower(b.lower.v, a)
         if (b is FlexType) return if (a is FlexType) sub(a.lower, b.upper) else sub(a, b.upper)
         if (a is FlexType) return if (b is VarType && !b.nullable && !b.definite) lower(b.v, a) else sub(a.lower, b)
         if (b is VarType) {
             if (a is VarType && a.v === b.v) return !a.nullable || b.nullable
+            // Null can be a value of the variable itself, which says nothing about [b].
+            if (a is VarType && b.nullable) return lower(b.v, definite(a)) && (a.nullable || a.definite || upper(a.v, b))
             if (b.nullable) return lower(b.v, notNullPart(a))
             if (b.definite) return !(a.nullable || a is ParamType && admitsNull(a)) && lower(b.v, a)
             val both = lower(b.v, a)
@@ -243,7 +245,7 @@ class Infer {
         // The declared bound of a parameter says what it can be, not what it is.
         if (v.uppers.drop(v.bounds).none { u -> zonk(u).let { !it.mentionsVar() } }) return null
         val real = uppers.filter { it != Builtins.anyOrNull }
-        if (real.isEmpty()) return null
+        if (real.isEmpty()) return Builtins.anyOrNull
         if (real.any { it is CapturedType }) decline("nothing but a captured type to infer from")
         return real.firstOrNull { u -> real.all { it === u || check { sub(u, it) } } } ?: if (real.count { it is ClassType && !it.symbol.isInterface } > 1) null else InterType(real)
     }
