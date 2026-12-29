@@ -50,15 +50,17 @@ class DirectRun {
  * [JvmClassFileArtifact], so the framework's JVM handlers and its handling of
  * dependencies between test modules work unchanged.
  */
-class DirectJvmFacade(private val testServices: TestServices) : AbstractTestFacade<ResultingArtifact.Source, BinaryArtifacts.Jvm>() {
+class DirectJvmFacade(private val testServices: TestServices, private val share: Share) : AbstractTestFacade<ResultingArtifact.Source, BinaryArtifacts.Jvm>() {
     override val inputKind: TestArtifactKind<ResultingArtifact.Source> get() = SourcesKind
     override val outputKind: TestArtifactKind<BinaryArtifacts.Jvm> get() = ArtifactKinds.Jvm
 
-    override fun shouldTransform(module: TestModule): Boolean = true
+    override fun shouldTransform(module: TestModule): Boolean {
+        DirectRun.current.reachedFacade = true
+        return share.has(module, testServices)
+    }
 
     override fun transform(module: TestModule, inputArtifact: ResultingArtifact.Source): BinaryArtifacts.Jvm {
         val run = DirectRun.current
-        run.reachedFacade = true
         if (testServices.codegenSuppressionChecker.failuresInModuleAreIgnored(module)) run.mutedForJvm = true
         val input = directInput(testServices, module)
         val output = DirectCompiler.compile(input)

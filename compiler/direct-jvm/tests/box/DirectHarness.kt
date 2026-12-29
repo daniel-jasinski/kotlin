@@ -163,6 +163,8 @@ internal class RunnerArguments(args: Array<String>) {
         private set
     var workers = 4
         private set
+    var consumer = false
+        private set
     val roots = ArrayList<String>()
 
     init {
@@ -172,13 +174,14 @@ internal class RunnerArguments(args: Array<String>) {
                 "--list" -> list = TestList(File(rest.next()))
                 "--report" -> report = File(rest.next())
                 "--update" -> update = true
+                "--consumer" -> consumer = true
                 "--only" -> only = rest.next()
                 "--workers" -> workers = rest.next().toInt()
                 else -> roots.add(arg)
             }
         }
         require(::list.isInitialized && roots.isNotEmpty()) {
-            "Usage: --list <file> [--report <file>] [--update] [--only <substring>] [--workers <count>] <test data directory or file>..."
+            "Usage: --list <file> [--report <file>] [--update] [--consumer] [--only <substring>] [--workers <count>] <test data directory or file>..."
         }
     }
 }

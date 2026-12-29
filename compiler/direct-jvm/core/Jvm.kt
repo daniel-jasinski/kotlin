@@ -283,6 +283,8 @@ internal class Hierarchy(private val module: Module) {
 
     private fun node(name: String): Node? = own[name] ?: loaded(module.library, name)
 
+    fun superName(name: String): String? = node(name)?.superName
+
     fun isInterface(name: String): Boolean = name[0] != '[' && node(name)?.isInterface ?: false
 
     /** Whether the verifier or a cast would accept [from] as [to]. Both are internal names. */

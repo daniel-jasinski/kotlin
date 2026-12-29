@@ -9,9 +9,14 @@ import org.jetbrains.org.objectweb.asm.Type as AsmType
 import org.jetbrains.org.objectweb.asm.tree.AbstractInsnNode
 import org.jetbrains.org.objectweb.asm.tree.InsnNode
 import org.jetbrains.org.objectweb.asm.tree.InvokeDynamicInsnNode
+import org.jetbrains.org.objectweb.asm.tree.JumpInsnNode
+import org.jetbrains.org.objectweb.asm.tree.LabelNode
 import org.jetbrains.org.objectweb.asm.tree.LdcInsnNode
+import org.jetbrains.org.objectweb.asm.tree.LookupSwitchInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodNode
+import org.jetbrains.org.objectweb.asm.tree.TableSwitchInsnNode
+import org.jetbrains.org.objectweb.asm.tree.TryCatchBlockNode
 import org.jetbrains.org.objectweb.asm.tree.TypeInsnNode
 import org.jetbrains.org.objectweb.asm.tree.VarInsnNode
 import org.jetbrains.org.objectweb.asm.tree.analysis.Analyzer
@@ -140,7 +145,7 @@ internal class InlinePlans(private val module: Module) {
         val lambdas = BooleanArray(f.params.size) { i -> candidate(f.params[i], e.args[i]) }
         val out = f.params.indices.any { (e.args[it]?.real as? LambdaExpr)?.frame?.returnsOut == true }
         val reified = f.typeParams.any { it.reified }
-        val must = f.inlineOnly || reified || out
+        val must = f.inlineOnly || reified || out || handed(e)
         if (!must && lambdas.none { it }) return null
         checkReified(f, e.typeArgs)
         val defaults = f.params.indices.any { e.args[it] == null && f.params[it].vararg == null }
@@ -173,6 +178,9 @@ internal class InlinePlans(private val module: Module) {
         return InlineCode.load(module.library, file, getter.name, getter.desc!!)?.also { it.problem?.let { why -> decline(why) } } ?: decline("inline body is missing")
     }
 
+    /** Whether the call passes on a parameter that is itself expanded. K2 can only replace such a parameter where it is invoked. */
+    private fun handed(e: Call): Boolean = e.args.any { a -> (a?.real as? GetLocal)?.local?.inlineable == true }
+
     private fun candidate(p: Param, arg: Expr?): Boolean {
         if (p.noinline || p.type.nullable || p.type.classType?.symbol !is FunctionClass) return false
         val x = arg?.real
@@ -185,7 +193,7 @@ internal class InlinePlans(private val module: Module) {
         val lambdas = BooleanArray(f.params.size) { i -> candidate(f.params[i], e.args[i]) && !frame.params[i].escapes }
         for (i in lambdas.indices) if (!lambdas[i] && (e.args[i]?.real as? LambdaExpr)?.frame?.returnsOut == true) decline("return from a lambda that is not inlined")
         val reified = f.typeParams.any { it.reified }
-        if (!reified && lambdas.none { it }) return null
+        if (!reified && !handed(e) && lambdas.none { it }) return null
         checkReified(f, e.typeArgs)
         return Plan(lambdas, null)
     }
@@ -290,6 +298,40 @@ internal fun defaultDesc(f: FunctionSymbol, desc: String): String {
 }
 
 /** Skips the instructions that only feed a check of an inlined lambda. */
+/**
+ * The class writer would cut dead code out of the ranges of exception
+ * handlers, and K2 expects a `finally` block where a range ends.
+ */
+internal fun removeDeadCode(m: MethodNode) {
+    val list = m.instructions
+    val seen = BooleanArray(list.size())
+    val work = ArrayList<AbstractInsnNode>()
+    work.add(list.first)
+    fun follow(start: AbstractInsnNode) {
+        var insn: AbstractInsnNode? = start
+        while (insn != null) {
+            val i = list.indexOf(insn)
+            if (seen[i]) return
+            seen[i] = true
+            when (insn) {
+                is JumpInsnNode -> { work.add(insn.label); if (insn.opcode == Opcodes.GOTO) return }
+                is TableSwitchInsnNode -> { work.addAll(insn.labels); work.add(insn.dflt); return }
+                is LookupSwitchInsnNode -> { work.addAll(insn.labels); work.add(insn.dflt); return }
+                else -> if (insn.opcode in Opcodes.IRETURN..Opcodes.RETURN || insn.opcode == Opcodes.ATHROW) return
+            }
+            insn = insn.next
+        }
+    }
+    fun live(t: TryCatchBlockNode) = (list.indexOf(t.start) until list.indexOf(t.end)).any { seen[it] && list[it].opcode >= 0 }
+    do {
+        while (work.isNotEmpty()) follow(work.removeLast())
+        for (t in m.tryCatchBlocks) if (!seen[list.indexOf(t.handler)] && live(t)) work.add(t.handler)
+    } while (work.isNotEmpty())
+    m.tryCatchBlocks.removeIf { !live(it) }
+    for ((i, insn) in list.toArray().withIndex()) if (!seen[i] && insn !is LabelNode) list.remove(insn)
+}
+
+internal fun isFinallyMarker(insn: AbstractInsnNode?): Boolean = insn is MethodInsnNode && isInlineMarker(insn) && insn.name.startsWith("finally")
 internal fun isInlineMarker(insn: AbstractInsnNode): Boolean = insn is MethodInsnNode && insn.owner == "kotlin/jvm/internal/InlineMarker"
 internal val AbstractInsnNode.constant: Any? get() = when (this) {
     is LdcInsnNode -> cst

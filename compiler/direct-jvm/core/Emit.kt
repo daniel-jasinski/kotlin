@@ -52,8 +52,8 @@ private class Held(val desc: String, val slot: Int = -1)
 private class LoopLabels(val next: Label, val end: Label, val held: Int, val tries: Int)
 
 private class TryScope(val finally: Expr?, val env: Env) {
-    val gaps = ArrayList<Pair<Label, Label>>()
-    var open: Label? = null
+    val gaps = ArrayList<Pair<Mark, Mark>>()
+    var open: Mark? = null
 }
 
 /** Counts instructions, because the labels of the packaged ASM do not tell their offsets. */
@@ -65,7 +65,7 @@ internal class Code(to: MethodVisitor) : MethodVisitor(Opcodes.API_VERSION, to) 
 
     private fun next() {
         if (line > 0) {
-            val l = Label()
+            val l = Mark()
             mv.visitLabel(l)
             mv.visitLineNumber(line, l)
             line = 0
@@ -73,7 +73,7 @@ internal class Code(to: MethodVisitor) : MethodVisitor(Opcodes.API_VERSION, to) 
         count++
     }
 
-    override fun visitLabel(label: Label) { label.info = count; mv.visitLabel(label) }
+    override fun visitLabel(label: Label) { if (label is Mark) label.offset = count; mv.visitLabel(label) }
     override fun visitInsn(opcode: Int) { next(); mv.visitInsn(opcode) }
     override fun visitIntInsn(opcode: Int, operand: Int) { next(); mv.visitIntInsn(opcode, operand) }
     override fun visitVarInsn(opcode: Int, slot: Int) { next(); mv.visitVarInsn(opcode, slot) }
@@ -91,7 +91,10 @@ internal class Code(to: MethodVisitor) : MethodVisitor(Opcodes.API_VERSION, to) 
     override fun visitMultiANewArrayInsn(descriptor: String, dimensions: Int) { next(); mv.visitMultiANewArrayInsn(descriptor, dimensions) }
 }
 
-private val Label.offset: Int get() = info as Int
+/** A label that knows how many instructions come before it. */
+private class Mark : Label() {
+    var offset = 0
+}
 
 /** Writes the code of one JVM method. */
 internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env, private var next: Int, val desc: String, val name: String) {
@@ -104,6 +107,15 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     /** Set while the arguments of a super constructor run, when `this` is not an object yet. */
     var early = false
+
+    /** Set for the body of an inline function, which other modules copy. */
+    var inline = false
+
+    /** Whether the code can end up in another module. See [ClassGen.travels]. */
+    val travels: Boolean get() = inline || cls.travels
+
+    /** How many `finally` blocks are being written, one inside another. */
+    private var finallyDepth = 0
 
     fun desc(t: Type) = slotDesc(t, env.types)
     private fun reference(t: Type) = referenceDesc(t, env.types)
@@ -189,8 +201,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     private inline fun orNull(d: String, change: () -> Unit) {
         if (!marksNull(d)) return change()
-        val some = Label()
-        val end = Label()
+        val some = Mark()
+        val end = Mark()
         op(Opcodes.DUP)
         mv.visitJumpInsn(Opcodes.IFNONNULL, some)
         op(Opcodes.POP)
@@ -281,8 +293,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             is DeclareClass -> { out.localClass(e.symbol, this); coerce(NONE, to) }
             is DeclareFunction -> { cls.localFunction(e.fn, this); coerce(NONE, to) }
             is Not, is Logic, is Equals, is Compare, is Is -> {
-                val no = Label()
-                val end = Label()
+                val no = Mark()
+                val end = Mark()
                 branch(e, no, false)
                 int(1)
                 mv.visitJumpInsn(Opcodes.GOTO, end)
@@ -429,10 +441,12 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     /** Loads a variable as a closure takes it: the cell itself, or the value. */
     fun loadRaw(l: Local) {
         val s = env.slot(l) ?: decline("variable out of reach")
+        // K2 would expand the lambda before the call of the super constructor, on an object that is not ready.
+        if (early && travels && l.inlineable) decline("inline parameter in super constructor arguments")
         val d = if (s.cell) refDesc(s.desc) else s.desc
         if (s.field != null) {
-            if (s.holder != null) self(s.holder) else load(OBJECT, env.self!!.slot)
-            mv.visitFieldInsn(Opcodes.GETFIELD, (s.holder ?: env.self!!.cls).jvmName, s.field, d)
+            if (s.holder != null) self(s.holder) else load(OBJECT, 0)
+            mv.visitFieldInsn(Opcodes.GETFIELD, s.holder?.jvmName ?: cls.name, s.field, d)
         } else load(d, s.index)
     }
 
@@ -571,7 +585,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     }
 
     fun lateinitCheck(p: PropertySymbol) {
-        val fine = Label()
+        val fine = Mark()
         op(Opcodes.DUP)
         mv.visitJumpInsn(Opcodes.IFNONNULL, fine)
         mv.visitLdcInsn(p.name)
@@ -805,7 +819,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (c.id == "kotlin/Array" || c.id in primitiveArrays) return newArray(e)
         if (c.value) return newValue(e, c)
         val name = c.jvmName
-        if (c is SourceClass && c.anonymous) out.localClass(c, this)
+        if (c is SourceClass && c.anonymous) { out.localClass(c, this); reify(name) }
         type(Opcodes.NEW, name)
         op(Opcodes.DUP)
         held.add(Held(OBJECT))
@@ -880,9 +894,17 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     }
 
     private fun marker(kind: Int, t: ParamType) {
+        if (cls.travels) cls.reifies = true
         int(kind)
         mv.visitLdcInsn(t.param.name + if (t.nullable) "?" else "")
         intrinsics("reifiedOperationMarker", "(ILjava/lang/String;)V")
+    }
+
+    /** A class that uses a reified parameter is written anew for every call of the inline function. */
+    private fun reify(name: String) {
+        if (!out.reifies(name)) return
+        if (cls.travels) cls.reifies = true
+        intrinsics("needClassReification", "()V")
     }
 
     private fun arrayOf(e: ArrayOf): String {
@@ -947,8 +969,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val i = alloc("I")
         int(0)
         store("I", i)
-        val start = Label()
-        val end = Label()
+        val start = Mark()
+        val end = Mark()
         mv.visitLabel(start)
         load("I", i)
         load("I", size)
@@ -1017,7 +1039,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val own = desc(e.value.type)
         if (boxed(own) == d) gen(e.value, d) else gen(e.value, OBJECT)
         if (e.safe) {
-            val fine = Label()
+            val fine = Mark()
             op(Opcodes.DUP)
             instanceOf(t.with(false))
             mv.visitJumpInsn(Opcodes.IFNE, fine)
@@ -1111,7 +1133,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 // `a && b` is false as soon as `a` is, `a || b` is true as soon as `a` is.
                 if (e.and != on) { branch(e.left, to, on); branch(e.right, to, on) }
                 else {
-                    val skip = Label()
+                    val skip = Mark()
                     branch(e.left, skip, !on)
                     branch(e.right, to, on)
                     mv.visitLabel(skip)
@@ -1125,8 +1147,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 gen(e.value, OBJECT)
                 if (t.isClass("kotlin/Nothing")) { if (t.nullable) mv.visitJumpInsn(if (positive) Opcodes.IFNULL else Opcodes.IFNONNULL, to) else { op(Opcodes.POP); if (!positive) mv.visitJumpInsn(Opcodes.GOTO, to) }; return }
                 if (admitsNull(t) && !(t is ParamType && !t.nullable) && admitsNull(settled(e.value.type))) {
-                    val some = Label()
-                    val end = Label()
+                    val some = Mark()
+                    val end = Mark()
                     op(Opcodes.DUP)
                     mv.visitJumpInsn(Opcodes.IFNONNULL, some)
                     op(Opcodes.POP)
@@ -1254,8 +1276,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun numeric(e: Expr, own: String, to: String) { gen(e, own); convert(own, to) }
 
     private fun conditional(e: If, to: String) {
-        val otherwise = Label()
-        val end = Label()
+        val otherwise = Mark()
+        val end = Mark()
         branch(e.condition, otherwise, false)
         val value = if (e.otherwise == null) NONE else to
         scoped { gen(e.then, value) }
@@ -1269,11 +1291,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     // ---- loops, jumps and try ----
 
     private fun loop(e: Loop) = scoped {
-        val labels = LoopLabels(Label(), Label(), held.size, tries.size)
+        val labels = LoopLabels(Mark(), Mark(), held.size, tries.size)
         val before = loops.put(e, labels)
         val saved = env
         env = Env(env, env.self, env.types)
-        val start = Label()
+        val start = Mark()
         mv.visitLabel(start)
         if (!e.postTest) e.test?.let { branch(it, labels.end, false) }
         if (e.postTest) {
@@ -1315,22 +1337,40 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val saved = ArrayList(tries)
         while (tries.size > depth) {
             val t = tries.removeLast()
-            t.open = Label().also { mv.visitLabel(it) }
+            t.open = Mark().also { mv.visitLabel(it) }
             if (t.finally != null) {
                 val here = env
                 env = t.env
-                scoped { gen(t.finally, NONE) }
+                finally(t.finally)
                 env = here
             }
         }
         exit()
-        val end = Label()
+        val end = Mark()
         mv.visitLabel(end)
         for (t in saved.drop(depth)) {
             t.gaps.add(t.open!! to end)
             t.open = null
         }
         tries.addAll(saved.drop(depth))
+    }
+
+    /**
+     * Writes a `finally` block. In an inline function K2 has to find each copy,
+     * because a lambda that returns from its caller runs the block too.
+     */
+    private fun finally(e: Expr) = scoped {
+        finallyDepth++
+        finallyMarker("finallyStart", finallyDepth)
+        gen(e, NONE)
+        finallyMarker("finallyEnd", finallyDepth)
+        finallyDepth--
+    }
+
+    private fun finallyMarker(name: String, depth: Int) {
+        if (!inline) return
+        int(depth)
+        static("kotlin/jvm/internal/InlineMarker", name, "(I)V")
     }
 
     private fun ret(e: Return) {
@@ -1380,10 +1420,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     private fun tryCatch(e: Try, to: String) = isolated(to) {
         val slot = if (to == NONE) -1 else alloc(to)
-        val done = Label()
+        val done = Mark()
         val scope = TryScope(e.finally, env)
-        val start = Label()
-        val bodyEnd = Label()
+        val start = Mark()
+        val bodyEnd = Mark()
         tries.add(scope)
         mv.visitLabel(start)
         op(Opcodes.NOP)
@@ -1393,16 +1433,16 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val bodyGaps = scope.gaps.size
         tries.removeLast()
         fun finish() {
-            e.finally?.let { scoped { gen(it, NONE) } }
+            e.finally?.let { finally(it) }
             mv.visitJumpInsn(Opcodes.GOTO, done)
         }
         finish()
         // The handlers of the catch clauses run under the same finally block.
-        val covered = ArrayList<Pair<Label, Label>>()
+        val covered = ArrayList<Pair<Mark, Mark>>()
         covered.addAll(ranges(start, bodyEnd, scope.gaps.subList(0, bodyGaps)))
-        val handlers = ArrayList<Pair<Label, Label>>()
+        val handlers = ArrayList<Pair<Mark, Mark>>()
         for (c in e.catches) {
-            val handler = Label()
+            val handler = Mark()
             mv.visitLabel(handler)
             val type = internalName(reference(c.local.type))
             for ((a, b) in covered) mv.visitTryCatchBlock(a, b, handler, type)
@@ -1417,18 +1457,24 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             }
             env = outer
             tries.removeLast()
-            val end = Label()
+            val end = Mark()
             mv.visitLabel(end)
             handlers.addAll(ranges(handler, end, scope.gaps.subList(gaps, scope.gaps.size)))
             finish()
         }
         if (e.finally != null) {
-            val handler = Label()
+            val handler = Mark()
             mv.visitLabel(handler)
             for ((a, b) in covered + handlers) mv.visitTryCatchBlock(a, b, handler, null)
             val ex = alloc(OBJECT)
             store(OBJECT, ex)
-            scoped { gen(e.finally, NONE) }
+            if (inline) {
+                // The inliner of K2 finds the end of a block by the next range with the same handler.
+                val stored = Mark()
+                mv.visitLabel(stored)
+                mv.visitTryCatchBlock(handler, stored, handler, null)
+            }
+            finally(e.finally)
             load(OBJECT, ex)
             op(Opcodes.ATHROW)
         }
@@ -1436,8 +1482,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (to != NONE) load(to, slot)
     }
 
-    private fun ranges(start: Label, end: Label, gaps: List<Pair<Label, Label>>): List<Pair<Label, Label>> {
-        val result = ArrayList<Pair<Label, Label>>()
+    private fun ranges(start: Mark, end: Mark, gaps: List<Pair<Mark, Mark>>): List<Pair<Mark, Mark>> {
+        val result = ArrayList<Pair<Mark, Mark>>()
         var at = start
         for ((a, b) in gaps) {
             if (a.offset < at.offset) { if (b.offset > at.offset) at = b; continue }
@@ -1474,6 +1520,22 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val erasedParams = paramDescs(erased)
         // The interface passes an object where its own type is a type parameter. A value class arrives in its box.
         val own = params.indices.map { i -> descOf(params[i].type, env.types).let { if (isMarked(it) && !isMarked(erasedParams[i])) boxed(it) else it } }
+        if (travels) {
+            val spec = "(${own.joinToString("")})" + if (isUnit(result)) NONE else back
+            val outer = if (body.usesThis) body.cls ?: env.self!!.cls else null
+            val fields = body.captures.map { travel(it) }
+            val name = out.lambdaClass(cls, this, owner, method, erased, spec, e, body, outer)
+            reify(name)
+            if (outer == null && fields.isEmpty()) mv.visitFieldInsn(Opcodes.GETSTATIC, name, "INSTANCE", "L$name;")
+            else {
+                type(Opcodes.NEW, name)
+                op(Opcodes.DUP)
+                if (outer != null) coerce(self(outer), "L${outer.jvmName};")
+                for (l in body.captures) loadRaw(l)
+                special(name, "<init>", "(" + (if (outer == null) "" else "L${outer.jvmName};") + fields.joinToString("") + ")V")
+            }
+            return "L$owner;"
+        }
         val captured = StringBuilder()
         if (body.usesThis) { val k = body.cls ?: env.self!!.cls; coerce(self(k), "L${k.jvmName};"); captured.append("L${k.jvmName};") }
         for (l in body.captures) { loadRaw(l); captured.append(travel(l)) }
@@ -1494,16 +1556,17 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val erased = symbol.desc()
         val arity = paramDescs(erased).size
         val function = "kotlin/jvm/functions/Function$arity"
-        gen(value, "L$function;")
         if (admitsNull(settled(value.type))) decline("nullable functional interface argument")
         // Two wrappers of one function are equal, which the runtime's own wrappers are not.
-        if (t.symbol.origin != Origin.JAVA) return "L${cls.samClass(t.symbol, function, method, arity, erased, this)};".also {
-            val wrapper = it.substring(1, it.length - 1)
+        if (t.symbol.origin != Origin.JAVA || travels) {
+            val wrapper = cls.samClass(t.symbol, function, method, arity, erased, this)
             type(Opcodes.NEW, wrapper)
-            op(Opcodes.DUP_X1)
-            op(Opcodes.SWAP)
+            op(Opcodes.DUP)
+            hold(OBJECT) { hold(OBJECT) { gen(value, "L$function;") } }
             special(wrapper, "<init>", "(L$function;)V")
+            return "L$wrapper;"
         }
+        gen(value, "L$function;")
         val name = cls.samMethod(function, arity, erased)
         val impl = "(L$function;" + erased.substring(1)
         mv.visitInvokeDynamicInsn(method, "(L$function;)L$owner;", lambdaFactory, AsmType.getType(raw(erased)),
@@ -1517,6 +1580,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             if (b.usesThis || b.captures.isNotEmpty()) decline("reference to a capturing local function")
         }
         val name = out.functionReference(e, cls, this)
+        reify(name)
         type(Opcodes.NEW, name)
         op(Opcodes.DUP)
         if (e.bound != null) {
@@ -1529,6 +1593,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun propertyRef(e: PropertyRef): String {
         val name = out.propertyReference(e, cls, this)
         if (name == null) return cls.delegatedProperty(e.prop, this)
+        reify(name)
         type(Opcodes.NEW, name)
         op(Opcodes.DUP)
         if (e.bound != null) {
@@ -1556,7 +1621,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun lambdaBody(f: Frame, inner: Env): String {
         val t = settled(f.result!!)
         val d = if (isUnit(t)) NONE else descOf(t, inner.types)
-        val end = Label()
+        val end = Mark()
         val slot = if (d == NONE) -1 else alloc(d)
         inner.targets[f] = Target(end, slot, d, held.size, tries.size)
         val body = f.body!!
@@ -1657,6 +1722,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         var at = 0
         for (i in descs.indices) { offsets[i] = at; at += sizeOf(descs[i]) }
         val lambdas = HashMap<Int, InlineLambda>()
+        val handed = HashSet<Int>()
         val shift = arguments.size - symbols.size
         for (i in order ?: arguments.indices.toList()) {
             val a = arguments[i]?.real
@@ -1665,6 +1731,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 val lambda = if (a is LambdaExpr) InlineLambda(a, env) else env.lambda((a as GetLocal).local)
                 if (lambda != null) { lambdas[offsets[i]] = lambda; continue }
             }
+            if (a is GetLocal && a.local.inlineable) handed.add(offsets[i])
             val t = types[i]
             if (t == null) gen(a, descs[i]) else arg(a, t, descs[i])
             store(descs[i], base + offsets[i])
@@ -1692,17 +1759,18 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val result = shape.substringAfter(')')
         val reified = HashMap<String, Type>()
         for ((i, p) in params.withIndex()) if (p.reified) reified[p.name] = kotlin(typeArgs[i])
-        if (code.catches) isolated(result) { copy(code, base, lambdas, reified, result) } else copy(code, base, lambdas, reified, result)
+        if (code.catches) isolated(result) { copy(code, base, lambdas, handed, reified, result) } else copy(code, base, lambdas, handed, reified, result)
         lastLine = -1
         return result
     }
 
-    private fun copy(code: InlineCode, base: Int, lambdas: Map<Int, InlineLambda>, reified: Map<String, Type>, result: String) {
+    /** The parameters in [handed] are parameters of the inline function around this one. It has checked them, and K2 allows them no other use than a call. */
+    private fun copy(code: InlineCode, base: Int, lambdas: Map<Int, InlineLambda>, handed: Set<Int>, reified: Map<String, Type>, result: String) {
         val node = code.node
         val labels = HashMap<LabelNode, Label>()
-        fun label(n: LabelNode) = labels.getOrPut(n) { Label() }
+        fun label(n: LabelNode) = labels.getOrPut(n) { Mark() }
         for (t in node.tryCatchBlocks) mv.visitTryCatchBlock(label(t.start), label(t.end), label(t.handler), t.type)
-        val end = Label()
+        val end = Mark()
         val slot = if (result == NONE) -1 else alloc(result)
         val outer = held.size
         var pending: Type? = null
@@ -1715,11 +1783,17 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             val frame = code.frames[i]
             if (insn.opcode < 0 || frame == null) continue
             if (skip > 0) { skip--; continue }
+            if (inline && isFinallyMarker(insn.next)) {
+                finallyMarker((insn.next as MethodInsnNode).name, finallyDepth + (insn.constant as? Int ?: decline("finally marker")))
+                skip = 1
+                continue
+            }
             fun top(down: Int) = frame.getStack(frame.stackSize - 1 - down)
             fun gone(v: Any?) = v is ParamValue && v.slot in lambdas
             when (insn) {
                 is VarInsnNode -> {
                     if (insn.opcode == Opcodes.ALOAD && gone(frame.getLocal(insn.`var`))) continue
+                    if (insn.opcode == Opcodes.ALOAD && insn.`var` in handed && (insn.next?.next as? MethodInsnNode)?.name == "checkNotNullParameter") { skip = 2; continue }
                     if (insn.opcode == Opcodes.ASTORE && gone(top(0))) continue
                     mv.visitVarInsn(insn.opcode, base + insn.`var`)
                 }
@@ -1811,8 +1885,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 type(Opcodes.CHECKCAST, if (isUnit(t)) "kotlin/Unit" else internalName(reference(t)))
             }
             3 -> if (admitsNull(t)) {
-                val some = Label()
-                val end = Label()
+                val some = Mark()
+                val end = Mark()
                 op(Opcodes.DUP)
                 mv.visitJumpInsn(Opcodes.IFNONNULL, some)
                 op(Opcodes.POP)

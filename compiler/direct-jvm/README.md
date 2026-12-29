@@ -63,9 +63,9 @@ but not its exact bytes. The known differences are:
   public `clone`.
 * Rare classes that extend a Java collection or join two builtin
   collections get other bridges.
-* The `$default` method of an inline function calls the function, and its
-  lambdas are not classes. K2 cannot inline such a function into another
-  module when the call leaves out an argument.
+* A lambda is a class only in code that other modules can copy, which is
+  the code of an inline function. It then extends `kotlin.jvm.internal.Lambda`.
+  All other lambdas use `invokedynamic`.
 
 ## Local check
 
@@ -180,6 +180,31 @@ before the facade runs is skipped: the test data can be newer than the
 as text, which finished class files do not support, so it prints that
 exception in place of the listing.
 
+## Upstream consumer check
+
+Run `bash consumer.sh` from this directory to test that K2 can use the
+output as a library. The direct compiler compiles all modules of a test
+but the one with `box()`, and K2 compiles that one against the result. The
+check runs the tests in `codegen/box` and `codegen/boxInline` that have
+two or more modules or files. As in the upstream inline tests, the files
+of a single module are first split into a library and its user.
+
+The states, the options and the list work as for `box.sh`. The list is
+`tests/box/consumer.txt`. A test that fails also when K2 compiles every
+module counts as `SKIPPED`, because K2 or the framework is then the
+cause.
+
+K2 copies the bytecode of an inline function, not a call, so such code
+follows these rules of the K2 inliner:
+
+* `f$default` holds the whole body of `f`.
+* A lambda or a functional interface wrapper in the body is a public
+  class, and `needClassReification` comes before one that uses a reified
+  parameter.
+* Markers stand around each copy of a `finally` block, and no dead code
+  separates the block from the range it belongs to.
+* Private members are used through public `access$` methods.
+
 ## Upstream soundness check
 
 Run `bash soundness.sh` from this directory to test the rule in "Role":
@@ -188,7 +213,7 @@ each upstream diagnostics test to the compiler. When the compiler accepts
 a module, the stock K2 compiler gets the same sources and classpath
 under the flags of the local check. Its answer is kept in
 `build/k2-verdicts` under a hash of everything it depends on. The script
-needs the same libraries as `box.sh`, and both scripts share `harness.sh`.
+needs the same libraries as `box.sh`, and the scripts share `harness.sh`.
 
 ```bash
 bash soundness.sh compiler/testData/diagnostics/tests/overload

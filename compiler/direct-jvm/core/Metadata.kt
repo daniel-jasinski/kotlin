@@ -250,7 +250,8 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         val shown = visibility(if (localDelegate) Visibility.LOCAL else p.visibility)
         val modality = modality(p.modality)
         fun accessor(custom: Boolean, v: Visibility) = Flags.getAccessorFlags(false, visibility(v), modality, custom || v != p.visibility, false, false)
-        val plain = Flags.getAccessorFlags(notes.isNotEmpty(), shown, modality, false, false, false)
+        val annotated = notes.isNotEmpty() || p.jvmField
+        val plain = Flags.getAccessorFlags(annotated, shown, modality, false, false, false)
         val isLocal = p.visibility == Visibility.LOCAL
         val getter = if (localDelegate) plain else accessor(!isLocal && (p.customGetter || p.delegated) && p !in gen.fromDelegates, p.visibility)
         if (getter != plain) result.getterFlags = getter
@@ -265,7 +266,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         }
         val constant = p.isConst || !p.isVar && (isPrimitive(descOf(p.type)) || p.type == Builtins.string || p.type.classType.let { it != null && !it.nullable && it.symbol.id in unsignedIntegers }) && p.initial?.let { known(it) } == true
         val flags = Flags.getPropertyFlags(
-            notes.isNotEmpty(), shown, modality, if (p in gen.fromDelegates) ProtoBuf.MemberKind.DELEGATION else ProtoBuf.MemberKind.DECLARATION, p.isVar, true, p.isVar, constant, p.isConst, p.isLateinit,
+            annotated, shown, modality, if (p in gen.fromDelegates) ProtoBuf.MemberKind.DELEGATION else ProtoBuf.MemberKind.DECLARATION, p.isVar, true, p.isVar, constant, p.isConst, p.isLateinit,
             p.isExternal, p.delegated || localDelegate, false, false, status(p),
         )
         if (flags != result.flags) result.flags = flags
@@ -275,6 +276,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         p.receiver?.let { result.setReceiverType(local.type(it, upper = false)) }
         if (!isLocal) signature(p)?.let { result.setExtension(JvmProtoBuf.propertySignature, it) }
         for (n in notes) result.addAnnotation(annotation(n))
+        if (p.jvmField) result.addBackingFieldAnnotation(annotation(jvmField))
         return result
     }
 
@@ -433,6 +435,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
 }
 
 internal val jvmInline = Note("kotlin/jvm/JvmInline", true, emptyList())
+private val jvmField = Note("kotlin/jvm/JvmField", false, emptyList())
 
 /** An annotation with the values the compiler knows. */
 class Note(val id: String, val visible: Boolean, val args: List<Pair<String, Any>>)
