@@ -58,9 +58,12 @@ class ModuleBodies(private val module: Module) : BodyInference {
     fun checkBounds(t: Type) = checks.bounds(t)
 
     fun function(f: FunctionSymbol) {
-        if (f.frame != null || f.intrinsic != null) return
-        val type = body(f)
-        if (!f.inferred) f.result = type
+        if (f.intrinsic != null) return
+        // A use of the function may have asked for its result type before.
+        if (f.frame == null) {
+            val type = body(f)
+            if (!f.inferred) f.result = type
+        }
         checks.function(f)
         annotations.function(f)
     }

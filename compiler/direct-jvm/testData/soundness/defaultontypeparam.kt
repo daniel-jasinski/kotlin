@@ -1,0 +1,3 @@
+// K2: this annotation is not applicable to target 'type parameter'. Applicable targets: class, annotation class, property, field, local variabl...
+annotation class A
+fun <@A T> f() {}

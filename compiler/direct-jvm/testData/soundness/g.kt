@@ -1,0 +1,3 @@
+// K2: calls in the form of 'suspend {}' are deprecated because 'suspend' in this context will have the meaning of a modifier. Surround the lamb...
+fun String.suspend(f: () -> Unit) {}
+fun f() = "".suspend { }

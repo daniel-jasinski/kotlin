@@ -209,7 +209,9 @@ follows these rules of the K2 inliner:
 
 Run `bash soundness.sh` from this directory to test the rule in "Role":
 the compiler must refuse every program that K2 rejects. The script gives
-each upstream diagnostics test to the compiler. When the compiler accepts
+each upstream diagnostics test to the compiler, and each file in
+`testData/soundness`. Those are small programs K2 rejects, with its error
+in the first line. Add one for every new rule. When the compiler accepts
 a module, the stock K2 compiler gets the same sources and classpath
 under the flags of the local check. Its answer is kept in
 `build/k2-verdicts` under a hash of everything it depends on. The script
@@ -219,8 +221,8 @@ needs the same libraries as `box.sh`, and the scripts share `harness.sh`.
 bash soundness.sh compiler/testData/diagnostics/tests/overload
 ```
 
-Without a path the script runs `compiler/testData/diagnostics/tests` and
-`testsWithStdLib`. Each test ends in one of five states.
+Without a path the script runs `compiler/testData/diagnostics/tests`,
+`testsWithStdLib` and `testData/soundness`. Each test ends in one of five states.
 
 * `UNSOUND`: the compiler accepted a module that K2 rejects.
 * `CRASH`: the compiler failed with an exception that is not a refusal.

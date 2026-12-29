@@ -1,0 +1,3 @@
+// K2: this annotation is not applicable to target 'expression'. Applicable targets: class, annotation class, property, field, local variable, v...
+annotation class A
+fun f() { @A 1 + 1 }

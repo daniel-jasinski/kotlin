@@ -1,0 +1,3 @@
+// K2: this annotation is not applicable to target 'member property without backing field or delegate' and use-site target '@field'. Applicable ...
+annotation class B
+annotation class A(@field:B val x: Int)

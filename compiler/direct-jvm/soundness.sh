@@ -4,4 +4,4 @@
 set -euo pipefail
 source "$(dirname "$0")/harness.sh"
 run_harness DirectSoundnessRunnerKt soundness-report.tsv "$root/tests/soundness/known-defects.txt" \
-    "compiler/testData/diagnostics/tests compiler/testData/diagnostics/testsWithStdLib" "$@"
+    "compiler/testData/diagnostics/tests compiler/testData/diagnostics/testsWithStdLib compiler/direct-jvm/testData/soundness" "$@"
