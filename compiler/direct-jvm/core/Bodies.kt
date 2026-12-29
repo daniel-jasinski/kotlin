@@ -61,11 +61,19 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     // ---- statements ----
 
+    /** Whether the value comes from branches, which decide on their types together. */
+    private fun branches(n: Int): Boolean = when (ast.kind(n)) {
+        IF, WHEN, TRY -> true
+        PARENTHESIZED, LABELED_EXPRESSION, ANNOTATED_EXPRESSION -> ast.last(n).let { it >= 0 && branches(it) }
+        BINARY_EXPRESSION -> ast.kind(ast.first(ast.child(n, OPERATION_REFERENCE))) == ELVIS
+        else -> false
+    }
+
     /** Resolves a whole expression, including the calls a dependent argument would leave open. */
     fun full(n: Int, expected: Type?): Expr {
         val vars = open.size
         val lambdas = postponed.size
-        val e = resolve(n, expected, false)
+        val e = resolve(n, expected, expected == null && branches(n))
         if (e is Qualifier) return settle(instance(e))
         if (e is Deferred) {
             e.actual = if (ast.kind(e.node) == CALLABLE_REFERENCE_EXPRESSION) reference(e.node, expected) ?: decline("callable reference") else {
@@ -137,7 +145,23 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return t
     }
 
+    /** Whether the statement is the last of a lambda, directly or in a branch. */
+    private fun endsLambda(n: Int): Boolean {
+        var at = n
+        while (true) {
+            val up = ast.parent(at)
+            when (ast.kind(up)) {
+                BLOCK -> if (ast.last(up) != at) return false
+                FUNCTION_LITERAL -> return true
+                THEN, ELSE, IF, WHEN, WHEN_ENTRY, TRY, CATCH, LABELED_EXPRESSION, ANNOTATED_EXPRESSION, PARENTHESIZED -> Unit
+                else -> return false
+            }
+            at = up
+        }
+    }
+
     fun statement(n: Int): Expr {
+        val unsolved = unsolved()
         val e = when (ast.kind(n)) {
             PROPERTY -> localProperty(n)
             DESTRUCTURING_DECLARATION -> destructuring(n)
@@ -159,8 +183,20 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             TYPEALIAS -> decline("local alias")
             else -> full(n, null)
         }
+        // At the end of a lambda K2 tries Unit for such a type, unless it knows a better one by then.
+        if (building(e.type)) (infer.zonk(e.type) as VarType).v.let { v -> if ((infer.solve(v) == null || v in unsolved && hasLambda(n)) && endsLambda(n)) decline("unused value in builder inference") }
+        else if (e is Call && unsolved.any { infer.solve(it) != null } && hasLambda(n) && endsLambda(n)) (e.fn.result as? ParamType)?.let { r ->
+            // The Unit that K2 tries for the result of `getOrPut` reaches the map before the lambda does.
+            if (e.fn.receiver?.mentions(r.param) == true || e.fn.params.indices.any { i -> e.fn.params[i].type.let { it.classType?.symbol !is FunctionClass && it.mentions(r.param) && (it !is ParamType || e.args[i]?.type is VarType) } }) decline("unused value in builder inference")
+        }
         e.line = ast.line(ast.start(n))
         return e
+    }
+
+    private fun hasLambda(n: Int): Boolean {
+        if (ast.kind(n) == LAMBDA_EXPRESSION) return true
+        ast.each(n) { if (hasLambda(it)) return true }
+        return false
     }
 
     fun block(n: Int, expected: Type?, asValue: Boolean, dependent: Boolean = false): Expr = within(LocalScope(scope)) { statements(n, expected, asValue, dependent) }
@@ -561,7 +597,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val source = when {
             counted != null -> null
             bounds != null -> settle(tryOperator("rangeTo", bounds.first, listOf(bounds.second)) ?: decline("missing operator"))
-            else -> full(range, null)
+            else -> receiver(full(range, null))
         }
         val changed = assignedNames(ast, n)
         val loop = Loop(null, label, false)
@@ -685,6 +721,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val operand = ast.last(n).let { if (it >= 0 && ast.kind(it) != LABEL_QUALIFIER) it else -1 }
         val expected = target.result
         if (operand < 0) target.bare = true
+        val before = builds
         val value = when {
             target.isLambda && expected == null && flow.dead -> decline("unreachable value")
             operand >= 0 && target.isLambda && expected == null -> full(operand, null).also { target.returned.add(it.type) }
@@ -693,6 +730,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             expected == Builtins.unit || infer.zonk(expected).let { it is VarType && infer.sub(Builtins.unit, it) } -> null
             else -> decline("return without a value")
         }
+        // K2 settles the result of such a lambda before the body of the builder.
+        if (builds != before && target.isLambda && (expected == null || expected.mentionsVar()) && ast.parent(n).let { ast.kind(it) != BLOCK || ast.last(it) != n || ast.kind(ast.parent(it)) != FUNCTION_LITERAL }) decline("return of a builder call")
         if (operand >= 0) target.explicit.add(value!!.type)
         target.exit = join(flow, target.exit)
         flow = flow.end()
@@ -716,6 +755,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val indices = indices(target).map { temp(full(it, null), out) }
             val old = tryOperator("get", base, indices) ?: decline("missing get")
             settle(old)
+            if (building(old.type)) decline("compound assignment in builder inference")
             val vars = open.size
             val lambdas = postponed.size
             val value = argument(right)
@@ -727,7 +767,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         else -> {
             val out = ArrayList<Expr>()
             val place = place(target, out)
-            val old = place.read()
+            val old = receiver(place.read())
             val vars = open.size
             val lambdas = postponed.size
             val value = argument(right)
@@ -793,15 +833,24 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             DOT_QUALIFIED_EXPRESSION -> {
                 val left = resolve(ast.first(n), null, false)
                 val selector = ast.last(n)
-                if (ast.kind(selector) != REFERENCE_EXPRESSION) decline("assignment target")
+                if (ast.kind(selector) != REFERENCE_EXPRESSION) return value(n)
                 val base = if (left is Qualifier) null else temp(settle(left), out)
                 assigning = true
                 val e = if (base == null) qualified(left as Qualifier, selector, true) else selectName(base, ast.name(selector), true)
                 assigning = false
                 return placeOf(e, out)
             }
-            THIS_EXPRESSION -> decline("assignment target")
+            THIS_EXPRESSION, CALL_EXPRESSION -> return value(n)
             else -> decline("assignment target ${kindNames[ast.kind(n)]}")
+        }
+    }
+
+    /** A value that only `plusAssign` and its like can change. */
+    private fun value(n: Int): Place {
+        val e = full(n, null)
+        return object : Place(e.type, false) {
+            override fun read() = e
+            override fun write(value: Expr) = decline("assignment target")
         }
     }
 
@@ -1227,7 +1276,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         IF -> conditional(n, expected, dependent, statement)
         WHEN -> whenExpression(n, expected, dependent, statement)
-        TRY -> tryExpression(n, expected, statement)
+        TRY -> tryExpression(n, expected, dependent, statement)
         THROW -> {
             val value = full(ast.last(n), null)
             convertOrDecline(value, Builtins.throwable)
@@ -1351,7 +1400,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         settle(value)
         // What a smart cast adds to the type does not make the test an error.
         val t = when (value) { is GetLocal -> value.local.type; is GetProp -> value.declared ?: value.type; else -> value.type }
-        if (!t.isClass("kotlin/Nothing") && incompatible(t, target)) decline("impossible type test")
+        fun check(t: Type) { if (!t.isClass("kotlin/Nothing") && incompatible(t, target)) decline("impossible type test") }
+        if (building(t)) later { check(infer.zonk(t)) } else check(t)
         val k = key(value)
         val learned = if (k != null) flow.learn(k, if (admitsNull(target)) target else target) else flow
         if (negated) { e.yes = flow; e.no = learned } else { e.yes = learned; e.no = flow }
@@ -1576,12 +1626,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun simplePath(n: Int): Boolean = ast.kind(n) == REFERENCE_EXPRESSION || ast.kind(n) == DOT_QUALIFIED_EXPRESSION && simplePath(ast.first(n)) && ast.kind(ast.last(n)) == REFERENCE_EXPRESSION
 
-    private fun tryExpression(n: Int, expected: Type?, statement: Boolean): Expr {
+    private fun tryExpression(n: Int, expected: Type?, dependent: Boolean, statement: Boolean): Expr {
         val asValue = !statement
         val before = flow
         val changed = assignedNames(ast, n)
         val jumps = loops.map { Triple(it, it.broken, it.continued) }
-        val body = block(ast.child(n, BLOCK), expected, asValue)
+        val body = block(ast.child(n, BLOCK), expected, asValue, dependent)
         var out = flow
         val interrupted = Flow(before.forgetNames(changed).facts, before.assigned, before.touched + out.written)
         val catches = ArrayList<Catch>()
@@ -1594,7 +1644,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 if (type !is ClassType || !infer.sub(type, Builtins.throwable)) decline("catch type")
                 val l = Local(ast.name(p), type, false)
                 define(l)
-                catches.add(Catch(l, block(ast.child(c, BLOCK), expected, asValue)))
+                catches.add(Catch(l, block(ast.child(c, BLOCK), expected, asValue, dependent)))
             }
             out = out.join(flow)
         }
@@ -1622,13 +1672,13 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val left = ast.first(n)
         val right = ast.last(n)
         if (ast.kind(left) == SUPER_EXPRESSION) return superSelect(left, right, expected, dependent)
-        val receiver = resolve(left, null, false)
+        val receiver = if (branches(left)) full(left, null) else resolve(left, null, false)
         if (receiver is Qualifier) {
             if (ast.kind(right) == REFERENCE_EXPRESSION) return qualified(receiver, right)
             if (ast.kind(right) == CALL_EXPRESSION) return call(right, receiver, expected, dependent)
             decline("qualified ${kindNames[ast.kind(right)]}")
         }
-        return selector(settle(if (receiver is Deferred) full(left, null) else receiver), right, expected, dependent)
+        return selector(receiver(settle(if (receiver is Deferred) full(left, null) else receiver)), right, expected, dependent)
     }
 
     private fun selector(receiver: Expr, right: Int, expected: Type?, dependent: Boolean): Expr = when (ast.kind(right)) {
@@ -1639,7 +1689,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun safe(n: Int, expected: Type?): Expr {
         val out = ArrayList<Expr>()
-        val source = full(ast.first(n), null)
+        val source = receiver(full(ast.first(n), null))
         if (needless(source)) decline("needless null check of a type parameter")
         // The receiver is tested even when its type says it is there, because it can be read before it is initialized.
         if (!admitsNull(source.type) && (source is Const || source is ObjectRef || source is ThisRef || source is New))
@@ -1999,7 +2049,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         val vars = open.size
         val lambdas = postponed.size
-        val a = settle(resolve(left, null, false).let { if (it is Qualifier) instance(it) else if (it is Deferred) full(left, null) else it })
+        val a = receiver(settle((if (branches(left)) full(left, null) else resolve(left, null, false)).let { if (it is Qualifier) instance(it) else if (it is Deferred) full(left, null) else it }))
         val arg = CallArg(null, false, argument(right))
         val levels = if (kind == IDENTIFIER) levels(ast.name(token), a).map { l -> l.filter { it.fn.isInfix && !it.invoke } } else operators(binaryNames[kind] ?: decline("operator ${kindNames[kind]}"), a)
         val applied = choose(levels, listOf(arg), null, expected) ?: decline("missing operator")
@@ -2029,7 +2079,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         else if (x is LitType) literalOperand(a, x, y) else if (y is LitType) literalOperand(b, y, x)
         val p = a.type
         val q = b.type
-        if (!admitsNull(p) || !admitsNull(q) || isNull(a) == isNull(b)) if (!isNull(a) && !isNull(b)) checkComparable(p, q, identity)
+        if (!admitsNull(p) || !admitsNull(q) || isNull(a) == isNull(b)) if (!isNull(a) && !isNull(b)) {
+            if (building(p) || building(q)) later { checkComparable(infer.zonk(p), infer.zonk(q), identity) } else checkComparable(p, q, identity)
+        }
+        if (identity && (building(p) || building(q))) decline("identity in builder inference")
         if (identity && (primitive(p) || primitive(q)) && !(isNull(a) || isNull(b)) && !(p == q && p.symbol!!.id in whole)) decline("identity of a primitive")
         if (identity && !isNull(a) && !isNull(b) && (memberTypesOf(p) + memberTypesOf(q)).any { it.symbol.value }) decline("identity of a value class")
         val e = nullSafeEquality(a, b, negated)?.takeIf { !identity } ?: Equals(a, b, identity, negated)

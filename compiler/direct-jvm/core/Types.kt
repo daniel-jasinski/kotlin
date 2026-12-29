@@ -198,6 +198,15 @@ internal fun Type.mentionsVar(): Boolean = when (this) {
     is CapturedType -> arg.variance != Variance.STAR && arg.type.mentionsVar()
     is ParamType, is LitType -> false
 }
+internal fun Type.mentions(p: TypeParam): Boolean = when (this) {
+    is ClassType -> args.any { it.variance != Variance.STAR && it.type.mentions(p) }
+    is ParamType -> param === p
+    is FlexType -> lower.mentions(p) || upper.mentions(p)
+    is InterType -> parts.any { it.mentions(p) }
+    is CapturedType -> arg.variance != Variance.STAR && arg.type.mentions(p)
+    is VarType, is LitType -> false
+}
+
 internal fun Type.mentionsCaptured(): Boolean = when (this) {
     is ClassType -> args.any { it.variance != Variance.STAR && it.type.mentionsCaptured() }
     is CapturedType -> true

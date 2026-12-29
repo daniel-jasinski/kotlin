@@ -484,12 +484,16 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 infer.rollback(m)
             }
             if (fitting.isEmpty()) continue
+            if (fitting.size > 1 && builders.isNotEmpty() && args.indices.any { i -> builders.any { mentions(infer.zonk(args[i].expr.type), it) } && !fitting.all { takesAll(it, it.slots[i]) } }) decline("overload in builder inference")
             val normal = fitting.filter { !it.candidate.fn.lowPriority }
             val best = specific(normal.ifEmpty { fitting }, args)
             return apply(best.candidate, args, types)!!
         }
         return null
     }
+
+    /** Whether the parameter takes values of every type, so that the call applies whatever the argument turns out to be. */
+    private fun takesAll(a: Applied, slot: Int): Boolean = a.candidate.fn.params[slot].let { p -> (a.subst(p.vararg ?: p.type) as? VarType)?.v }.let { v -> v != null && v in a.vars && v.bounds == 0 }
 
     private fun specific(all: List<Applied>, args: List<CallArg>): Applied {
         if (all.size == 1) return all[0]
@@ -580,19 +584,104 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 analyze(postponed.removeAt(ready))
                 continue
             }
-            val vars = (firstVar until open.size).map { open[it] }.filter { it.fixed == null }
+            val vars = (firstVar until open.size).map { open[it] }.filter { it.fixed == null && it !in kept }
             if (vars.isEmpty()) {
                 if (postponed.size > firstLambda) decline("lambda without a type")
                 break
             }
             val waiting = (firstLambda until postponed.size).flatMap { inputVars(postponed[it]) }.toSet()
             val pool = if (waiting.isEmpty()) vars else vars.filter { it in waiting || dependsOn(it, waiting) }.ifEmpty { vars }
-            val next = pool.firstOrNull { proper(it) && infer.solve(it) != null } ?: pool.firstOrNull { infer.solve(it) != null } ?: decline("not enough information to infer a type")
-            val type = infer.solve(next)!!
+            fun known(v: InferVar) = infer.solve(v) != null
+            val next = pool.firstOrNull { proper(it) && known(it) } ?: pool.firstOrNull { known(it) } ?: vars.firstOrNull { proper(it) && known(it) } ?: vars.firstOrNull { postponed.size == firstLambda && related(it, vars) != null }
+            if (next == null) {
+                if (postponed.size > firstLambda) {
+                    // K2 settles this one first, without what the lambda will tell.
+                    if (vars.any { infer.solve(it) != null }) decline("builder inference")
+                    build(firstLambda)
+                    continue
+                }
+                // The lambda around the call can still determine these.
+                if (!vars.all { v -> (v.lowers + v.equals + v.uppers.drop(v.bounds)).any { building(it) } }) decline("not enough information to infer a type")
+                keep(vars)
+                break
+            }
+            val outer = related(next, vars)?.takeIf { postponed.size == firstLambda || infer.solve(next) != null }
+            // The open type has to be weighed against the others when it is known.
+            if (outer == null && next.lowers.any { building(it) } && next.lowers.any { !infer.zonk(it).mentionsVar() }) {
+                if (postponed.size > firstLambda || vars.size > 1) decline("builder inference")
+                keep(vars)
+                break
+            }
+            val type = outer ?: infer.solve(next)!!
             if (!infer.fix(next, type)) decline("type mismatch")
         }
-        while (open.size > firstVar) open.removeLast()
+        if (kept.isEmpty()) while (open.size > firstVar) open.removeLast()
+        else for (i in open.size - 1 downTo firstVar) if (open[i] !in kept) open.removeAt(i)
         if (open.isEmpty() && afterwards.isNotEmpty()) { val checks = ArrayList(afterwards); afterwards.clear(); for (check in checks) check() }
+    }
+
+    /** Variables of calls around the current one that only the body of a lambda can determine. */
+    private val builders = HashSet<InferVar>()
+
+    /** How many lambdas went through [build]. */
+    protected var builds = 0
+
+    protected fun unsolved(): Set<InferVar> = if (builders.isEmpty()) emptySet() else builders.filterTo(HashSet()) { it.fixed == null && infer.solve(it) == null }
+
+    /** Whether the type is one that the body of a lambda still has to determine. */
+    protected fun building(t: Type): Boolean = infer.zonk(t).let { it is VarType && it.v in builders }
+
+    /** The variables of finished calls that wait for the end of the lambda around them. */
+    private val kept = HashSet<InferVar>()
+
+    private fun keep(vars: List<InferVar>) {
+        kept.addAll(vars)
+        builders.addAll(vars)
+    }
+
+    /** The type a variable gets from one that belongs to a call further out. */
+    private fun related(v: InferVar, own: List<InferVar>): Type? {
+        if (builders.isEmpty()) return null
+        // What is known of the open type is also known of a type above it.
+        v.lowers.map { infer.zonk(it) }.filter { building(it) }.distinct().singleOrNull()?.let { t ->
+            val known = (t as VarType).v.lowers
+            if (v.equals.isEmpty() && v.lowers.all { l -> infer.zonk(l) == t || known.any { it == l || infer.zonk(it) == infer.zonk(l) } }) return t
+        }
+        if (infer.solve(v) != null) return null
+        fun outer(t: Type) = own.none { mentions(t, it) } && builders.any { mentions(t, it) }
+        v.equals.map { infer.zonk(it) }.firstOrNull { outer(it) }?.let { return it }
+        return (v.lowers + v.uppers.drop(v.bounds)).map { infer.zonk(it) }.filter { it != Builtins.anyOrNull }.distinct().singleOrNull()?.takeIf { outer(it) }
+    }
+
+    /** Resolves lambdas such as that of `buildList` while the types of their inputs are open. Their bodies then say what they are. */
+    private fun build(firstLambda: Int) {
+        val ready = (firstLambda until postponed.size).filter { ast.kind(postponed[it].expr.node) == LAMBDA_EXPRESSION && functionType(infer.zonk(postponed[it].wanted), null) != null }
+        if (postponed.size != firstLambda + ready.size) decline("not enough information to infer a type")
+        val lambdas = ready.map { postponed[it] }
+        while (postponed.size > firstLambda) postponed.removeLast()
+        val before = HashSet(builders)
+        for (p in lambdas) {
+            val inputs = functionType(infer.zonk(p.wanted), null)!!.args.dropLast(1)
+            if (inputs.any { it.variance != Variance.INV || infer.zonk(it.type) is VarType }) decline("not enough information to infer a type")
+            builders.addAll(inputVars(p))
+            builds++
+            analyze(p)
+        }
+        // The variables that calls in the body left open now belong to this call.
+        if (before.isEmpty()) kept.clear()
+        builders.clear()
+        builders.addAll(before)
+        if (before.isNotEmpty()) builders.addAll(kept)
+    }
+
+    /** A receiver whose type is open gets the type that the body has shown so far. */
+    protected fun receiver(e: Expr): Expr {
+        val t = infer.zonk(e.type)
+        if (t is VarType && t.v in builders) {
+            if (!infer.fix(t.v, infer.solve(t.v) ?: decline("receiver type is not inferred"))) decline("type mismatch")
+            e.type = infer.zonk(e.type)
+        }
+        return e
     }
 
     private fun dependsOn(v: InferVar, targets: Set<InferVar>): Boolean = targets.any { t -> (t.lowers + t.equals + t.uppers).any { mentions(infer.zonk(it), v) } }
@@ -624,7 +713,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     private fun inputsKnown(p: Postponed): Boolean {
         val t = infer.zonk(p.wanted)
         if (t is VarType) return t.v.lowers.isEmpty() && t.v.equals.isEmpty() && t.v.uppers.all { u -> infer.zonk(u).let { it is VarType || functionType(it, null) == null } }
-        return inputVars(p).isEmpty()
+        return inputVars(p).all { it in builders }
     }
 
     /** Resolves the lambdas of a nested call whose inputs are known, so that their results take part in the outer call. */
