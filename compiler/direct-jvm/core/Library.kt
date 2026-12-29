@@ -32,6 +32,7 @@ class AliasSymbol(val id: String, val params: List<TypeParam>, expand: () -> Typ
     var file: SourceFile? = null
     var node = -1
     var optIn: List<String> = emptyList()
+    var scopeMarkers: List<String> = emptyList()
     private var expanding = false
     val target: Type by lazy(LazyThreadSafetyMode.PUBLICATION) {
         if (expanding && file != null) decline("recursive alias")
@@ -169,6 +170,13 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
     /** Whether the annotation class is an opt-in requirement whose violation is an error. */
     fun isOptInMarker(desc: String): Boolean = markerLevel(desc.substring(1, desc.length - 1)) == "ERROR"
 
+    /** Whether an annotation is one of those that keep the receivers of nested scopes apart. */
+    fun isScopeMarker(desc: String): Boolean = desc !in common && scopeMarkers.getOrPut(desc) {
+        path.read(desc.substring(1, desc.length - 1) + ".class")?.let { ClassFile(it) }?.annotations?.any { it.desc == "Lkotlin/DslMarker;" } == true
+    }
+    private val scopeMarkers = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val common = setOf("Lkotlin/Metadata;", "Lkotlin/SinceKotlin;", "Lkotlin/ExtensionFunctionType;")
+
     /** The level of an opt-in requirement, null for any other annotation class. */
     fun markerLevel(name: String): String? = markers.getOrPut(name) {
         val bytes = if (name.startsWith("org/jetbrains/annotations/")) null else path.read("$name.class")
@@ -211,7 +219,7 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
             for (s in sources) for (a in s.proto!!.typeAliasList) {
                 val alias = s.names.getString(a.name)
                 val scope = s.scope(a.typeParameterList, null)
-                index[alias] = AliasSymbol("$name/$alias", scope.own) { scope.type(a.expandedType(s.table)) }.also { it.optIn = s.optIn(a) }
+                index[alias] = AliasSymbol("$name/$alias", scope.own) { scope.type(a.expandedType(s.table)) }.also { it.optIn = s.optIn(a); it.scopeMarkers = s.scopeMarkers(a) }
             }
             index
         }

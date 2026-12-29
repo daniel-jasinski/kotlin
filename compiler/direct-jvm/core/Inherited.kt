@@ -50,6 +50,7 @@ private fun copyInto(c: SourceClass, s: CallableSymbol, view: ClassType): Callab
     val copy = when (s) {
         is FunctionSymbol -> FunctionSymbol(s.name).also { f ->
             f.params = s.params.map { p -> Param(p.name, subst(p.type), p.default, p.vararg?.let { subst(it) }, p.crossinline, p.noinline).also { it.notes = p.notes } }
+            f.contexts = s.contexts
             f.result = subst(s.result)
             f.isOperator = s.isOperator
             f.isInfix = s.isInfix
@@ -59,6 +60,7 @@ private fun copyInto(c: SourceClass, s: CallableSymbol, view: ClassType): Callab
         }
         is PropertySymbol -> PropertySymbol(s.name).also { p ->
             p.type = subst(s.type)
+            p.contextParams = s.contextParams.map { Param(it.name, subst(it.type)) }
             p.isVar = s.isVar
             p.setterVisibility = s.setterVisibility
             p.customGetter = true
@@ -229,7 +231,7 @@ internal fun ClassGen.inheritedMethod(c: ClassSymbol, s: CallableSymbol, setter:
     if (k is SourceClass) return methods(copyInto(k, s, view)).firstOrNull { it.setter == setter }?.let { it.name to it.desc }
     val name = methods(s).firstOrNull { it.setter == setter }?.name ?: return null
     val subst = substOf(view)
-    val types = listOfNotNull(s.receiver) + if (s is FunctionSymbol) s.params.map { it.type } else if (setter) listOf((s as PropertySymbol).type) else emptyList()
+    val types = if (s is PropertySymbol) s.inputs + (if (setter) listOf(s.type) else emptyList()) else (s as FunctionSymbol).inputs
     val params = types.joinToString("", "(", ")") { descOf(subst(it)) }
     return module.classFile(k.jvmName)?.methods?.firstOrNull { it.name == name && it.desc.startsWith(raw(params)) && it.access and SYNTHETIC == 0 }?.let { it.name to it.desc }
 }

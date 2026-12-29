@@ -49,6 +49,8 @@ class ProtoSource(
         private fun simple(p: ProtoBuf.Type): Type {
             if (p.hasTypeParameter() || p.hasTypeParameterName()) {
                 val param = if (p.hasTypeParameter()) param(p.typeParameter) else named(this@ProtoSource.names.getString(p.typeParameterName))
+                // In the library, every place that names such a parameter is marked.
+                if (annotated(p) { names(it) == "kotlin/internal/NoInfer" }) param.named = true
                 return ParamType(param, p.nullable, Flags.DEFINITELY_NOT_NULL_TYPE.get(p.flags))
             }
             if (!p.hasClassName()) decline("type without a class in metadata")
@@ -64,19 +66,21 @@ class ProtoSource(
                 val continuation = args[args.size - 2].type as ClassType
                 val inputs = args.dropLast(2) + continuation.args.single().let { Arg(Variance.INV, it.type) }
                 val symbol = library.classOrNull("kotlin/coroutines/SuspendFunction${inputs.size - 1}")!!
-                return ClassType(symbol, inputs, p.nullable, extension(p))
+                return ClassType(symbol, inputs, p.nullable, extension(p), contexts = contexts(p))
             }
             val symbol = library.classOrNull(id) ?: decline("missing class $id")
+            if (annotated(p) { library.isScopeMarker("L${names(it)};") }) decline("scope marker on a type")
             val written = p.abbreviatedType(table)?.takeIf { it.hasTypeAliasName() }?.let { a -> alias(this@ProtoSource.names.getQualifiedClassName(a.typeAliasName))?.let { Written(it, a.argumentList.map(::arg), a.nullable) } }
             if (args.isEmpty()) return if (written == null) symbol.plain(p.nullable) else ClassType(symbol, args, p.nullable, written = written)
-            return ClassType(symbol, args, p.nullable, id.startsWith("kotlin/Function") && extension(p), written)
+            return ClassType(symbol, args, p.nullable, id.startsWith("kotlin/Function") && extension(p), written, contexts(p))
         }
 
         private fun alias(id: String) = library.packageScope(id.substringBeforeLast('/', "")).alias(id.substringAfterLast('/'))
 
-        private fun extension(p: ProtoBuf.Type) = p.annotationList.any { names(it) == "kotlin/ExtensionFunctionType" } || JvmProtoBufTypes.any(p) {
-            names(it) == "kotlin/ExtensionFunctionType"
-        }
+        private fun contexts(p: ProtoBuf.Type): Int = p.annotationList.firstOrNull { names(it) == CONTEXTUAL }?.getArgument(0)?.value?.intValue?.toInt() ?: 0
+
+        private fun extension(p: ProtoBuf.Type) = annotated(p) { names(it) == "kotlin/ExtensionFunctionType" }
+
         private fun names(a: ProtoBuf.Annotation) = this@ProtoSource.names.getQualifiedClassName(a.id)
 
         private fun arg(a: ProtoBuf.Type.Argument): Arg = when (a.projection) {
@@ -87,11 +91,9 @@ class ProtoSource(
         }
     }
 
-    private object JvmProtoBufTypes {
-        // Compilers before annotations became part of the core format write them as an extension.
-        fun any(p: ProtoBuf.Type, test: (ProtoBuf.Annotation) -> Boolean): Boolean =
-            p.getExtension(BuiltInSerializerProtocol.typeAnnotation).any(test)
-    }
+    /** Compilers before annotations became part of the core format write them as an extension. */
+    private fun annotated(p: ProtoBuf.Type, test: (ProtoBuf.Annotation) -> Boolean): Boolean =
+        p.annotationList.any(test) || p.getExtension(BuiltInSerializerProtocol.typeAnnotation).any(test)
 
     fun scope(params: List<ProtoBuf.TypeParameter>, parent: Scope?): Scope {
         if (params.isEmpty()) return parent?.let { Scope(emptyList(), IntArray(0), emptyList(), it) } ?: Scope(emptyList(), IntArray(0), emptyList(), null)
@@ -178,7 +180,10 @@ class ProtoSource(
 
     fun classAnnotations(proto: ProtoBuf.Class): List<AnnotationData> = file?.annotations ?: proto.getExtension(BuiltInSerializerProtocol.classAnnotation).map { data(it) }
 
+    fun scopeMarkers(annotations: List<AnnotationData>): List<String> = annotations.filter { library.isScopeMarker(it.desc) }.map { it.name }
+
     fun optIn(a: ProtoBuf.TypeAlias): List<String> = optIn(a.annotationList.map { data(it) })
+    fun scopeMarkers(a: ProtoBuf.TypeAlias): List<String> = scopeMarkers(a.annotationList.map { data(it) })
 
     fun function(f: ProtoBuf.Function, owner: KotlinClass?): FunctionSymbol {
         val scope = scope(f.typeParameterList, owner?.scope)
@@ -231,7 +236,8 @@ class ProtoSource(
         symbol.origin = origin
         symbol.typeParams = scope.own
         symbol.receiver = p.receiverType(table)?.let { scope.type(it) }
-        if (p.hasCompanionExtensionReceiverType() || p.hasCompanionExtensionReceiverTypeId() || p.contextParameterCount > 0) symbol.hidden = true
+        if (p.hasCompanionExtensionReceiverType() || p.hasCompanionExtensionReceiverTypeId()) symbol.hidden = true
+        symbol.contextParams = p.contextParameterList.map { param(it, scope) }
         val type = p.returnType(table)
         symbol.infer { scope.type(type) }
         symbol.visibility = visibility(p.flags)
@@ -351,6 +357,7 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     override val value = Flags.IS_VALUE_CLASS.get(proto.flags)
     override val functional = Flags.IS_FUN_INTERFACE.get(proto.flags)
     override val restrictsSuspension: Boolean get() = source.restrictsSuspension
+    override val ownScopeMarkers: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { source.scopeMarkers(source.classAnnotations(proto)) }
     override val optIn: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { source.optIn(source.classAnnotations(proto)) + outer?.optIn.orEmpty() }
     override val subclassOptIn: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val markers = source.classAnnotations(proto).find { it.desc == "Lkotlin/SubclassOptInRequired;" }?.values?.get("markerClass") as List<*>?
@@ -465,12 +472,12 @@ class FunctionClass(id: String, val arity: Int, private val family: Int, private
     }
 
     /** The same function type without what only a reference has. */
-    fun simple(t: ClassType): ClassType = if (!reflective) t else ClassType(library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + arity)!!, t.args, t.nullable, t.ext)
+    fun simple(t: ClassType): ClassType = if (!reflective) t else ClassType(library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + arity)!!, t.args, t.nullable, t.ext, contexts = t.contexts)
 
     /** The function type behind a suspend function type: one more parameter for the continuation, and a result that can say that the call has suspended. */
     fun plain(t: ClassType): ClassType {
         val continuation = ClassType(library.classOrNull("kotlin/coroutines/Continuation")!!, listOf(t.args.last()), false)
-        return ClassType(library.classOrNull("kotlin/Function$inputs")!!, t.args.dropLast(1) + Arg(Variance.INV, continuation) + Arg(Variance.INV, Builtins.anyOrNull), t.nullable, t.ext)
+        return ClassType(library.classOrNull("kotlin/Function$inputs")!!, t.args.dropLast(1) + Arg(Variance.INV, continuation) + Arg(Variance.INV, Builtins.anyOrNull), t.nullable, t.ext, contexts = t.contexts)
     }
 
     override fun functions(name: String): List<FunctionSymbol> = if (name == "invoke" && !reflective) listOf(invoke) else emptyList()

@@ -225,6 +225,11 @@ class ModuleBodies(private val module: Module) : BodyInference {
             frame.receiver = self
             scope = ReceiverScope(self, p.name, scope)
         }
+        if (p.contexts > 0) {
+            frame.contexts = p.contexts
+            frame.params = p.contextParams.map { c -> Local(c.name, c.type, false).also { it.owner = frame; it.node = c.node } }
+            return LocalScope(ContextScope(frame.params, scope)).also { for (l in frame.params) if (l.name != "_") it.variables[l.name] = l }
+        }
         return LocalScope(if (p.hasField) FieldScope(p, scope) else scope)
     }
 
@@ -247,7 +252,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         val scope = LocalScope(accessorScope(p, frame))
         val value = Local(ast.name(param), p.type, false)
         value.owner = frame
-        frame.params = listOf(value)
+        frame.params += value
         if (value.name != "_") scope.variables[value.name] = value
         val r = resolver(p.file!!, node, scope, frame)
         val block = ast.child(node, BLOCK)

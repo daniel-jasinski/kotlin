@@ -1,0 +1,3 @@
+// K2: call to 'fun toString(): String' defined in 'kotlin.Any' uses an implicit receiver shadowed by a context parameter. Make the receiver exp...
+class A { fun a() {} }
+fun u(b: A) { with(A()) { context(b) { toString() } } }

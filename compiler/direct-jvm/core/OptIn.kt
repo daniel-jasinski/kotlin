@@ -26,7 +26,7 @@ internal fun Module.needs(s: CallableSymbol): Needs {
     val own = if (s.origin == Origin.SOURCE) declared(s) else s.optIn
     when (s) {
         is FunctionSymbol -> { for (p in s.params) markers(p.type, types); markers(s.result, types) }
-        is PropertySymbol -> markers(s.type, types)
+        is PropertySymbol -> { for (p in s.contextParams) markers(p.type, types); markers(s.type, types) }
     }
     return (if (own.isEmpty() && types.isEmpty()) Needs.none else Needs(own, types.toList())).also { s.needs = it }
 }
@@ -60,6 +60,19 @@ internal fun Module.markers(file: SourceFile, node: Int, scope: Scope): List<Str
         if (name in harmless) return@mapNotNull null
         val c = annotationClass(file, a, scope)
         c?.jvmName?.takeIf { markerLevel(c) == "ERROR" }
+    }
+}
+
+/** The annotations of a class that keep the receivers of nested scopes apart. */
+internal fun Module.scopeMarkers(file: SourceFile, node: Int, scope: Scope): List<String> {
+    val ast = file.ast
+    val list = ast.child(node, MODIFIER_LIST)
+    if (list < 0 || !ast.has(list, ANNOTATION_ENTRY)) return emptyList()
+    return ast.children(list, ANNOTATION_ENTRY).mapNotNull { a ->
+        val c = if (annotationName(ast, a) in harmless) null else annotationClass(file, a, scope)
+        val marks = if (c is SourceClass) c.file.ast.let { own -> own.children(own.child(c.node, MODIFIER_LIST), ANNOTATION_ENTRY).any { annotationName(own, it) == "DslMarker" } }
+        else c != null && library.isScopeMarker("L${c.jvmName};")
+        if (marks) c!!.jvmName else null
     }
 }
 

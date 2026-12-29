@@ -208,7 +208,7 @@ class Infer {
 
     /** A value of a projected type has one definite argument, whichever it is. */
     fun captured(t: Type): Type = when (val z = zonk(t)) {
-        is ClassType -> if (z.args.all { it.variance == Variance.INV }) z else substOf(z).let { s -> ClassType(z.symbol, z.symbol.params.map { Arg(Variance.INV, s(it.type)) }, z.nullable, z.ext) }
+        is ClassType -> if (z.args.all { it.variance == Variance.INV }) z else substOf(z).let { s -> ClassType(z.symbol, z.symbol.params.map { Arg(Variance.INV, s(it.type)) }, z.nullable, z.ext, contexts = z.contexts) }
         is FlexType -> captured(z.lower)
         else -> z
     }
@@ -355,7 +355,7 @@ class Infer {
                     declared == Variance.IN || a.variance == Variance.IN -> Arg(a.variance, approximate(inner, !up))
                     else -> Arg(Variance.OUT, approximate(inner, true))
                 }
-            }, t.nullable, t.ext)
+            }, t.nullable, t.ext, contexts = t.contexts)
             is FlexType -> flexible(approximate(t.lower, up), approximate(t.upper, up))
             is InterType -> InterType(t.parts.map { approximate(it, up) })
             else -> t

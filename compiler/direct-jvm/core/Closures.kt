@@ -226,8 +226,8 @@ internal class Closures(private val module: Module, private val inliner: InlineP
             }
             is ThisRef -> if (!e.owner.isObject) useThis(b, e.owner)
             is SuperRef -> if (!e.owner.isObject) useThis(b, e.owner)
-            is GetProp -> { if (e.prop.isCoroutineContext) suspension.check(emptyList()); e.dispatch?.let { walk(it, b) }; e.receiver?.let { walk(it, b) } }
-            is SetProp -> { e.dispatch?.let { walk(it, b) }; e.receiver?.let { walk(it, b) }; walk(e.value, b) }
+            is GetProp -> { if (e.prop.isCoroutineContext) suspension.check(emptyList()); e.dispatch?.let { walk(it, b) }; e.contexts.forEach { walk(it, b) }; e.receiver?.let { walk(it, b) } }
+            is SetProp -> { e.dispatch?.let { walk(it, b) }; e.contexts.forEach { walk(it, b) }; e.receiver?.let { walk(it, b) }; walk(e.value, b) }
             is GetField -> e.dispatch?.let { walk(it, b) }
             is SetField -> { e.dispatch?.let { walk(it, b) }; walk(e.value, b) }
             is Call -> call(e, b)

@@ -10,6 +10,9 @@ class LocalScope(parent: Scope) : Scope(parent) {
 /** The receiver of an extension or of a lambda with receiver. */
 class ReceiverScope(val local: Local, val label: String?, parent: Scope) : Scope(parent)
 
+/** The context parameters of a function or lambda. A receiver of the same function has the scope around this one. */
+class ContextScope(val locals: List<Local>, parent: Scope) : Scope(parent)
+
 class CallArg(val name: String?, val spread: Boolean, var expr: Expr, val trailing: Boolean = false, val node: Int = -1)
 
 class Candidate(
@@ -23,7 +26,7 @@ class Candidate(
 /** A candidate with its arguments matched to parameters and its type parameters replaced by variables. */
 class Applied(
     val candidate: Candidate, val slots: IntArray, val vars: List<InferVar>, val subst: Subst, val paramTypes: List<Type>, val result: Type, val defaults: Boolean,
-    val direct: Boolean,
+    val direct: Boolean, val contexts: List<Expr>,
 )
 
 /** Overload resolution and type inference for the calls of one body. */
@@ -47,7 +50,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     protected fun later(check: () -> Unit) { afterwards.add(check) }
     protected val open = ArrayList<InferVar>()
 
-    protected abstract fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, result: Type?, inlined: Boolean, inPlace: Boolean, suspends: Boolean): LambdaExpr
+    protected abstract fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, contexts: Int, result: Type?, inlined: Boolean, inPlace: Boolean, suspends: Boolean): LambdaExpr
     protected abstract fun reference(n: Int, wanted: Type?): Expr?
 
     /** How a reference can stand where a type is asked for. */
@@ -159,7 +162,52 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         return towerSteps
     }
 
-    protected fun valueOf(s: SelfStep): Expr = if (s.companion != null) objectRef(s.companion) else implicitThis(s.scope!!)!!
+    protected fun valueOf(s: SelfStep): Expr = (if (s.companion != null) objectRef(s.companion) else implicitThis(s.scope!!)!!).also {
+        if (contextual || scopeMarkers(it.type).isNotEmpty()) unnamed.add(it)
+    }
+
+    /** Whether the code can see context parameters. */
+    protected var contextual = false
+
+    /** The receivers that no code names, as long as something can hide them. */
+    private val unnamed: MutableSet<Expr> = java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
+
+    private fun scopeMarkers(t: Type): Set<String> {
+        val own = memberTypes(infer.zonk(t))
+        if (own.all { it.symbol.scopeMarkers.isEmpty() && it.written?.alias?.scopeMarkers.isNullOrEmpty() }) return emptySet()
+        return own.flatMapTo(HashSet()) { it.symbol.scopeMarkers + it.written?.alias?.scopeMarkers.orEmpty() }
+    }
+
+    /**
+     * Refuses a receiver that no code names when something closer hides it: a
+     * context parameter that could be the receiver, or a value whose class has
+     * the same marker of a scope.
+     */
+    protected fun reached(s: CallableSymbol, dispatch: Expr?, receiver: Expr?) {
+        if (unnamed.isEmpty()) return
+        if (dispatch in unnamed) reached(dispatch!!, (if (s is FunctionSymbol && s.isConstructor) s.owner!!.outer else s.owner)?.self)
+        if (receiver in unnamed) reached(receiver!!, s.receiver)
+    }
+
+    private fun reached(e: Expr, wanted: Type?) {
+        fun same(v: Expr) = when (v) {
+            is GetLocal -> v.local === (e.real as? GetLocal)?.local
+            is ThisRef -> v.owner === (e.real as? ThisRef)?.owner
+            is ObjectRef -> v.symbol === (e.real as? ObjectRef)?.symbol
+            else -> false
+        }
+        val markers = scopeMarkers(e.type)
+        val classes = wanted?.let { memberTypes(it) }.orEmpty()
+        for (group in contextValues()) {
+            for (v in group) if (!same(v.real)) {
+                if (scopeMarkers(v.type).any { it in markers }) decline("receiver of an outer scope")
+                val local = (v.real as? GetLocal)?.local ?: continue
+                if (wanted == null || (local.owner as? Frame)?.receiver === local) continue
+                if (wanted !is ClassType && wanted !is FlexType || memberTypes(infer.zonk(v.type)).any { t -> classes.any { t.symbol.ancestry.containsKey(it.symbol) } }) decline("receiver hidden by a context parameter")
+            }
+            if (group.any { same(it.real) }) return
+        }
+    }
 
     protected fun implicits(): List<Expr> = tower().filterIsInstance<SelfStep>().map { valueOf(it) }
 
@@ -220,7 +268,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 for (level in s.functionLevels(name)) {
                     if (i == STARS && s.hides(name)) { yield(constructors(found)); decline("class hidden by one of the language") }
                     yield(level.filter { it.receiver == null }.map { extension(it, null) } + if (i == at) constructors(found) else emptyList())
-                    call(properties[i].filter { it.receiver == null }.map { topProperty(it) })
+                    call(properties[i].filter { it.receiver == null && supplied(it, null) }.map { topProperty(it) })
                     if (i == at) yield(invokeObject(found))
                     i++
                 }
@@ -300,9 +348,13 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     protected fun memberProperties(receiver: Expr, name: String): List<Expr> {
         val t = infer.zonk(receiver.type)
         if (admitsNull(t) && t !is FlexType) return emptyList()
-        return members(t, name) { c, n -> c.allProperties(n) }.filter { (p, _) -> p.receiver == null && canSee(p, receiver) }
+        return members(t, name) { c, n -> c.allProperties(n) }.filter { (p, owner) -> p.receiver == null && canSee(p, receiver) && supplied(p, owner) }
             .map { (p, owner) -> readProperty(p, owner, receiver, null) }
     }
+
+    /** Whether the code has a value for each context parameter of a property. */
+    protected fun supplied(p: PropertySymbol, owner: ClassType?): Boolean = p.contexts == 0 || p.typeParams.isNotEmpty() ||
+        p.contextParams.all { c -> infer.check { contextValue(if (owner == null) c.type else substOf(owner)(c.type)) != null } }
 
     private fun invokes(values: List<Expr>): List<Candidate> = values.flatMap { invokeOn(it, null) }
 
@@ -371,6 +423,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val method = single(t.symbol) ?: return null
         val f = method.symbol
         if (f.typeParams.isNotEmpty() || f.isSuspend) return null
+        if (f.contexts > 0) decline("functional interface with context parameters")
         val subst = (substOf(method.owner)).then(parameterOf(t))
         val inputs = listOfNotNull(f.receiver).plus(f.params.map { it.type }).map { Arg(Variance.INV, subst(it)) }
         return ClassType(library.classOrNull("kotlin/Function${inputs.size}")!!, inputs + Arg(Variance.INV, subst(f.result)), false, f.receiver != null)
@@ -386,10 +439,11 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         if (types != null && types.size != fn.typeParams.size + (if (fn.isConstructor) constructorParams(c).size else 0)) return null
         val params = fn.params
         val extra = if (c.invoke && c.receiver != null && fn.receiver == null) 1 else 0
+        val contexts = implicit(c, extra, args.size) ?: return null
         val slots = IntArray(args.size)
         val used = BooleanArray(params.size)
-        if (extra == 1) { if (params.isEmpty()) return null; used[0] = true }
-        var at = extra
+        for (i in 0 until contexts + extra) { if (i >= params.size) return null; used[i] = true }
+        var at = contexts + extra
         var named = false
         for ((i, a) in args.withIndex()) {
             val slot = when {
@@ -435,14 +489,59 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             if (!infer.takes(subst(fn.receiver!!), type)) return null
         }
         val paramTypes = params.map { subst(it.type) }
-        if (extra == 1 && !infer.sub(c.receiver!!.type, paramTypes[0])) return null
+        if (extra == 1 && !infer.sub(c.receiver!!.type, paramTypes[contexts])) return null
         for ((i, a) in args.withIndex()) {
             val p = params[slots[i]]
             val wanted = if (p.vararg != null && !a.spread && a.name == null) subst(p.vararg) else if (p.vararg != null && a.name != null && !a.spread) return null else paramTypes[slots[i]]
             if (!accepts(a.expr, wanted, fn, if (p.vararg != null && !a.spread) p.vararg else p.type)) return null
         }
-        val result = subst(fn.result).let { if (c.alias != null && it is ClassType) ClassType(it.symbol, it.args, it.nullable, it.ext, Written(c.alias, it.args, false)) else it }
-        return Applied(c, slots, vars, subst, paramTypes, result, defaults, types != null || vars.isEmpty())
+        val values = (0 until contexts).map { contextValue(paramTypes[it]) ?: return null }
+        val result = subst(fn.result).let { if (c.alias != null && it is ClassType) ClassType(it.symbol, it.args, it.nullable, it.ext, Written(c.alias, it.args, false), it.contexts) else it }
+        return Applied(c, slots, vars, subst, paramTypes, result, defaults, types != null || vars.isEmpty(), values)
+    }
+
+    /**
+     * How many of the first parameters the call takes from the implicit values
+     * around it. A value of a function type can get them as normal arguments
+     * too, but not beside a receiver before the dot.
+     */
+    private fun implicit(c: Candidate, extra: Int, given: Int): Int? {
+        if (c.fn.contexts > 0) { if (c.fn.contract != null) decline("contract of a function with context parameters"); return c.fn.contexts }
+        if (!c.invoke || c.fn.receiver != null) return 0
+        val count = memberTypes(infer.zonk(c.dispatch!!.type)).maxOfOrNull { it.contexts } ?: 0
+        return if (count + extra + given <= c.fn.params.size) count else if (extra > 0) null else 0
+    }
+
+    /** The value for a context parameter. The closest function, lambda or class with one that fits has to have a single one. */
+    protected fun contextValue(wanted: Type): Expr? {
+        for (group in contextValues()) {
+            val fitting = group.filter { e -> infer.check { infer.sub(e.type, wanted) } }
+            if (fitting.isEmpty()) continue
+            if (fitting.any { it is ObjectRef && it.symbol.companionObject }) decline("companion as a context argument")
+            return fitting.singleOrNull()?.takeIf { infer.sub(it.type, wanted) }?.also { reached(it, null) }
+        }
+        return null
+    }
+
+    /** The implicit values around the call, innermost first. Those that one declaration brings stand together. */
+    private fun contextValues(): Sequence<List<Expr>> = sequence {
+        var s: Scope? = scope
+        while (s != null) {
+            val around = s.parent
+            if (s is ContextScope) {
+                val own = s.locals[0].owner
+                val receiver = (around as? ReceiverScope)?.takeIf { r -> r.local.owner === own }
+                yield(s.locals.map { readLocal(it) } + listOfNotNull(receiver?.let { implicitThis(it) }))
+                s = if (receiver != null) receiver.parent else around
+                continue
+            }
+            if (s is ReceiverScope) yield(listOf(implicitThis(s)!!))
+            if (s is ClassScope) {
+                if (!s.static || s.symbol.isObject) yield(listOf(implicitThis(s) ?: decline("instance as a context argument")))
+                for (c in generateSequence(s.symbol) { it.superclass }) c.companion?.let { if (it !== s.symbol) yield(listOf(objectRef(it))) }
+            }
+            s = around
+        }
     }
 
     protected fun constructorParams(c: Candidate): List<TypeParam> = c.fn.owner!!.let { o -> if (o.inner) o.params.dropLast(o.outer!!.params.size) else o.params }
@@ -460,10 +559,10 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val target = functionType(t, fn) ?: return t is ClassType && (t.symbol === Builtins.any.symbol || t.symbol.id == "kotlin/Function")
         // The shape of a lambda decides applicability. Its body does not.
         val list = ast.child(ast.child(e.node, FUNCTION_LITERAL), VALUE_PARAMETER_LIST)
-        val arity = target.args.size - 1 - if (target.ext) 1 else 0
+        val arity = target.args.size - 1 - target.contexts - if (target.ext) 1 else 0
         val explicit = ast.children(list, VALUE_PARAMETER)
         if (list >= 0) {
-            if (explicit.size != arity && !(target.ext && explicit.size == arity + 1)) return false
+            if (explicit.size != arity && !(target.ext && target.contexts == 0 && explicit.size == arity + 1)) return false
             val inputs = target.args.dropLast(1).takeLast(explicit.size)
             for ((i, p) in explicit.withIndex()) {
                 val declared = ast.child(p, TYPE_REFERENCE)
@@ -496,7 +595,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     /** A Java parameter accepts a value of a Kotlin function type where it wants a functional interface. */
     private fun samArgument(e: Expr, wanted: Type, fn: FunctionSymbol): Boolean {
         val t = infer.zonk(wanted).classType ?: return false
-        if (memberTypes(infer.zonk(e.type).let { if (it is VarType) return false else it }).none { it.symbol is FunctionClass || it.symbol.ancestry.keys.any { a -> a is FunctionClass } }) return false
+        if (memberTypes(infer.zonk(e.type).let { if (it is VarType || it is FlexType && it.lower is VarType) return false else it }).none { it.symbol is FunctionClass || it.symbol.ancestry.keys.any { a -> a is FunctionClass } }) return false
         val target = functionType(t, fn) ?: return false
         if (t.symbol is FunctionClass) return false
         return infer.sub(e.type, target)
@@ -571,6 +670,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         if (all.size == 1) return all[0]
         val distinct = all.distinctBy { it.candidate.fn }
         if (distinct.size == 1) return distinct[0]
+        if (distinct.any { it.contexts.isNotEmpty() }) decline("overload with context parameters")
         if (args.any(::isReference)) {
             return byReference(distinct, args, types)
         }
@@ -610,6 +710,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 val slot = fresh.slots[at]
                 val inputs = target.args.dropLast(1).map { input(it) }
                 if (inputs.any { it.mentionsVar() }) decline("overload by lambda result")
+                if (target.contexts > 0) decline("overload by the result of a lambda with context parameters")
                 Shape(inputs, target.ext, target.symbol.isSuspendFunction, expands(a.candidate.fn, slot), inPlace(a.candidate.fn, slot))
             }
         }
@@ -619,7 +720,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         afterArguments?.let { flow = it }
         val start = flow
         if (shape.once == 2) runsOnce(e.node)
-        val lambda = lambda(e.node, shape.inputs, shape.ext, null, shape.inlined && !all[0].candidate.fn.params[all[0].slots[at]].crossinline, shape.once > 0, shape.suspends)
+        val lambda = lambda(e.node, shape.inputs, shape.ext, 0, null, shape.inlined && !all[0].candidate.fn.params[all[0].slots[at]].crossinline, shape.once > 0, shape.suspends)
         e.early = Deferred.Early(lambda, start, flow)
         flow = before
         val result = lambda.frame.result!!
@@ -904,8 +1005,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         } else {
             val target = functionType(wanted, null)
             val early = p.expr.early
-            val lambda = if (early != null) resolved(early, target!!) else if (target == null) lambda(n, null, false, null, p.inlined, p.inPlace, false)
-            else lambda(n, target.args.dropLast(1).map { input(it) }, target.ext, output(target.args.last()), p.inlined, p.inPlace, target.symbol.isSuspendFunction)
+            val lambda = if (early != null) resolved(early, target!!) else if (target == null) lambda(n, null, false, 0, null, p.inlined, p.inPlace, false)
+            else lambda(n, target.args.dropLast(1).map { input(it) }, target.ext, target.contexts, output(target.args.last()), p.inlined, p.inPlace, target.symbol.isSuspendFunction)
             if (target == null) {
                 if (!infer.sub(lambda.type, wanted)) decline("type mismatch")
             } else {
@@ -931,7 +1032,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         if (!infer.sub(lambda.frame.result!!, result)) decline("type mismatch")
         lambda.frame.result = result
         val t = lambda.type as ClassType
-        lambda.type = ClassType(t.symbol, t.args.dropLast(1) + Arg(Variance.INV, result), false, t.ext)
+        lambda.type = ClassType(t.symbol, t.args.dropLast(1) + Arg(Variance.INV, result), false, t.ext, contexts = t.contexts)
         // What the lambda has assigned, seen from where the call goes on.
         flow = if (flow === early.before) early.after else decline("overload by lambda result after other lambdas")
         return lambda

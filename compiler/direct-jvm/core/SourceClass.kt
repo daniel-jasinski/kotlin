@@ -55,6 +55,7 @@ class SourceClass(
 
     override val published: Boolean by lazy(LazyThreadSafetyMode.NONE) { module.published(file, node, outside) }
     override val optIn: List<String> by lazy(LazyThreadSafetyMode.NONE) { module.markers(file, node, outside) + outer?.optIn.orEmpty() }
+    override val ownScopeMarkers: List<String> by lazy(LazyThreadSafetyMode.NONE) { module.scopeMarkers(file, node, outside) }
 
     private var holding = false
     override val underlying: Type? by lazy(LazyThreadSafetyMode.NONE) {
@@ -120,7 +121,7 @@ class SourceClass(
             val type = module.typeOf(file, n, header)
             if (type !is ClassType || type.nullable || type.args.any { it.variance != Variance.INV }) decline("supertype")
             if (type.symbol.isInterface && ast.kind(entry) == SUPER_TYPE_CALL_ENTRY) decline("constructor call of an interface")
-            if (type.symbol is FunctionClass && type.ext) decline("extension function supertype")
+            if (type.symbol is FunctionClass && (type.ext || type.contexts > 0)) decline("extension function supertype")
             list.add(type)
         }
         resolving = false

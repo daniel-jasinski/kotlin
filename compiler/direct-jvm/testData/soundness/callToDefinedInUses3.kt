@@ -1,0 +1,3 @@
+// K2: call to 'val a: Int' defined in 'A' uses an implicit receiver shadowed by a context parameter. Make the receiver explicit using 'this' or...
+class A { val a = 1 }
+fun u(b: A) { with(A()) { context(b) { a } } }

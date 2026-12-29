@@ -676,7 +676,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             lambdaEnv(g, b, outer, from)
             checks(g, e, 1, paramDescs(spec))
             var at = 1
-            for ((l, d) in (listOfNotNull(e.frame.receiver) + e.frame.params).zip(paramDescs(spec))) { g.env.slots[l] = Slot(at, d, false); at += sizeOf(d) }
+            for ((l, d) in e.frame.inputs.zip(paramDescs(spec))) { g.env.slots[l] = Slot(at, d, false); at += sizeOf(d) }
             run(g, e.frame, back)
         }
         if (fields.isEmpty()) singleton() else if (delegated.isNotEmpty()) clinit { g -> delegatedInit(g) }
@@ -753,23 +753,23 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
 
     fun header(f: FunctionSymbol, name: String, desc: String, seen: Boolean = true): Header {
         val result = if (f.isSuspend) Builtins.anyOrNull else f.result
-        val params = listOfNotNull(f.receiver) + f.params.map { it.type } + listOfNotNull(if (f.isSuspend) continuation(f.result) else null)
+        val params = f.inputs + listOfNotNull(if (f.isSuspend) continuation(f.result) else null)
         val back = desc.substringAfter(')')
         val hidden = f.isHidden || f.isInline && f.typeParams.any { it.reified }
         val signature = SignatureWriter().method(f.typeParams, params, result.takeIf { back != NONE }, isBoxed(back), seen && wildcards(f))
         return Header(if (seen) collectionSignature(f, name, desc, signature) else signature, hints(if (hidden) Visibility.PRIVATE else f.visibility, listOf(result), listOf(back))[0], hints(if (hidden) Visibility.PRIVATE else f.visibility, if (f.receiver == null && asked(f, paramDescs(desc))) params.toMutableList().also { it[0] = it[0].with(true) } else params, paramDescs(desc)), f.notes, hidden = hidden, paramNotes = notes(f), traits = f.traits)
     }
 
-    private fun notes(f: FunctionSymbol): List<List<Note>> = if (f.params.all { it.notes.isEmpty() }) emptyList() else (if (f.receiver != null) listOf(emptyList<Note>()) else emptyList()) + f.params.map { it.notes } + if (f.isSuspend) listOf(emptyList()) else emptyList()
+    private fun notes(f: FunctionSymbol): List<List<Note>> = if (f.params.all { it.notes.isEmpty() }) emptyList() else placed(f.contexts, if (f.receiver != null) emptyList<Note>() else null, f.params.map { it.notes }) + if (f.isSuspend) listOf(emptyList()) else emptyList()
 
     /** The generic signature of a static method with the code of a member, which takes the instance as its first parameter. */
     fun staticSignature(c: SourceClass, s: CallableSymbol, setter: Boolean = false): String? {
         if (c.params.any { p -> s.typeParams.any { it.name == p.name } }) decline("type parameter with the name of another")
-        val types = listOfNotNull(c.self, s.receiver)
+        val types = listOf(c.self) + if (s is FunctionSymbol) s.inputs else (s as PropertySymbol).inputs
         val w = SignatureWriter()
         return when {
-            s is FunctionSymbol && s.isSuspend -> w.method(c.params + s.typeParams, types + s.params.map { it.type } + continuation(s.result), Builtins.anyOrNull)
-            s is FunctionSymbol -> w.method(c.params + s.typeParams, types + s.params.map { it.type }, s.result.takeIf { s.resultDesc() != NONE }, !isPrimitive(s.resultDesc()))
+            s is FunctionSymbol && s.isSuspend -> w.method(c.params + s.typeParams, types + continuation(s.result), Builtins.anyOrNull)
+            s is FunctionSymbol -> w.method(c.params + s.typeParams, types, s.result.takeIf { s.resultDesc() != NONE }, !isPrimitive(s.resultDesc()))
             setter -> w.method(c.params + s.typeParams, types + (s as PropertySymbol).type, null)
             else -> w.method(c.params + s.typeParams, types, (s as PropertySymbol).type, !isPrimitive(getterDesc(s).substringAfter(')')))
         }
@@ -784,13 +784,13 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
 
     fun getterHeader(p: PropertySymbol): Header {
         val desc = boxDesc(p, getterDesc(p))
-        val receiver = listOfNotNull(p.receiver)
+        val receiver = p.inputs
         val back = desc.substringAfter(')')
         return Header(SignatureWriter().method(p.typeParams, receiver, p.type, isBoxed(back)), hints(if (p.isHidden) Visibility.PRIVATE else p.visibility, listOf(p.type), listOf(back))[0], hints(if (p.isHidden) Visibility.PRIVATE else p.visibility, receiver, paramDescs(desc)), p.getterNotes, deprecated = p.deprecated, hidden = p.isHidden, traits = p.getter?.traits)
     }
 
     fun setterHeader(p: PropertySymbol): Header {
-        val params = listOfNotNull(p.receiver) + p.type
+        val params = p.inputs + p.type
         return Header(SignatureWriter().method(p.typeParams, params, null), null, hints(if (p.isHidden) Visibility.PRIVATE else p.setterVisibility, params, paramDescs(boxDesc(p, setterDesc(p)))), p.setterNotes, deprecated = p.deprecated, hidden = p.isHidden, traits = p.setter?.traits,
             paramNotes = if (p.setterParamNotes.isEmpty()) emptyList() else params.dropLast(1).map { emptyList<Note>() } + listOf(p.setterParamNotes))
     }
@@ -798,7 +798,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
     /** Binds receiver and parameters to the slots they arrive in. */
     private fun bind(g: MethodGen, frame: Frame, first: Int, descs: List<String>) {
         var at = first
-        for ((i, l) in (listOfNotNull(frame.receiver) + frame.params).withIndex()) {
+        for ((i, l) in frame.inputs.withIndex()) {
             g.env.slots[l] = Slot(at, descs[i], false)
             at += sizeOf(descs[i])
         }
@@ -828,9 +828,31 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         val private = f.visibility == Visibility.PRIVATE
         if (private && !f.isOperator && !f.isHiddenConstructor || f.visibility == Visibility.LOCAL || f.isSuspend) return
         var at = first
-        for ((i, t) in (listOfNotNull(f.receiver) + f.params.map { it.type }).withIndex()) {
-            val receiver = i == 0 && f.receiver != null
-            if (refusesNull(descs[i], t) && (receiver || !private || !f.isOperator)) check(g, at, if (receiver) receiverName(f, f.binaryName()) else f.params[i - if (f.receiver != null) 1 else 0].name)
+        for ((i, t) in f.inputs.withIndex()) {
+            val receiver = i == f.contexts && f.receiver != null
+            if (refusesNull(descs[i], t) && (receiver || !private || !f.isOperator)) check(g, at, if (receiver) receiverName(f, f.binaryName()) else inputName(f.params, if (f.receiver != null && i > f.contexts) i - 1 else i, f.contexts))
+            at += sizeOf(descs[i])
+        }
+    }
+
+    /** The name of a parameter in the message about a null. A context parameter without a name takes that of its class. */
+    private fun inputName(params: List<Param>, at: Int, contexts: Int): String {
+        fun base(t: Type): String = when (t) {
+            is ParamType -> (t.param.bounds.firstOrNull { b -> b.classType?.symbol?.isInterface == false } ?: t.param.bounds[0]).let(::base)
+            is FlexType -> base(t.upper)
+            else -> t.classType!!.symbol.name
+        }
+        if (at >= contexts || params[at].name != "_") return params[at].name
+        val name = base(params[at].type)
+        val same = (0 until contexts).filter { params[it].name == "_" && base(params[it].type) == name }
+        return "\$context-$name" + if (same.size == 1) "" else "$" + (same.indexOf(at) + 1)
+    }
+
+    /** Checks the context values and the receiver of an accessor. */
+    private fun checkInputs(g: MethodGen, p: PropertySymbol, method: String, first: Int, descs: List<String>) {
+        var at = first
+        for ((i, t) in p.inputs.withIndex()) {
+            if (refusesNull(descs[i], t)) check(g, at, if (i < p.contexts) inputName(p.contextParams, i, p.contexts) else receiverName(p, method))
             at += sizeOf(descs[i])
         }
     }
@@ -841,7 +863,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
     /** Checks what a functional interface passes to a lambda. */
     private fun checks(g: MethodGen, e: LambdaExpr, first: Int, descs: List<String>) {
         var at = first
-        for ((i, l) in (listOfNotNull(e.frame.receiver) + e.frame.params).withIndex()) {
+        for ((i, l) in e.frame.inputs.withIndex()) {
             val name = if (l === e.frame.receiver) "<this>" else if (l.name == "_") "<unused var>" else if (l.name == "\$destruct") "<destruct>" else l.name
             if (!isMarked(descs[i]) && refusesNull(descs[i], settled(l.type))) check(g, at, name)
             at += sizeOf(descs[i])
@@ -1132,7 +1154,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             g.env.early = b.early
             var at = captured(g, b, from.types)
             checks(g, e, at, params)
-            for ((i, l) in (listOfNotNull(e.frame.receiver) + e.frame.params).withIndex()) {
+            for ((i, l) in e.frame.inputs.withIndex()) {
                 val d = params[i]
                 g.env.slots[l] = Slot(at, d, false)
                 at += sizeOf(d)
@@ -1422,7 +1444,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
                 val frame = p.getterFrame
                 if (frame != null) {
                     bind(g, frame, first, paramDescs(boxDesc(p, desc)))
-                    if (p.receiver != null && refusesNull(paramDescs(desc).last(), p.receiver!!) && p.visibility != Visibility.PRIVATE) check(g, first, receiverName(p, getter.name))
+                    if (p.visibility != Visibility.PRIVATE) checkInputs(g, p, getter.name, first, paramDescs(boxDesc(p, desc)))
                     run(g, frame, result)
                 } else {
                     g.at(line(p))
@@ -1448,7 +1470,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
                 val descs = paramDescs(boxDesc(p, desc))
                 if (frame != null) bind(g, frame, first, descs)
                 if (p.setterVisibility != Visibility.PRIVATE) {
-                    if (p.receiver != null && refusesNull(descs[0], p.receiver!!)) check(g, first, receiverName(p, setter.name))
+                    checkInputs(g, p, setter.name, first, descs)
                     if (refusesNull(descs.last(), p.type)) check(g, first + descs.dropLast(1).sumOf { sizeOf(it) }, frame?.params?.last()?.name ?: "<set-?>")
                 }
                 if (frame != null) run(g, frame, NONE)

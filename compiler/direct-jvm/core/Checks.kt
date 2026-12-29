@@ -19,7 +19,7 @@ class Checks(private val module: Module) {
         val seen = HashSet<Int>()
         ast.each(ast.child(n, MODIFIER_LIST)) {
             val kind = ast.kind(it)
-            if (kind == ANNOTATION_ENTRY) return@each
+            if (kind == ANNOTATION_ENTRY || kind == CONTEXT_PARAMETER_LIST) return@each
             if (kind !in allowed || !seen.add(kind)) decline("modifier")
         }
         if (seen.count { it in visibilities } > 1 || seen.count { it in inheritance } > 1) decline("incompatible modifiers")
@@ -154,7 +154,7 @@ class Checks(private val module: Module) {
         val classes = p.bounds.filterIsInstance<ClassType>()
         if (classes.count { !it.symbol.isInterface && it.symbol !== Builtins.any.symbol } > 1) decline("several class bounds")
         if (classes.mapTo(HashSet()) { it.symbol }.size != classes.size) decline("repeated bounds")
-        if (classes.any { it.symbol is FunctionClass && it.ext }) decline("bound on an extension function type")
+        if (classes.any { it.symbol is FunctionClass && (it.ext || it.contexts > 0) }) decline("bound on an extension function type")
         consistent(classes)
         for (t in classes) for ((i, a) in t.args.withIndex()) if (a.variance != Variance.INV && a.variance != Variance.STAR && mentions(a.type, p) && t.symbol.params[i].bounds.any { it is ClassType && it.args.isNotEmpty() }) decline("infinite bound")
         var q = p.bounds.firstOrNull() as? ParamType
@@ -242,7 +242,7 @@ class Checks(private val module: Module) {
     }
 
     /** A projected argument stands for some type, and that type is a plain argument. */
-    private fun unprojected(t: Type): Type = if (t !is ClassType || t.args.none { it.variance == Variance.OUT || it.variance == Variance.IN }) t else ClassType(t.symbol, t.args.map { if (it.variance == Variance.STAR) it else Arg(Variance.INV, it.type) }, t.nullable, t.ext)
+    private fun unprojected(t: Type): Type = if (t !is ClassType || t.args.none { it.variance == Variance.OUT || it.variance == Variance.IN }) t else ClassType(t.symbol, t.args.map { if (it.variance == Variance.STAR) it else Arg(Variance.INV, it.type) }, t.nullable, t.ext, contexts = t.contexts)
 
     // ---- JVM signatures ----
 
@@ -543,9 +543,10 @@ class Checks(private val module: Module) {
         f.traits?.let { traits(it, f, c) }
         if (f.explicitName) renamed(f, c)
         if (KW_OPERATOR in m) operator(f, c)
-        if (KW_INFIX in m && !(f.params.size == 1 && (c != null || f.receiver != null) && f.params[0].vararg == null && !f.params[0].default)) decline("infix modifier")
+        if (KW_INFIX in m && !(f.params.size - f.contexts == 1 && (c != null || f.receiver != null) && f.params.last().vararg == null && !f.params.last().default)) decline("infix modifier")
         if (KW_TAILREC in m && (f.isInline || !f.closed && f.visibility != Visibility.PRIVATE)) decline("open tailrec function")
         if (f.isSuspend) suspend(f)
+        contexts(f)
         if (f.isInline) {
             if (!f.isSuspend && f.params.any { !it.noinline && !it.crossinline && it.type.classType?.symbol?.isSuspendFunction == true }) decline("inline suspend parameter")
             if (c != null && !f.closed) decline("open inline function")
@@ -580,6 +581,12 @@ class Checks(private val module: Module) {
         if (c != null && f.receiver == null && f.typeParams.isEmpty() && hiddenAnyMember(f, c)) decline("member hides one of Any")
     }
 
+    private fun contexts(f: FunctionSymbol) {
+        if (f.contexts == 0) return
+        if (f.isInline && f.params.take(f.contexts).any { it.type.classType?.symbol is FunctionClass }) decline("inline context parameter")
+        if (f.isOperator && f.name in setOf("getValue", "setValue", "provideDelegate")) decline("delegate operator with context parameters")
+    }
+
     private fun suspend(f: FunctionSymbol) {
         if (f.owner == null && f.name == "main") decline("suspend main")
         if (f.owner?.value == true) decline("suspend function of a value class")
@@ -590,6 +597,7 @@ class Checks(private val module: Module) {
     fun local(f: FunctionSymbol) {
         modifiers(f.file!!.ast, f.node, setOf(KW_OPERATOR, KW_INFIX, KW_TAILREC, KW_SUSPEND))
         if (f.isSuspend) suspend(f)
+        contexts(f)
         if (f.typeParams.any { it.reified || it.variance != Variance.INV }) decline("type parameter of a local function")
         f.typeParams.forEach { p -> checkBounds(p); p.bounds.forEach { bounds(it) } }
         f.receiver?.let { bounds(it) }
@@ -624,7 +632,7 @@ class Checks(private val module: Module) {
     private fun operator(f: FunctionSymbol, c: SourceClass?) {
         if (c == null && f.receiver == null) decline("operator without a receiver")
         if (f.isSuspend && (f.name == "getValue" || f.name == "setValue" || f.name == "provideDelegate")) decline("suspend operator")
-        val n = f.params.size
+        val n = f.params.size - f.contexts
         val fine = when (f.name) {
             "invoke" -> true
             "get" -> n >= 1
@@ -702,6 +710,11 @@ class Checks(private val module: Module) {
             if (p.hasField || p.delegated || p.isLateinit || p.modality == Modality.ABSTRACT) decline("inline property with a field")
             if (c != null && !p.closed || p.isOverride) decline("open inline function")
             if (p.setterVisibility != p.visibility || p.setterInline && p.type.classType?.symbol is FunctionClass) decline("inline property")
+        }
+        if (p.contexts > 0) {
+            if (p.hasField || p.delegated || p.explicitField || p.isLateinit) decline("property with context parameters and a field")
+            if (p.contextParams.map { it.name }.filter { it != "_" }.let { it.toSet().size != it.size }) decline("redeclaration")
+            for (c in p.contextParams) { bounds(c.type); exposure(c.type, level, "parameter", p.owner) }
         }
         if (p.isConst) {
             if (p.isVar || p.customGetter || p.getterNode >= 0 || !initialized || p.delegated || c != null && !c.isObject || p.isOverride) decline("const property")

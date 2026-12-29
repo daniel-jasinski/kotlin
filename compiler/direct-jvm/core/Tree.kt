@@ -25,9 +25,11 @@ class GetProp(val prop: PropertySymbol, val dispatch: Expr?, val receiver: Expr?
     /** The type before smart casts, and the supertype the property was found in. */
     var declared: Type? = null
     var owner: ClassType? = null
+    var contexts: List<Expr> = emptyList()
 }
 class SetProp(val prop: PropertySymbol, val dispatch: Expr?, val receiver: Expr?, val value: Expr, val viaSuper: Boolean = false) : Expr() {
     override var type: Type = Builtins.unit
+    var contexts: List<Expr> = emptyList()
 }
 
 /** Direct access to a backing field, from an accessor or an initializer. */
@@ -162,6 +164,12 @@ class Frame(val parent: Frame?, val owner: ClassSymbol?, val name: String) {
     var exactlyOnce = false
     var noReturn = false
     var receiver: Local? = null
+
+    /** The number of leading [params] that are implicit values of the body. */
+    var contexts = 0
+
+    /** What the frame starts with, in JVM order. */
+    val inputs: List<Local> get() = placed(contexts, receiver, params)
     val defaults = LinkedHashMap<Local, Expr>()
     val returned = ArrayList<Type>()
 
@@ -223,8 +231,8 @@ class Deferred(val node: Int, override var type: Type) : Expr() {
 internal inline fun Expr.children(visit: (Expr) -> Unit) {
     when (this) {
         is SetLocal -> visit(value)
-        is GetProp -> { dispatch?.let(visit); receiver?.let(visit) }
-        is SetProp -> { dispatch?.let(visit); receiver?.let(visit); visit(value) }
+        is GetProp -> { dispatch?.let(visit); contexts.forEach(visit); receiver?.let(visit) }
+        is SetProp -> { dispatch?.let(visit); contexts.forEach(visit); receiver?.let(visit); visit(value) }
         is GetField -> dispatch?.let(visit)
         is SetField -> { dispatch?.let(visit); visit(value) }
         is Call -> { dispatch?.let(visit); receiver?.let(visit); for (a in args) if (a != null) visit(a) }

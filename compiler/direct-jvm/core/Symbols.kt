@@ -42,6 +42,14 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
     /** The opt-in markers a direct subclass needs. */
     open val subclassOptIn: List<String> get() = emptyList()
 
+    /** The annotations of this very class that keep the receivers of nested scopes apart. */
+    protected open val ownScopeMarkers: List<String> get() = emptyList()
+
+    /** Those of the class and all its supertypes. */
+    val scopeMarkers: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        ancestry.keys.flatMapTo(LinkedHashSet()) { it.ownScopeMarkers }.ifEmpty { emptySet() }
+    }
+
     /** Whether the class has `@RestrictsSuspension`. */
     open val restrictsSuspension: Boolean get() = false
 
@@ -171,11 +179,11 @@ internal fun overrides(f: FunctionSymbol, fs: Subst, g: FunctionSymbol, gs: Subs
 }
 
 internal fun overridesProperty(f: PropertySymbol, fs: Subst, g: PropertySymbol, gs: Subst): Boolean {
-    if ((f.receiver == null) != (g.receiver == null)) return false
+    if ((f.receiver == null) != (g.receiver == null) || f.contexts != g.contexts) return false
     // A Java field hides a field, but no property.
     if (f.origin == Origin.JAVA && g.origin != Origin.JAVA) return false
     val generic = if (g.typeParams.size != f.typeParams.size) return false else Subst.of(g.typeParams, f.typeParams.map { it.type }).then(gs)
-    return f.receiver == null || sameParam(fs(f.receiver!!), generic(g.receiver!!))
+    return f.inputs.indices.all { sameParam(fs(f.inputs[it]), generic(g.inputs[it])) }
 }
 
 /** Parameter types agree for overriding when they are equal up to the uncertainty of a Java type. */
@@ -215,7 +223,7 @@ sealed class CallableSymbol(val name: String) {
     var typeParams: List<TypeParam> = emptyList()
     var receiver: Type? = null
 
-    /** The number of leading [FunctionSymbol.params] that are context parameters. */
+    /** The number of leading parameters that a call takes from the implicit values around it. */
     var contexts = 0
     var isStatic = false
     var isOverride = false
@@ -273,7 +281,17 @@ class Traits {
     var throws: List<String> = emptyList()
 }
 
+/** Puts a receiver in its JVM place, which is behind the [contexts] first parameters. */
+internal fun <T> placed(contexts: Int, receiver: T?, params: List<T>): List<T> = when {
+    receiver == null -> params
+    contexts == 0 -> listOf(receiver) + params
+    else -> params.take(contexts) + receiver + params.drop(contexts)
+}
+
 class FunctionSymbol(name: String) : CallableSymbol(name) {
+    /** The types of everything but the instance that a call passes, in JVM order. */
+    val inputs: List<Type> get() = placed(contexts, receiver, params.map { it.type })
+
     var traits: Traits? = null
     var params: List<Param> = emptyList()
     private var type: Type? = null
@@ -332,6 +350,11 @@ class PropertySymbol(name: String) : CallableSymbol(name) {
         set(value) { known = value }
     fun infer(compute: () -> Type) { pending = compute }
 
+    var contextParams: List<Param> = emptyList()
+        set(value) { field = value; contexts = value.size }
+
+    /** The types of everything but the instance that the getter takes. */
+    val inputs: List<Type> get() = placed(contexts, receiver, contextParams.map { it.type })
     var isVar = false
     var setterInline = false
 

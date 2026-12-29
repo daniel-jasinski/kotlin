@@ -47,6 +47,7 @@ class JavaClass(id: String, private val file: ClassFile, private val library: Li
         else -> Modality.OPEN
     }
     override val visibility: Visibility = visibility(file.access)
+    override val ownScopeMarkers: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { file.annotations.filter { library.isScopeMarker(it.desc) }.map { it.name } }
     override val inner: Boolean = file.outerName != null && file.access and Opcodes.ACC_STATIC == 0 && !isInterface && kind != ClassKind.ENUM
 
     private val own: List<TypeParam> by lazy(LazyThreadSafetyMode.PUBLICATION) { file.signature?.let { Reader(it, enclosing).params() }.orEmpty() }

@@ -24,7 +24,7 @@ internal fun Module.stands(s: CallableSymbol): Boolean {
     if (s.receiver?.let { stands(it, Variance.IN) } == false) return false
     return when (s) {
         is FunctionSymbol -> s.params.all { stands(checked(s.file, it.node, s.scope) ?: it.type, Variance.IN) } && stands(checked(s.file, s.node, s.scope) ?: s.result, Variance.OUT)
-        is PropertySymbol -> stands(checked(s.file, s.node, s.scope) ?: s.type, if (s.isVar) Variance.INV else Variance.OUT)
+        is PropertySymbol -> s.contextParams.all { stands(it.type, Variance.IN) } && stands(checked(s.file, s.node, s.scope) ?: s.type, if (s.isVar) Variance.INV else Variance.OUT)
     }
 }
 

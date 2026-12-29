@@ -19,7 +19,7 @@ private val defaultTargets = setOf("CLASS", "PROPERTY", "FIELD", "LOCAL_VARIABLE
 private val known = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated", "JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline")
 
 /** Those of an annotation class that say how to use it. */
-private val meta = setOf("kotlin/annotation/Target", "kotlin/annotation/Retention", "kotlin/annotation/MustBeDocumented", "kotlin/RequiresOptIn")
+private val meta = setOf("kotlin/annotation/Target", "kotlin/annotation/Retention", "kotlin/annotation/MustBeDocumented", "kotlin/RequiresOptIn", "kotlin/DslMarker")
 
 /** Those of a data class that say who sees its copy function. */
 private val copying = setOf("kotlin/ConsistentCopyVisibility", "kotlin/ExposedCopyVisibility")
@@ -32,7 +32,7 @@ private val marked = setOf("CLASS", "ANNOTATION_CLASS", "FUNCTION", "CONSTRUCTOR
 internal fun Library.annotationRules(c: ClassSymbol): AnnotationRules = rules.getOrPut(c.jvmName) {
     val file = path.read(c.jvmName + ".class")?.let { ClassFile(it) } ?: decline("annotation class without a class file")
     fun find(id: String) = file.annotations.find { it.desc == "L$id;" }
-    for (marker in listOf("kotlin/DslMarker", "kotlin/OptionalExpectation")) if (find(marker) != null && c.name !in known) decline("annotation with a meaning")
+    if (find("kotlin/OptionalExpectation") != null && c.name !in known) decline("annotation with a meaning")
     val retention = find("java/lang/annotation/Retention")?.values?.get("value") as String? ?: "RUNTIME"
     val own = find(if (c.origin == Origin.JAVA) "java/lang/annotation/Target" else "kotlin/annotation/Target")?.values?.values?.singleOrNull() as List<*>?
     if (own == null) return@getOrPut AnnotationRules(defaultTargets, retention)

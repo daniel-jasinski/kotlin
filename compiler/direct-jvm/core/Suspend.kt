@@ -38,7 +38,7 @@ internal class Suspension(private val frame: Frame?) {
     fun call(e: Call) {
         val f = e.fn
         val function = e.dispatch?.let { settled(it.type).classType?.symbol } as? FunctionClass
-        val receivers = if (f.owner is FunctionClass) (if (function != null && !settled(e.dispatch.type).classType!!.ext) emptyList() else listOf(e.args.firstOrNull())) else listOf(e.dispatch, e.receiver)
+        val receivers = if (f.owner is FunctionClass) (if (function != null && !settled(e.dispatch.type).classType!!.ext) emptyList() else listOf(e.args.getOrNull(settled(e.dispatch!!.type).classType!!.contexts))) else listOf(e.dispatch, e.receiver)
         check(receivers.filterNotNull())
     }
 
@@ -114,7 +114,7 @@ internal fun ClassGen.continuationClass(instance: String?, resume: (MethodGen) -
 /** Writes the class of a suspend lambda, which is its own continuation. */
 internal fun ClassGen.suspendLambda(e: LambdaExpr, b: Body, outer: ClassSymbol?, from: Env) {
     val f = e.frame
-    val params = listOfNotNull(f.receiver) + f.params
+    val params = f.inputs
     val parent = suspendLambdaParent(f)
     val captured = capturedFields(b, outer)
     for ((n, d) in captured) cw.visitField(Opcodes.ACC_FINAL or Opcodes.ACC_SYNTHETIC, n, d, null, null).visitEnd()

@@ -214,6 +214,7 @@ internal const val KW_RECEIVER = 209
 internal const val KW_PARAM = 210
 internal const val KW_SETPARAM = 211
 internal const val KW_DELEGATE = 212
+internal const val CONTEXT_RECEIVER = 213
 
 internal val kindNames: Array<String> = arrayOf(
     "", "BLOCK", "CLASS", "FUNCTION", "PROPERTY", "OBJECT_DECLARATION", "TYPEALIAS", "ENUM_ENTRY",
@@ -246,4 +247,5 @@ internal val kindNames: Array<String> = arrayOf(
     "protected", "internal", "abstract", "open", "final", "sealed", "inner", "data", "value", "inline", "noinline",
     "crossinline", "reified", "vararg", "override", "operator", "infix", "tailrec", "external", "suspend", "const",
     "lateinit", "enum", "annotation", "expect", "actual", "context", "all", "property", "receiver", "param", "setparam", "delegate",
+    "CONTEXT_RECEIVER",
 )

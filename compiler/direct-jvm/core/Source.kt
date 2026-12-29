@@ -341,15 +341,21 @@ class Module(val name: String, val library: Library) {
             }
             USER_TYPE -> return userType(file, n, scope)
             FUNCTION_TYPE -> {
-                if (ast.has(n, CONTEXT_PARAMETER_LIST) || ast.has(n, CONTEXT_RECEIVER_LIST)) decline("context parameters")
                 val inputs = ArrayList<Arg>()
+                for (list in ast.children(n, CONTEXT_PARAMETER_LIST) + ast.children(n, CONTEXT_RECEIVER_LIST)) ast.each(list) {
+                    if (ast.kind(it) == KW_CONTEXT) return@each
+                    if (ast.kind(it) != CONTEXT_RECEIVER && ast.kind(it) != VALUE_PARAMETER || ast.has(it, IDENTIFIER) || ast.has(it, MODIFIER_LIST)) decline("form of a context list")
+                    inputs.add(Arg(Variance.INV, typeOf(file, ast.child(it, TYPE_REFERENCE), scope).also(::contextual)))
+                }
+                val contexts = inputs.size
+                if (contexts == 0 && (ast.has(n, CONTEXT_PARAMETER_LIST) || ast.has(n, CONTEXT_RECEIVER_LIST))) decline("form of a context list")
                 val receiver = ast.child(n, FUNCTION_TYPE_RECEIVER)
                 if (receiver >= 0) inputs.add(Arg(Variance.INV, typeOf(file, ast.child(receiver, TYPE_REFERENCE), scope)))
                 ast.each(ast.child(n, VALUE_PARAMETER_LIST)) { inputs.add(Arg(Variance.INV, typeOf(file, ast.child(it, TYPE_REFERENCE), scope), ast.name(it).ifEmpty { null })) }
                 if (inputs.size > (if (suspends) 21 else 22)) decline("large function type")
                 val result = typeOf(file, ast.last(n), scope)
                 val symbol = library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + inputs.size)!!
-                return ClassType(symbol, inputs + Arg(Variance.INV, result), false, receiver >= 0)
+                return ClassType(symbol, inputs + Arg(Variance.INV, result), false, receiver >= 0, contexts = contexts)
             }
             INTERSECTION_TYPE -> {
                 val left = typeOf(file, n + 1, scope)
@@ -426,7 +432,7 @@ class Module(val name: String, val library: Library) {
             if (args.any { it.variance != Variance.INV }) decline("projection in alias")
             val target = Subst.of(found.params, args.map { it.type })(found.target)
             // The alias of the alias is no longer of interest.
-            if (target is ClassType) ClassType(target.symbol, target.args, target.nullable, target.ext, Written(found, args, false)) else target
+            if (target is ClassType) ClassType(target.symbol, target.args, target.nullable, target.ext, Written(found, args, false), target.contexts) else target
         }
         is ClassSymbol -> {
             if (!visible(found, scope, file)) decline("invisible type")
@@ -543,12 +549,27 @@ class Module(val name: String, val library: Library) {
                 KW_SUSPEND -> if (ast.kind(n) != FUNCTION) decline("suspend modifier")
                 KW_EXPECT, KW_ACTUAL -> decline("expect or actual")
                 KW_EXTERNAL -> decline("external")
-                CONTEXT_PARAMETER_LIST, CONTEXT_RECEIVER_LIST -> decline("context parameters")
+                CONTEXT_PARAMETER_LIST -> if (ast.kind(n) != FUNCTION && ast.kind(n) != PROPERTY) decline("context parameters")
+                CONTEXT_RECEIVER_LIST -> decline("context receivers")
                 ANNOTATION -> decline("annotation list")
                 KW_COMPANION -> if (ast.kind(n) != OBJECT_DECLARATION) decline("companion member")
             }
         }
     }
+
+    /** The context parameters of a declaration. */
+    private fun contexts(file: SourceFile, n: Int, scope: Scope): List<Param> {
+        val ast = file.ast
+        val lists = ast.children(ast.child(n, MODIFIER_LIST), CONTEXT_PARAMETER_LIST)
+        if (lists.isEmpty()) return emptyList()
+        if (lists.size > 1) decline("several context lists")
+        return ast.children(lists[0], VALUE_PARAMETER).map {
+            if (ast.name(it).isEmpty() || ast.has(it, MODIFIER_LIST) || ast.has(it, EQ) || ast.has(it, KW_VAL) || ast.has(it, KW_VAR)) decline("form of a context parameter")
+            param(file, it, scope).also { p -> contextual(p.type) }
+        }.also { if (it.isEmpty() || ast.has(lists[0], CONTEXT_RECEIVER)) decline("form of a context list") }
+    }
+
+    private fun contextual(t: Type) { if (t.isClass("kotlin/coroutines/CoroutineContext")) decline("coroutine context as a context parameter") }
 
     private fun param(file: SourceFile, n: Int, scope: Scope): Param {
         val ast = file.ast
@@ -687,8 +708,11 @@ class Module(val name: String, val library: Library) {
                 if (it < list) f.receiver = typeOf(file, it, inner) else result = it
             }
         }
-        f.params = ast.children(list, VALUE_PARAMETER).map { param(file, it, inner) }
-        if (f.params.mapTo(HashSet()) { it.name }.size != f.params.size) decline("redeclaration")
+        val contexts = contexts(file, n, inner)
+        f.contexts = contexts.size
+        f.params = contexts + ast.children(list, VALUE_PARAMETER).map { param(file, it, inner) }
+        val names = f.params.map { it.name }.filter { it != "_" }
+        if (names.toSet().size != names.size) decline("redeclaration")
         if (f.params.count { it.vararg != null } > 1) decline("several varargs")
         val body = ast.child(n, BLOCK)
         val hasBody = body >= 0 || ast.has(n, EQ)
@@ -746,6 +770,7 @@ class Module(val name: String, val library: Library) {
         var declared = -1
         // The receiver precedes the name. The declared type follows the colon.
         ast.each(n) { if (ast.kind(it) == TYPE_REFERENCE) if (it < name) p.receiver = typeOf(file, it, inner) else if (it > colon && colon >= 0) declared = it }
+        p.contextParams = contexts(file, n, inner)
         p.isVar = ast.has(n, KW_VAR)
         p.isConst = ast.modifier(n, KW_CONST)
         p.isLateinit = ast.modifier(n, KW_LATEINIT)

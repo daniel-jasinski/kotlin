@@ -20,16 +20,23 @@ sealed class Type {
     abstract fun with(nullable: Boolean): Type
 }
 
-/** [ext] marks a function type whose first argument is a receiver. It takes no part in equality, as in K2. */
-class ClassType(val symbol: ClassSymbol, val args: List<Arg>, override val nullable: Boolean, val ext: Boolean = false, val written: Written? = null) : Type() {
+/** The annotation that keeps the number of context parameters of a function type. */
+internal const val CONTEXTUAL = "kotlin/ContextFunctionTypeParams"
+
+/**
+ * [ext] marks a function type with a receiver, and [contexts] counts its arguments
+ * that are context parameters. These come first and the receiver follows them.
+ * Neither takes part in equality, as in K2.
+ */
+class ClassType(val symbol: ClassSymbol, val args: List<Arg>, override val nullable: Boolean, val ext: Boolean = false, val written: Written? = null, val contexts: Int = 0) : Type() {
     override fun with(nullable: Boolean): Type = when {
         nullable == this.nullable -> this
         args.isEmpty() && written == null -> symbol.plain(nullable)
-        else -> ClassType(symbol, args, nullable, ext, written?.let { Written(it.alias, it.args, nullable) })
+        else -> ClassType(symbol, args, nullable, ext, written?.let { Written(it.alias, it.args, nullable) }, contexts)
     }
 
     fun with(args: List<Arg>, change: (Type) -> Type): ClassType =
-        ClassType(symbol, args, nullable, ext, written?.let { w -> if (w.args.isEmpty()) w else Written(w.alias, w.args.map { Arg(it.variance, change(it.type), it.name) }, w.nullable) })
+        ClassType(symbol, args, nullable, ext, written?.let { w -> if (w.args.isEmpty()) w else Written(w.alias, w.args.map { Arg(it.variance, change(it.type), it.name) }, w.nullable) }, contexts)
 
     override fun equals(other: Any?): Boolean =
         this === other || other is ClassType && other.symbol === symbol && other.nullable == nullable && other.args == args
@@ -115,6 +122,9 @@ class TypeParam(val name: String, val variance: Variance, val reified: Boolean =
     var bounds: List<Type>
         get() = known ?: pending?.invoke()?.also { known = it } ?: emptyList()
         set(value) { known = value }
+
+    /** Nothing but a written type argument can determine it. */
+    var named = false
 
     /** Defers bounds that can mention the class or the parameter itself. */
     fun boundsBy(compute: () -> List<Type>) { pending = compute }

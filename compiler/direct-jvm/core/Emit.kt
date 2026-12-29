@@ -637,8 +637,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         val at = lastLine
         out.plans.getter(p)?.let { code ->
-            val receiver = listOfNotNull(e.dispatch, e.receiver)
-            val types = listOfNotNull(e.dispatch?.type, p.receiver)
+            val receiver = listOfNotNull(e.dispatch) + e.contexts + listOfNotNull(e.receiver)
+            val types = listOfNotNull(e.dispatch?.type) + p.inputs
             return expand(code, getterDesc(p), receiver, types, null, null, p.typeParams, emptyList())
         }
         if (p.isUnderlying()) { gen(e.dispatch!!, selfDesc(owner!!)); return descOf(p.type) }
@@ -655,7 +655,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val d = getterDesc(p)
         val self = instance(e.dispatch, p.staticHolder(setter = false) != null)
         dispatch(self, p)
-        if (e.receiver != null) paramDescs(d).last().let { r -> if (self != null) hold(dispatchDesc(p)) { arg(e.receiver, p.receiver!!, r) } else arg(e.receiver, p.receiver!!, r) }
+        val start = held.size
+        if (self != null) held.add(Held(dispatchDesc(p)))
+        inputs(p, e.contexts, e.receiver, paramDescs(d))
+        while (held.size > start) held.removeLast()
         back(at)
         invokeMember(p, getter.name, d, self, e.viaSuper)
         if (owner?.kind == ClassKind.ANNOTATION) when (d) {
@@ -782,6 +785,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun defaultImpls(s: CallableSymbol, name: String, desc: String): Boolean =
         s.origin == Origin.KOTLIN && out.classFile(s.owner!!.jvmName)?.method(name, desc)?.let { it.access and Opcodes.ACC_ABSTRACT != 0 } == true
 
+    /** Pushes the context values and the receiver of a property, whose places end [descs]. */
+    private fun inputs(p: PropertySymbol, contexts: List<Expr>, receiver: Expr?, descs: List<String>) {
+        val values = contexts + listOfNotNull(receiver)
+        val from = descs.size - values.size
+        for ((i, t) in p.inputs.withIndex()) { arg(values[i], t, descs[from + i]); held.add(Held(descs[from + i])) }
+    }
+
     private fun setProp(e: SetProp) {
         val p = e.prop
         val at = lastLine
@@ -808,11 +818,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val params = paramDescs(d)
         val self = instance(e.dispatch, p.staticHolder(setter = true) != null)
         dispatch(self, p, p.setterVisibility)
+        val start = held.size
         if (self != null) held.add(Held(dispatchDesc(p)))
-        if (e.receiver != null) params[params.size - 2].let { r -> arg(e.receiver, p.receiver!!, r); held.add(Held(r)) }
+        inputs(p, e.contexts, e.receiver, params.dropLast(1))
         arg(e.value, p.type, params.last())
-        if (e.receiver != null) held.removeLast()
-        if (self != null) held.removeLast()
+        while (held.size > start) held.removeLast()
         back(at)
         invokeMember(p, setter.name, d, self, e.viaSuper)
     }
@@ -1019,20 +1029,20 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     }
 
     /** Pushes arguments in parameter order, evaluating them in the order they are written. */
-    private fun arguments(args: Array<Expr?>, order: IntArray?, types: List<Type>, descs: List<String>, symbols: List<Param>) {
+    private fun arguments(args: Array<Expr?>, order: IntArray?, types: List<Type>, descs: List<String>, symbols: List<Param>, from: Int = 0) {
         val start = held.size
         if (order != null && order.isNotEmpty()) {
             val saved = IntArray(args.size) { -1 }
             for (i in order) {
-                val a = args[i] ?: continue
+                val a = if (i < from) continue else args[i] ?: continue
                 arg(a, types[i], descs[i])
                 saved[i] = alloc(descs[i])
                 store(descs[i], saved[i])
             }
-            for (i in args.indices) if (saved[i] >= 0) load(descs[i], saved[i]) else omitted(symbols[i], args[i], types.getOrNull(i), descs[i])
+            for (i in from until args.size) if (saved[i] >= 0) load(descs[i], saved[i]) else omitted(symbols[i], args[i], types.getOrNull(i), descs[i])
             return
         }
-        for (i in args.indices) {
+        for (i in from until args.size) {
             val a = args[i]
             if (a == null) omitted(symbols[i], null, types.getOrNull(i), descs[i]) else arg(a, types.getOrNull(i) ?: symbols[i].type, descs[i])
             held.add(Held(descs[i]))
@@ -1106,10 +1116,12 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 held.add(Held(dispatchDesc(f)))
             }
         }
-        if (receiver != null) { arg(receiver, receiverType ?: f.receiver!!, descs[0]); held.add(Held(descs[0])) }
-        val shift = if (receiver != null) 1 else 0
-        val own = if (shift == 0) descs else descs.drop(1)
-        arguments(args, order, types, if (defaults) carried(own, 0, f) else own, f.params)
+        // Context arguments stand before the receiver. They are values at hand, so nothing can tell when they are read.
+        val before = if (receiver != null) f.contexts else 0
+        for (i in 0 until before) { arg(args[i]!!, types[i], descs[i]); held.add(Held(descs[i])) }
+        if (receiver != null) { arg(receiver, receiverType ?: f.receiver!!, descs[before]); held.add(Held(descs[before])) }
+        val own = if (receiver == null) descs else descs.take(before) + descs.drop(before + 1)
+        arguments(args, order, types, if (defaults) carried(own, 0, f) else own, f.params, before)
         while (held.size > start) held.removeLast()
         back(at)
         if (f.isSuspend) load(OBJECT, continuation)
@@ -2052,7 +2064,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val (owner, method, symbol) = shape(target)
         val erased = symbol.desc()
         val f = e.frame
-        val params = listOfNotNull(f.receiver) + f.params
+        val params = f.inputs
         val result = settled(f.result!!)
         val body = out.closures.of(e)
         // A result the interface wants as an object comes back boxed by the runtime, but not Unit.
@@ -2179,7 +2191,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     /** Runs the body of a lambda where an inline function invokes it. */
     private fun expandLambda(lambda: InlineLambda, e: Call): String {
         val f = lambda.lambda.frame
-        val descs = (listOfNotNull(f.receiver) + f.params).map { descOf(it.type, lambda.env.types) }
+        val descs = f.inputs.map { descOf(it.type, lambda.env.types) }
         val start = held.size
         for (i in descs.indices) {
             arg(e.args[i]!!, e.paramTypes.getOrNull(i) ?: e.fn.params[i].type, descs[i])
@@ -2287,9 +2299,15 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val arguments = ArrayList<Expr?>()
         val types = ArrayList<Type?>()
         if (e.dispatch != null) { arguments.add(e.dispatch); types.add(null) }
-        if (e.receiver != null) { arguments.add(e.receiver); types.add(e.receiverType ?: f.receiver) }
-        val shift = arguments.size
-        for (i in f.params.indices) { arguments.add(e.args[i]); types.add(e.paramTypes.getOrNull(i) ?: f.params[i].type) }
+        val before = if (e.receiver != null) f.contexts else 0
+        val shift = arguments.size + if (e.receiver != null) 1 else 0
+        fun place(i: Int) = if (i < before) i + shift - 1 else i + shift
+        for (i in f.params.indices) {
+            if (i == before && e.receiver != null) { arguments.add(e.receiver); types.add(e.receiverType ?: f.receiver) }
+            arguments.add(e.args[i])
+            types.add(e.paramTypes.getOrNull(i) ?: f.params[i].type)
+        }
+        if (e.receiver != null && before == f.params.size) { arguments.add(e.receiver); types.add(e.receiverType ?: f.receiver) }
         val inlined = BooleanArray(arguments.size) { it >= shift && plan.inlined[it - shift] }
         val defaults = f.params.indices.any { e.args[it] == null && f.params[it].default }
         if (f.isSuspend) {
@@ -2297,10 +2315,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             // The code calls a function object of its caller as any other, which would hide that this can suspend.
             for (i in f.params.indices) if (f.params[i].type.classType?.symbol?.isSuspendFunction == true && !(inlined[i + shift] && e.args[i]!!.real.let { it is LambdaExpr || it is GetLocal && env.lambda(it.local) != null })) decline("suspend function object in an inline suspend function")
             if (f.unboxedResult() != null) decline("inline suspend function with a value class result")
-            isolated(OBJECT) { expand(code, f.desc(), arguments, types, inlined, null, f.typeParams, e.typeArgs, e.order?.map { it + shift }, f.params, suspends = true) }
+            isolated(OBJECT) { expand(code, f.desc(), arguments, types, inlined, null, f.typeParams, e.typeArgs, e.order?.map(::place), f.params, suspends = true) }
             return OBJECT
         }
-        return expand(code, if (defaults) defaultDesc(f, f.desc()) else f.desc(), arguments, types, inlined, if (defaults) e else null, f.typeParams, e.typeArgs, e.order?.map { it + shift }, f.params)
+        return expand(code, if (defaults) defaultDesc(f, f.desc()) else f.desc(), arguments, types, inlined, if (defaults) e else null, f.typeParams, e.typeArgs, e.order?.map(::place), f.params)
     }
 
     /** Copies the bytecode of a library function here, with [inlined] arguments expanded where it invokes them. */
@@ -2333,8 +2351,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             if (t == null) gen(a, descs[i]) else arg(a, t, descs[i])
             store(descs[i], base + offsets[i])
         }
-        if (order != null) for (i in arguments.indices) if (i < shift && i !in order) {
-            val a = arguments[i]!!
+        if (order != null) for (i in arguments.indices) if (i !in order) {
+            val a = arguments[i] ?: continue
             val t = types[i]
             if (t == null) gen(a, descs[i]) else arg(a, t, descs[i])
             store(descs[i], base + offsets[i])
@@ -2522,7 +2540,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val f = lambda.lambda.frame
         val saved = env
         val inner = Env(lambda.env, lambda.env.self, lambda.env.types)
-        val params = listOfNotNull(f.receiver) + f.params
+        val params = f.inputs
         if (params.size != given.size) decline("lambda arity")
         env = inner
         for (i in params.indices.reversed()) {

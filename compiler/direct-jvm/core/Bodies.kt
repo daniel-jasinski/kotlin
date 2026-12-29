@@ -13,6 +13,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     init {
         scope = start
         frame = first
+        contextual = generateSequence(start) { it.parent }.any { it is ContextScope }
     }
 
     /** The variables that the code around a local class assigns. */
@@ -85,8 +86,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             e.actual = if (ast.kind(e.node) == CALLABLE_REFERENCE_EXPRESSION) reference(e.node, expected) ?: decline("callable reference") else {
                 val target = expected?.let { functionType(infer.zonk(it), null) }
                 if (target != null && expected !== casting && target === expected.classType && target.symbol is FunctionClass)
-                    lambda(e.node, target.args.dropLast(1).map { if (it.variance == Variance.STAR) decline("star function") else it.type }, target.ext, target.args.last().type, false, false, target.symbol.isSuspendFunction)
-                else lambda(e.node, null, false, null, false, false, false)
+                    lambda(e.node, target.args.dropLast(1).map { if (it.variance == Variance.STAR) decline("star function") else it.type }, target.ext, target.contexts, target.args.last().type, false, false, target.symbol.isSuspendFunction)
+                else lambda(e.node, null, false, 0, null, false, false, false)
             }
             complete(vars, lambdas)
             return settle(e.actual!!)
@@ -124,7 +125,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 a.variance == Variance.OUT || t.symbol.params[i].variance == Variance.OUT -> Arg(a.variance, inner)
                 else -> Arg(Variance.OUT, inner)
             }
-        }, t.nullable, t.ext)
+        }, t.nullable, t.ext, contexts = t.contexts)
         is FlexType -> flexible(declared(t.lower), declared(t.upper))
         else -> t
     }
@@ -513,12 +514,17 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val self = Local("\$this\$${f.name}", f.receiver!!, false)
             self.owner = into
             into.receiver = self
-            inner = LocalScope(ReceiverScope(self, f.name, scope))
+            inner = ReceiverScope(self, f.name, scope)
         }
+        into.contexts = f.contexts
+        if (f.contexts > 0) inner = ContextScope(f.params.take(f.contexts).map { p -> Local(p.name, p.type, false).also { it.owner = into; it.node = p.node } }, inner)
+        val contexts = (inner as? ContextScope)?.locals.orEmpty()
+        if (f.contexts > 0) contextual = true
+        if (inner !== params) inner = LocalScope(inner)
         return within(inner) {
             val list = ArrayList<Local>()
-            for (p in f.params) {
-                val l = Local(p.name, p.type, false)
+            for ((i, p) in f.params.withIndex()) {
+                val l = contexts.getOrNull(i) ?: Local(p.name, p.type, false)
                 l.owner = into
                 l.node = p.node
                 l.inlineable = f.isInline && !p.noinline && p.type.classType?.symbol is FunctionClass && !p.type.nullable
@@ -529,7 +535,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                     if (f.isOverride) decline("default in an override")
                     into.defaults[l] = full(ast.after(p.node, EQ), p.type).let { convertOrDecline(it, p.type) }
                 }
-                locals().variables[p.name] = l
+                if (i >= contexts.size || p.name != "_") locals().variables[p.name] = l
             }
             into.params = list
             val block = ast.child(n, BLOCK)
@@ -1064,7 +1070,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (!canSee(p, e.dispatch, p.setterVisibility)) decline("invisible setter")
         if (p.origin == Origin.JAVA && p.javaGetter != null && p.javaSetter == null) decline("value reassigned")
         if (k != null) flow = flow.forget(k)
-        return SetProp(p, e.dispatch, e.receiver, value, e.viaSuper)
+        return SetProp(p, e.dispatch, e.receiver, value, e.viaSuper).also { it.contexts = e.contexts }
     }
 
     /** The class whose constructor code is being resolved. Its properties can still be assigned. */
@@ -1231,7 +1237,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 val found = s.classifier(name)
                 val at = if (found == null) -1 else s.classifierLevel(name)
                 for ((i, level) in s.propertyLevels(name).withIndex()) {
-                    val own = level.filter { it.receiver == null }
+                    val own = level.filter { it.receiver == null && supplied(it, null) }
                     if (own.size > 1) decline("ambiguous property")
                     own.singleOrNull()?.let { return topProperty(it) }
                     if (i == at) return Qualifier(target(found!!), null)
@@ -1308,6 +1314,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val found = level.filter { it.receiver != null }.mapNotNull { p -> extensionRead(p, p.owner?.takeIf { it.isObject }?.plain(false), p.owner?.takeIf { it.isObject }?.let(::ObjectRef), receiver)?.let { p to it } }
         if (found.isEmpty()) return null
         if (found.size == 1) return found[0].second
+        if (found.any { (p, _) -> p.contexts > 0 }) decline("overload with context parameters")
         val best = found.filter { (p, _) -> found.all { (q, _) -> p === q || infer.check { infer.sub(p.receiver!!, Subst.of(q.typeParams, q.typeParams.map { InferVar(it).type })(q.receiver!!)) } } }
         return best.singleOrNull()?.second ?: decline("ambiguous property")
     }
@@ -1318,11 +1325,13 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val subst = Subst.of(p.typeParams, vars.map { it.type }).then(owner?.let { substOf(it) } ?: Subst.NONE)
         for ((i, q) in p.typeParams.withIndex()) for (b in q.bounds) if (b != Builtins.anyOrNull && !infer.sub(vars[i].type, subst(b))) { infer.rollback(m); return null }
         if (!infer.sub(infer.captured(receiver.type), subst(p.receiver!!))) { infer.rollback(m); return null }
+        val values = p.contextParams.map { contextValue(subst(it.type)) ?: run { infer.rollback(m); return null } }
         for (v in vars) if (v.fixed == null) infer.fix(v, infer.solve(v) ?: decline("not enough information to infer a type"))
         checkUse(p)
+        reached(p, dispatch, receiver)
         if (p.name == "isInitialized" && p.pack == "kotlin" && p.origin != Origin.SOURCE) return isInitialized(receiver)
         val t = infer.approximate(infer.zonk(subst(p.type)), true)
-        return GetProp(p, dispatch, receiver, t).also { it.declared = t }
+        return GetProp(p, dispatch, receiver, t).also { it.declared = t; it.contexts = values }
     }
 
     /** `::x.isInitialized` reads the field of a `lateinit` property in reach. */
@@ -1357,6 +1366,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             p.javaSetter = setter?.first
             p.isVar = setter != null
             p.jvmOwner = getter.first.jvmOwner
+            reached(getter.first, receiver, null)
             return GetProp(p, receiver, null, type).also { it.declared = type; it.owner = getter.second }
         }
         return null
@@ -1376,6 +1386,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     override fun readProperty(p: PropertySymbol, owner: ClassType?, dispatch: Expr?, receiver: Expr?): Expr {
         checkUse(p)
         existing(dispatch)
+        reached(p, dispatch, receiver)
         if (reach() > 0) copied(p)
         if (pending.isNotEmpty() && runsNow() && pending.any { it(p) }) decline("property used before it is initialized")
         if (p.owner == null && p.file === file && initializing >= 0 && constructing == null && p.hasField && p.node >= initializing && runsNow()) decline("property must be initialized")
@@ -1398,6 +1409,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val e = GetProp(p, dispatch, null, declared, dispatch is SuperRef)
         e.declared = declared
         e.owner = owner
+        if (p.contexts > 0) {
+            if (dispatch is SuperRef) decline("super property with context parameters")
+            e.contexts = p.contextParams.map { contextValue(if (owner == null) it.type else substOf(owner)(it.type)) ?: decline("no value for the context parameter of a property") }
+        }
         val c = constructing
         if (c != null && p.owner === c && dispatch is ThisRef && p.origin == Origin.SOURCE && p.hasField && p.param == null && !p.initialized() && !p.isLateinit &&
             frame === constructingFrame && !p.customGetter && p !in flow.assigned && p.node >= 0) { if (assigning) return e else decline("property must be initialized") }
@@ -1636,7 +1651,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val short = module.typeWithout(file, ast.last(n), scope)
         val declared = if (short == null) written(ast.last(n)) else null
         val safe = ast.kind(ast.first(ast.child(n, OPERATION_REFERENCE))) == AS_SAFE
-        casting = if (declared is ClassType) ClassType(declared.symbol, declared.args, declared.nullable, declared.ext) else declared?.let { it.with(!it.nullable).with(it.nullable) }
+        casting = if (declared is ClassType) ClassType(declared.symbol, declared.args, declared.nullable, declared.ext, contexts = declared.contexts) else declared?.let { it.with(!it.nullable).with(it.nullable) }
         val value = full(ast.first(n), if (ast.kind(ast.first(n)) == CALLABLE_REFERENCE_EXPRESSION) null else casting)
         casting = before
         val target = declared ?: completed(short!!, value).with(ast.has(ast.last(n), NULLABLE_TYPE))
@@ -1944,7 +1959,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val inner = GetLocal(l, refine(k, refine(l, l.type)))
         val vars = open.size
         val lambdas = postponed.size
-        val selected = selector(inner, ast.last(n), null, false)
+        val selected = selector(inner, ast.last(n), expected, false)
         complete(vars, lambdas)
         settle(selected)
         if (selected.line == 0) selected.line = lineOf(n)
@@ -2060,6 +2075,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         checkUse(fn)
         existing(a.candidate.dispatch)
         existing(a.candidate.receiver)
+        reached(fn, a.candidate.dispatch, a.candidate.receiver)
         if (reach() > 0) { copied(fn); fn.params.forEach { copied(it.type) } }
         if (fn.isConstructor && !a.candidate.viaSuper) {
             if (fn.owner!!.kind == ClassKind.ENUM) decline("enum constructor call")
@@ -2068,12 +2084,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         (a.candidate.dispatch as? GetLocal)?.local?.let { l -> if (l.inlineable && l.param?.crossinline == false && !inlineUpTo(l.owner as Frame)) decline("inline parameter used in a lambda that is not inlined") }
         onlyInput(fn, a)
+        if (types == null) { fn.result; if (fn.typeParams.any { it.named }) decline("not enough information to infer a type") }
         reified(fn, a, types)
         fn.owner?.let { if (fn.isConstructor && it.modality != Modality.FINAL && it.modality != Modality.OPEN && !a.candidate.viaSuper) decline("instance of an abstract class") }
         open.addAll(a.vars)
         val extra = if (a.candidate.invoke && a.candidate.receiver != null && fn.receiver == null) 1 else 0
         val values = arrayOfNulls<Expr>(fn.params.size)
-        if (extra == 1) values[0] = a.candidate.receiver
+        for ((i, e) in a.contexts.withIndex()) { existing(e); values[i] = e }
+        if (extra == 1) values[a.contexts.size] = a.candidate.receiver
         val varargs = HashMap<Int, ArrayList<CallArg>>()
         val written = ArrayList<Int>()
         for ((i, arg) in args.withIndex()) {
@@ -2112,7 +2130,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             values[slot] = ArrayOf(element, items.map { it.expr }, BooleanArray(items.size) { items[it].spread }, a.paramTypes[slot])
         }
         val inOrder = written.indices.all { it == 0 || written[it] > written[it - 1] }
-        val order = if (inOrder) null else written.toIntArray()
+        val order = if (inOrder) null else (a.contexts.indices + written).toIntArray()
         val result = a.result
         val typeArgs = if (types != null) types else a.vars.map { it.type as Type }
         val e: Expr = when {
@@ -2418,7 +2436,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun elvis(left: Int, right: Int, expected: Type?, dependent: Boolean): Expr {
         val out = ArrayList<Expr>()
-        val a = full(left, expected?.with(true))
+        val cast = casting
+        val wanted = expected?.with(true)
+        if (expected != null && expected === cast) casting = wanted
+        val a = full(left, wanted)
+        casting = cast
         val before = flow
         val l = Local("\$elvis", inferredType(a), false)
         l.owner = frame
@@ -2508,7 +2530,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     // ---- lambdas and references ----
 
-    override fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, result: Type?, inlined: Boolean, inPlace: Boolean, suspends: Boolean): LambdaExpr {
+    override fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, contexts: Int, result: Type?, inlined: Boolean, inPlace: Boolean, suspends: Boolean): LambdaExpr {
         if (ast.kind(n) == FUNCTION) decline("anonymous function argument")
         val literal = ast.child(n, FUNCTION_LITERAL)
         val f = Frame(frame, frame.owner, frame.name)
@@ -2533,7 +2555,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             var inner: Scope = scope
             val given = inputs?.toMutableList() ?: ArrayList()
             val params = ArrayList<Local>()
-            if (receiver && explicit.size != given.size) {
+            f.contexts = contexts
+            repeat(contexts) { i ->
+                val t = given.removeAt(0)
+                params.add(Local("\$context\$$i", t, false).also { it.owner = f })
+                types.add(t)
+            }
+            val implicit = params.toList()
+            if (receiver && (contexts > 0 || explicit.size != given.size)) {
                 val t = given.removeAt(0)
                 val self = Local("\$this\$lambda", t, false)
                 self.owner = f
@@ -2541,6 +2570,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 types.add(t)
                 inner = ReceiverScope(self, f.label, inner)
             }
+            if (implicit.isNotEmpty()) { inner = ContextScope(implicit, inner); contextual = true }
             within(LocalScope(inner)) {
                 if (explicit.isEmpty()) {
                     if (given.size == 1 && ast.child(literal, VALUE_PARAMETER_LIST) < 0 && ast.child(literal, ARROW) < 0) {
@@ -2586,7 +2616,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         flow = if (inPlace) (if (f.exactlyOnce) flow else before.withAssignments(Flow(before.facts, before.assigned, before.touched + flow.touched, implied = before.implied))).let { if (f.exactlyOnce && it.dead) Flow(before.facts, before.assigned, before.touched, before.dead, before.written + it.written) else it } else before
         val arity = types.size
         val symbol = library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + arity) ?: decline("large function type")
-        val type = ClassType(symbol, types.map { Arg(Variance.INV, it) } + Arg(Variance.INV, f.result!!), false, f.receiver != null)
+        val type = ClassType(symbol, types.map { Arg(Variance.INV, it) } + Arg(Variance.INV, f.result!!), false, f.receiver != null, contexts = contexts)
         f.end = ast.line(ast.end(n) - 1)
         return LambdaExpr(f, type).also { it.line = ast.line(ast.start(n)) }
     }
@@ -2713,6 +2743,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (fits.isEmpty()) continue
             val best = fits.entries.singleOrNull { a -> fits.all { b -> a.key === b.key || narrower(a, b) } }?.key ?: decline("ambiguous reference")
             checkUse(best.symbol)
+            reached(best.symbol, best.bound, best.bound.takeIf { best.symbol.receiver != null })
             val found = referenceTo(best, wanted, open)!!
             val own = file.localNames.of(n)
             when (val e = if (found is SamWrap) found.value else found) { is FunctionRef -> e.name = own; is PropertyRef -> e.name = own; else -> Unit }
@@ -2898,7 +2929,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun propertyReference(p: PropertySymbol, r: Named, subst: Subst, wanted: Type?): Expr? {
-        if (p.isStatic || p.javaGetter != null) decline("property reference form")
+        if (p.isStatic || p.javaGetter != null || p.contexts > 0) decline("property reference form")
         val inputs = listOfNotNull(r.self)
         val mutable = p.isVar && canSee(p, r.bound, p.setterVisibility)
         val id = "kotlin/reflect/K" + (if (mutable) "Mutable" else "") + "Property${inputs.size}"
@@ -2911,6 +2942,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun functionReference(f: FunctionSymbol, r: Named, subst: Subst, typeArgs: List<Type>, wanted: Type?): Expr? {
+        if (f.contexts > 0) decline("reference to a function with context parameters")
         if (f.intrinsic != null && f.origin != Origin.SOURCE && f.owner == null) decline("reference to an intrinsic")
         if (f.isConstructor && f.owner!!.modality.let { it == Modality.ABSTRACT || it == Modality.SEALED }) decline("instance of an abstract class")
         val self = listOfNotNull(r.self)

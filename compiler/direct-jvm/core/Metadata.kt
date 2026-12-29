@@ -65,6 +65,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
                 if (t.nullable) result.nullable = true
                 if (name != null) result.addAnnotation(parameterName(name))
                 if (t.ext) result.addAnnotation(ProtoBuf.Annotation.newBuilder().setId(strings.getQualifiedClassNameIndex("kotlin/ExtensionFunctionType", false)))
+                if (t.contexts > 0) result.addAnnotation(contextual(t.contexts))
                 if (expand && written != null) result.setAbbreviatedType(alias(written))
                 return result
             }
@@ -88,6 +89,11 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
             is InterType -> decline("intersection type in a signature")
             is VarType -> decline("type is not inferred")
         }
+    }
+
+    private fun contextual(count: Int): ProtoBuf.Annotation.Builder {
+        val value = ProtoBuf.Annotation.Argument.Value.newBuilder().setType(ProtoBuf.Annotation.Argument.Value.Type.INT).setIntValue(count.toLong())
+        return ProtoBuf.Annotation.newBuilder().setId(strings.getQualifiedClassNameIndex(CONTEXTUAL, false)).addArgument(ProtoBuf.Annotation.Argument.newBuilder().setNameId(id("count")).setValue(value))
     }
 
     /** An inner class takes its own arguments and leaves the rest to its outer classes. */
@@ -193,6 +199,8 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         return ClassMapperLite.mapClass(if (t.symbol is SourceClass && t.symbol.isLocal) return null else t.symbol.id.removePrefix("/"))
     }
 
+    private fun Level.contexts(params: List<Param>): List<ProtoBuf.ValueParameter.Builder> = params.map { p -> valueParam(p).also { if (p.name == "_") it.name = id("<unused var>") } }
+
     private fun Level.valueParam(p: Param, default: Boolean = p.default): ProtoBuf.ValueParameter.Builder {
         val result = ProtoBuf.ValueParameter.newBuilder()
         val flags = Flags.getValueParameterFlags(p.notes.isNotEmpty(), default, p.crossinline, p.noinline)
@@ -225,10 +233,12 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         result.setReturnType(local.type(f.result))
         for (p in f.typeParams) result.addTypeParameter(local.param(p))
         f.receiver?.let { result.setReceiverType(local.type(it, upper = false)) }
-        for (p in f.params) result.addValueParameter(local.valueParam(p, p.default && kind != ProtoBuf.MemberKind.DELEGATION))
+        for (p in f.params.take(f.contexts)) result.addContextReceiverType(local.type(p.type))
+        for (p in local.contexts(f.params.take(f.contexts))) result.addContextParameter(p)
+        for (p in f.params.drop(f.contexts)) result.addValueParameter(local.valueParam(p, p.default && kind != ProtoBuf.MemberKind.DELEGATION))
         val plain = buildString {
             append('(')
-            for (t in listOfNotNull(f.receiver) + f.params.map { it.type }) append(plainDesc(t) ?: "?")
+            for (t in placed(0, f.receiver, f.params.drop(f.contexts).map { it.type })) append(plainDesc(t) ?: "?")
             append(')').append(plainDesc(f.result) ?: "?")
         }
         if (name != f.name || plain != raw(desc)) result.setExtension(JvmProtoBuf.methodSignature, method(name.takeIf { it != f.name }, desc.takeIf { raw(it) != plain }))
@@ -290,6 +300,8 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         result.setReturnType(local.type(p.type))
         for (t in params) result.addTypeParameter(local.param(t))
         p.receiver?.let { result.setReceiverType(local.type(it, upper = false)) }
+        for (c in p.contextParams) result.addContextReceiverType(local.type(c.type))
+        for (c in local.contexts(p.contextParams)) result.addContextParameter(c)
         if (!isLocal) signature(p)?.let { result.setExtension(JvmProtoBuf.propertySignature, it) }
         for (n in notes) result.addAnnotation(annotation(n))
         if (p.jvmField) result.addBackingFieldAnnotation(annotation(jvmField))

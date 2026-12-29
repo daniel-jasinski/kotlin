@@ -1,0 +1,3 @@
+// K2: call to 'fun a(): Unit' defined in 'A' uses an implicit receiver shadowed by a context parameter. Make the receiver explicit using 'this'...
+class A { fun a() {} }
+fun u(b: A) { with(A()) { context(b) { a() } } }
