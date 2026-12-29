@@ -36,6 +36,7 @@ class DirectRun {
     var reachedFacade = false
     var admittedModules = 0
     var mutedForJvm = false
+    var otherShape = false
 
     companion object {
         private val runs = ThreadLocal.withInitial { DirectRun() }
@@ -62,6 +63,7 @@ class DirectJvmFacade(private val testServices: TestServices, private val share:
     override fun transform(module: TestModule, inputArtifact: ResultingArtifact.Source): BinaryArtifacts.Jvm {
         val run = DirectRun.current
         if (testServices.codegenSuppressionChecker.failuresInModuleAreIgnored(module)) run.mutedForJvm = true
+        if (wantsOtherShape(module)) run.otherShape = true
         val input = directInput(testServices, module)
         val output = DirectCompiler.compile(input)
         run.admittedModules++
@@ -82,7 +84,7 @@ class DirectJvmFacade(private val testServices: TestServices, private val share:
         return files.mapNotNull { file ->
             val text = testServices.sourceFileProvider.getContentOfSourceFile(file)
             val pack = packageDirective.find(text)?.groupValues?.get(1).orEmpty().replace("`", "")
-            val name = PackagePartClassUtils.getFilePartShortName(file.toLightTreeShortName())
+            val name = fileName.find(text)?.groupValues?.get(1) ?: PackagePartClassUtils.getFilePartShortName(file.toLightTreeShortName())
             val facade = if (pack.isEmpty()) name else "$pack.$name"
             if ("${facade.replace('.', '/')}.class" !in outputs) return@mapNotNull null
             SourceFileInfo(sourceFiles.getValue(file), JvmSimpleFileClassInfo(FqName(facade), false))
@@ -91,5 +93,6 @@ class DirectJvmFacade(private val testServices: TestServices, private val share:
 
     private companion object {
         val packageDirective = Regex("""(?m)^\s*package\s+([\w.`]+)""")
+        val fileName = Regex("""@file:(?:kotlin\.jvm\.)?JvmName\("([^"$]+)"\)""")
     }
 }

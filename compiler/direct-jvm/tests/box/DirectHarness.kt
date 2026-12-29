@@ -6,6 +6,7 @@ import java.util.concurrent.Executors
 import org.jetbrains.kotlin.cli.jvm.config.jvmClasspathRoots
 import org.jetbrains.kotlin.cli.jvm.config.jvmModularRoots
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.config.JvmDefaultMode
 import org.jetbrains.kotlin.config.LanguageFeature
 import org.jetbrains.kotlin.config.LanguageVersionSettingsImpl
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.ASSERTIONS_MODE
@@ -74,6 +75,15 @@ private fun isDefault(flags: String): Boolean = flags.split(' ', ',').filter { i
     val feature = LanguageFeature.fromString(flag.substring(1))
     feature != null && LanguageVersionSettingsImpl.DEFAULT.supportsFeature(feature) == (flag[0] == '+')
 }
+
+/**
+ * Whether the module asks for class files that differ a little from the ones
+ * the direct compiler writes. Most tests cannot tell, and still test the rest.
+ */
+internal fun wantsOtherShape(module: TestModule): Boolean =
+    module.directives[LanguageSettingsDirectives.JVM_DEFAULT_MODE].any { it != JvmDefaultMode.ENABLE } ||
+        LanguageSettingsDirectives.PARAMETERS_METADATA in module.directives ||
+        LanguageSettingsDirectives.NO_UNIFIED_NULL_CHECKS in module.directives
 
 /**
  * The direct compiler compiles the default language only, reads no Java
@@ -163,6 +173,8 @@ internal class TestList(private val file: File) {
 internal class RunnerArguments(args: Array<String>) {
     lateinit var list: TestList
         private set
+    var differs: Set<String> = emptySet()
+        private set
     var report: File? = null
         private set
     var update = false
@@ -180,6 +192,7 @@ internal class RunnerArguments(args: Array<String>) {
         while (rest.hasNext()) {
             when (val arg = rest.next()) {
                 "--list" -> list = TestList(File(rest.next()))
+                "--differs" -> differs = TestList(File(rest.next())).tests
                 "--report" -> report = File(rest.next())
                 "--update" -> update = true
                 "--consumer" -> consumer = true
@@ -189,7 +202,7 @@ internal class RunnerArguments(args: Array<String>) {
             }
         }
         require(::list.isInitialized && roots.isNotEmpty()) {
-            "Usage: --list <file> [--report <file>] [--update] [--consumer] [--only <substring>] [--workers <count>] <test data directory or file>..."
+            "Usage: --list <file> [--differs <file>] [--report <file>] [--update] [--consumer] [--only <substring>] [--workers <count>] <test data directory or file>..."
         }
     }
 }

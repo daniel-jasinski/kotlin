@@ -3,6 +3,7 @@ package org.jetbrains.kotlin.direct
 import org.jetbrains.org.objectweb.asm.ClassWriter
 import org.jetbrains.org.objectweb.asm.FieldVisitor
 import org.jetbrains.org.objectweb.asm.Label
+import org.jetbrains.org.objectweb.asm.MethodTooLargeException
 import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type as AsmType
@@ -37,6 +38,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     val homes = HashMap<FunctionSymbol, String>()
     val homeNames = HashMap<FunctionSymbol, String>()
 
+    fun gen(name: String): ClassGen = gens[name] ?: decline("class not yet written")
     fun classFile(name: String): ClassFile? = files.getOrPut(name) { module.library.path.read("$name.class")?.let { ClassFile(it) } }
     fun isInterface(name: String) = hierarchy.isInterface(name)
 
@@ -295,7 +297,8 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
         val gen = synthetic(beside, from, beside.name + "$" + sanitize(from.plainName), parent, listOf(iface) + if (e.suspends) listOf(SUSPEND_FUNCTION) else emptyList(), e.name,
             signature = if (sam == null) SignatureWriter().functionClass(parent, settled(e.type) as ClassType) else null)
         val holder = (e.holder ?: f.owner)?.let { holderName(it) } ?: f.jvmOwner
-        gen.referenceConstructor(parent, e.bound != null, if (sam == null) arity else -1, holder, if (f.isConstructor) "<init>" else f.name, f.binaryName() + if (f.isHiddenConstructor && f.origin == Origin.SOURCE) raw(f.desc()).replace(")", "$MARKER)") else raw(f.desc()), e.flags + if (f.owner == null) 1 else 0)
+        val shown = if (f.isConstructor) f else (e.holder?.let { fromDelegate(it, f) } ?: f) as FunctionSymbol
+        gen.referenceConstructor(parent, e.bound != null, if (sam == null) arity else -1, holder, if (f.isConstructor) "<init>" else f.name, shown.binaryName() + if (f.isHiddenConstructor && f.origin == Origin.SOURCE) raw(shown.desc()).replace(")", "$MARKER)") else raw(shown.desc()), e.flags + if (f.owner == null) 1 else 0)
         val inputs = e.inputs.map { descOf(it.type) }
         // K2 gives a method for value classes another name, which nothing but reflection on the class shows.
         val typed = sam == null && inputs.none { isMarked(it) } && !isMarked(descOf(e.call.type))
@@ -411,7 +414,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
         val parent = "kotlin/jvm/internal/" + (if (mutable) "Mutable" else "") + "PropertyReference${arity}Impl"
         val gen = synthetic(beside, from, beside.name + "$" + sanitize(from.plainName), parent, emptyList(), e.name)
         val holder = (e.holder ?: p.owner)?.let { holderName(it) } ?: p.jvmOwner
-        gen.referenceConstructor(parent, e.bound != null, -1, holder, p.name, signature(p), if (p.owner == null) 1 else 0)
+        gen.referenceConstructor(parent, e.bound != null, -1, holder, p.name, signature((e.holder?.let { fromDelegate(it, p) } ?: p) as PropertySymbol), if (p.owner == null) 1 else 0)
         // The class of a value is asked of the object that the reference gets, even for a primitive.
         fun held(t: Type) = if (p.jvmOwner == "kotlin/jvm/JvmClassMappingKt" && p.name == "javaClass") settled(t).with(true) else t
         fun self(g: MethodGen): Expr? = when {
@@ -442,6 +445,9 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     }
 }
 
+/** Stands in the class initializer for the code that makes the array of delegated properties. */
+private const val PROPERTIES = "$\$properties"
+
 /** An instruction that another class runs for the one that needs it, in a method with the descriptor [full]. */
 internal data class Access(val opcode: Int, val holder: String, val name: String, val desc: String, val full: String, val itf: Boolean = false, val suffix: String = "")
 
@@ -459,6 +465,9 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
 
     /** Whether the code uses a reified parameter of the inline function around it. */
     var reifies = false
+
+    /** The code of the class initializer, which waits for the array of delegated properties. */
+    private var initializer: MethodNode? = null
 
     /** Methods of which another module can get a copy. Until all classes are known they stay out of the class file. */
     private val copied = ArrayList<MethodNode>()
@@ -489,7 +498,12 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
     private var delegates = false
     private var serial = 0
     val isFacade: Boolean get() = symbol == null && name == file.facade
-    fun localDelegates(): List<PropertySymbol> = delegated.keys.filter { it.node < 0 }
+
+    /** The delegated variables that the metadata of this class declares, those in classes of lambdas included. */
+    val localDelegates = LinkedHashSet<PropertySymbol>()
+
+    /** The class that tells reflection about the code in this one. */
+    private val declaring: ClassGen get() = if (symbol != null || isFacade) this else module.gen(within?.jvmName ?: file.facade)
 
     /** Set for a copy of a library class, which has its own metadata. */
     var copy = false
@@ -498,7 +512,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         for (m in module.nests[name].orEmpty()) cw.visitNestMember(m)
         if (!copy) MetadataWriter(module, this).write()
         cw.visitEnd()
-        return cw.toByteArray()
+        return try { cw.toByteArray() } catch (_: MethodTooLargeException) { decline("method too large") }
     }
 
     private fun declareField(access: Int, name: String, desc: String, signature: String?, value: Any?): FieldVisitor {
@@ -507,11 +521,13 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
     }
 
     /** Writes a method and returns its code if [inline] or the whole class can be copied into another module. */
-    fun method(access: Int, name: String, desc: String, self: ClassSymbol?, extra: Int = 0, header: Header? = null, inline: Boolean = false, split: Splitting? = null, code: ((MethodGen) -> Unit)?): MethodNode? {
+    fun method(access: Int, name: String, desc: String, self: ClassSymbol?, extra: Int = 0, header: Header? = null, inline: Boolean = false, split: Splitting? = null, late: Boolean = false, code: ((MethodGen) -> Unit)?): MethodNode? {
         if (!signatures.add(name + raw(desc))) decline("conflicting JVM signatures")
         declared[name + raw(desc)] = access
         val flags = access or (header?.access ?: 0)
-        val copy = if (code != null && (inline || travels)) MethodNode(Opcodes.API_VERSION, flags, name, raw(desc), header?.signature, header?.throws).also { copied.add(it) } else null
+        val copy = if (code != null && (inline || travels || late)) MethodNode(Opcodes.API_VERSION, flags, name, raw(desc), header?.signature, header?.throws) else null
+        if (late) initializer = copy
+        if (copy != null && (inline || travels)) copied.add(copy)
         var mv: MethodVisitor = copy ?: cw.visitMethod(flags, name, raw(desc), header?.signature, header?.throws)
         var inMonitor = false
         if (split != null) mv = Coroutines.split(mv, flags, name, raw(desc), header?.signature, this, split) { inMonitor = true }
@@ -535,7 +551,16 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
      * the nest, so it reaches private members through public static methods.
      */
     fun openUp() {
-        if (delegates) delegatedMethod()
+        initializer?.let { m ->
+            if (delegates) {
+                val array = MethodNode(Opcodes.API_VERSION)
+                delegatedArray(MethodGen(this, Code(array), Env(null, null, Subst.NONE), 0, "()V", "<clinit>"))
+                val place = m.instructions.first { it is MethodInsnNode && it.name == PROPERTIES }
+                m.instructions.insert(place, array.instructions)
+                m.instructions.remove(place)
+            }
+            if (m !in copied) m.accept(cw)
+        }
         for (m in copied) {
             for (insn in m.instructions.toArray()) when (insn) {
                 is FieldInsnNode -> {
@@ -677,9 +702,11 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         override val memberNames: Set<String> get() = emptySet()
     }
 
-    fun clinit(code: (MethodGen) -> Unit) = method(STATIC, "<clinit>", "()V", null) { g ->
-        code(g)
-        g.ret(NONE)
+    fun clinit(code: (MethodGen) -> Unit) {
+        method(STATIC, "<clinit>", "()V", null, late = true) { g ->
+            code(g)
+            g.ret(NONE)
+        }
     }
 
     private fun access(v: Visibility): Int = when (v) {
@@ -927,6 +954,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             val descs = paramDescs(desc)
             bind(g, frame, first, descs)
             g.continuation = first + descs.sumOf { sizeOf(it) } - 1
+            g.env.only = f.typeParams.singleOrNull()?.let { it to it.type }
             if (captures) g.nameState(splitting.state().name, instance!!)
             run(g, frame, f.unboxedResult() ?: OBJECT)
         }
@@ -938,6 +966,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             val descs = paramDescs(desc)
             bind(g, frame, first, descs)
             g.continuation = first + descs.sumOf { sizeOf(it) } - 1
+            g.env.only = f.typeParams.singleOrNull()?.let { it to it.type }
             run(g, frame, f.unboxedResult() ?: OBJECT)
         }
         if (!open) {
@@ -1236,6 +1265,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         val lambda = symbol == null && !isFacade
         if (!lambda && (symbol ?: file) !in module.closures.delegated) decline("delegate in an expanded function")
         val index = delegated.getOrPut(p) { delegated.size }
+        if (p.node < 0) declaring.localDelegates.add(p)
         g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, "$\$delegatedProperties", "[Lkotlin/reflect/KProperty;")
         g.int(index)
         g.op(Opcodes.AALOAD)
@@ -1245,17 +1275,18 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
     fun delegatedInit(g: MethodGen) {
         delegates = true
         declareField(STATIC or FINAL or SYNTHETIC or if (isInterface) PUBLIC else 0, "$\$delegatedProperties", "[Lkotlin/reflect/KProperty;", null, null).visitEnd()
-        g.static(name, "$\$properties", "()[Lkotlin/reflect/KProperty;", isInterface)
+        // Which properties need an element is known when the whole class is. See [openUp].
+        g.static(name, PROPERTIES, "()[Lkotlin/reflect/KProperty;", isInterface)
         g.mv.visitFieldInsn(Opcodes.PUTSTATIC, name, "$\$delegatedProperties", "[Lkotlin/reflect/KProperty;")
     }
 
     /** The initializer of a class that needs one only for its delegated properties. */
     fun delegatedClinit() { if (delegated.isNotEmpty()) clinit { delegatedInit(it) } }
 
-    private fun delegatedMethod() = method(Opcodes.ACC_PRIVATE or STATIC or SYNTHETIC, "$\$properties", "()[Lkotlin/reflect/KProperty;", null) { g ->
+    private fun delegatedArray(g: MethodGen) {
         g.int(delegated.size)
         g.type(Opcodes.ANEWARRAY, "kotlin/reflect/KProperty")
-        var locals = 0
+        val home = declaring
         for ((p, i) in delegated) {
             val local = p.node < 0
             val arity = if (local || p.owner == null) 0 else 1
@@ -1265,15 +1296,14 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             g.int(i)
             g.type(Opcodes.NEW, "kotlin/jvm/internal/${base}Impl")
             g.op(Opcodes.DUP)
-            g.mv.visitLdcInsn(AsmType.getObjectType(p.owner?.jvmName ?: name))
+            g.mv.visitLdcInsn(AsmType.getObjectType(if (local) home.name else p.owner?.jvmName ?: name))
             g.mv.visitLdcInsn(p.name)
-            g.mv.visitLdcInsn(if (local) "<v#${locals++}>" else module.signature(p))
-            g.int(if (p.owner == null && (!local || symbol == null)) 1 else 0)
+            g.mv.visitLdcInsn(if (local) "<v#${home.localDelegates.indexOf(p)}>" else module.signature(p))
+            g.int(if (p.owner == null && home.isFacade) 1 else 0)
             g.special("kotlin/jvm/internal/${base}Impl", "<init>", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V")
             g.static("kotlin/jvm/internal/Reflection", (if (mutable) "mutableProperty" else "property") + arity, "(Lkotlin/jvm/internal/$base;)Lkotlin/reflect/K${if (mutable) "Mutable" else ""}Property$arity;")
             g.op(Opcodes.AASTORE)
         }
-        g.ret(OBJECT)
     }
 
     fun referenceConstructor(parent: String, bound: Boolean, arity: Int, holder: String, member: String, signature: String, flags: Int) {
@@ -1663,14 +1693,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             else { g.mv.visitLdcInsn(e.name); g.int(i); g.special(owner, "<init>", "(Ljava/lang/String;I)V") }
             g.mv.visitFieldInsn(Opcodes.PUTSTATIC, name, e.name, "L$name;")
         }
-        g.int(c.entries.size)
-        g.type(Opcodes.ANEWARRAY, name)
-        for ((i, e) in c.entries.withIndex()) {
-            g.op(Opcodes.DUP)
-            g.int(i)
-            g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, e.name, "L$name;")
-            g.op(Opcodes.AASTORE)
-        }
+        g.static(name, "\$values", "()[L$name;")
         g.mv.visitFieldInsn(Opcodes.PUTSTATIC, name, "\$VALUES", "[L$name;")
         g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, "\$VALUES", "[L$name;")
         g.static("kotlin/enums/EnumEntriesKt", "enumEntries", "([Ljava/lang/Enum;)Lkotlin/enums/EnumEntries;")
@@ -1681,6 +1704,17 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         if (c.entries.any { it.name == "entries" }) decline("enum entry named entries")
         declareField(Opcodes.ACC_PRIVATE or STATIC or FINAL or SYNTHETIC, "\$VALUES", "[L$name;", null, null).visitEnd()
         declareField(Opcodes.ACC_PRIVATE or STATIC or FINAL or SYNTHETIC, "\$ENTRIES", "Lkotlin/enums/EnumEntries;", null, null).visitEnd()
+        method(Opcodes.ACC_PRIVATE or STATIC or FINAL or SYNTHETIC, "\$values", "()[L$name;", null) { g ->
+            g.int(c.entries.size)
+            g.type(Opcodes.ANEWARRAY, name)
+            for ((i, e) in c.entries.withIndex()) {
+                g.op(Opcodes.DUP)
+                g.int(i)
+                g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, e.name, "L$name;")
+                g.op(Opcodes.AASTORE)
+            }
+            g.ret(OBJECT)
+        }
         method(PUBLIC or STATIC, "values", "()[L$name;", null) { g ->
             g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, "\$VALUES", "[L$name;")
             g.virtual("java/lang/Object", "clone", "()$OBJECT")

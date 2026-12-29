@@ -65,13 +65,13 @@ private class OnlyWithLibrary(testServices: TestServices) : MetaTestConfigurator
 /**
  * A box test with the direct compiler in place of K2, at least for the
  * modules in its [share]. The stock [JvmBoxRunner] verifies the class files
- * and calls `box()`. With less than every module, a test of several files is
- * split as upstream does it: the file with `box()` becomes a second module.
+ * and calls `box()`. With [split], a test of several files becomes one of two
+ * modules as upstream does it: the file with `box()` is the second module.
  *
  * `FULL_JDK` is a default because the direct compiler always compiles against
  * the running JDK. The upstream box tests default to a mock JDK instead.
  */
-class DirectJvmBoxTest(private val share: Share) : AbstractKotlinCompilerJvmTest() {
+class DirectJvmBoxTest(private val share: Share, private val split: Boolean) : AbstractKotlinCompilerJvmTest() {
     override fun createKotlinStandardLibrariesPathProvider(): KotlinStandardLibrariesPathProvider = DirectStandardLibraries
 
     @OptIn(TestInfrastructureInternals::class)
@@ -91,8 +91,10 @@ class DirectJvmBoxTest(private val share: Share) : AbstractKotlinCompilerJvmTest
         useAdditionalSourceProviders(::CoroutineHelpersSourceFilesProvider)
         facadeStep { DirectJvmFacade(it, share) }
         if (share != Share.ALL) {
-            useModuleStructureTransformers(::SplittingModuleTransformerForBoxTests)
-            useMetaTestConfigurators(::OnlyWithLibrary)
+            if (split) {
+                useModuleStructureTransformers(::SplittingModuleTransformerForBoxTests)
+                useMetaTestConfigurators(::OnlyWithLibrary)
+            }
             facadeStep { RemainingModules(it, share) }
             firHandlersStep { useHandlers(::NoFirCompilationErrorsHandler) }
             facadeStep(::Fir2IrCliJvmFacade)
@@ -104,7 +106,7 @@ class DirectJvmBoxTest(private val share: Share) : AbstractKotlinCompilerJvmTest
     }
 }
 
-private enum class Outcome { PASS, FAIL, DECLINED, SKIPPED }
+private enum class Outcome { PASS, FAIL, DIFFERS, DECLINED, SKIPPED }
 
 private class Result(val outcome: Outcome, val detail: String = "")
 
@@ -114,9 +116,9 @@ private class Result(val outcome: Outcome, val detail: String = "")
  * facade to have compiled a module of a test that is not muted for JVM. A
  * failure before the facade ran cannot be the compiler's and is a skip.
  */
-private fun run(path: String, share: Share): Result {
+private fun run(path: String, share: Share, split: Boolean): Result {
     val run = DirectRun.start()
-    val test = DirectJvmBoxTest(share)
+    val test = DirectJvmBoxTest(share, split)
     test.initTestInfo(testInfo("DirectJvmBoxTest", path))
     val failure = try {
         test.runTest(path)
@@ -132,6 +134,7 @@ private fun run(path: String, share: Share): Result {
         problems.any { it is TestAbortedException } -> Result(Outcome.SKIPPED, "not a JVM test")
         // The test data can be newer than the framework, which then rejects a directive it does not know.
         failure != null && !run.reachedFacade -> Result(Outcome.SKIPPED, "framework: ${failure.summary()}")
+        failure != null && run.otherShape -> Result(Outcome.DECLINED, "setup: code generation flags")
         failure != null -> Result(Outcome.FAIL, failure.summary())
         run.admittedModules == 0 && share != Share.NONE -> Result(Outcome.SKIPPED, "no module reached the compiler")
         else -> Result(Outcome.PASS)
@@ -142,17 +145,21 @@ private fun run(path: String, share: Share): Result {
  * Runs every test under the given paths and checks the result against the
  * list of passing tests: a failure, a listed test that no longer passes and
  * an unlisted test that passes all fail the run. `--update` adds the unlisted
- * passing tests and never removes a line.
+ * passing tests and never removes a line. A test in the list of known
+ * differences has to fail, and does not count as a failure.
  *
  * With `--consumer` K2 compiles the modules that use others. A test that
- * then fails is run once more by K2 alone, and skipped if it fails again.
+ * fails is run once more by K2 alone, and skipped if it fails again: some
+ * need libraries of this checkout, and the runner has the released ones.
  */
 fun main(args: Array<String>) {
     val arguments = RunnerArguments(args)
+    val differs = arguments.differs
     val results = runTests(testFiles(arguments.roots, arguments.only), arguments.workers) { path ->
         val share = if (arguments.consumer) Share.LIBRARIES else Share.ALL
-        val result = run(path, share)
-        if (share == Share.LIBRARIES && result.outcome == Outcome.FAIL && run(path, Share.NONE).outcome != Outcome.PASS) Result(Outcome.SKIPPED, "fails with K2 alone")
+        val result = run(path, share, arguments.consumer)
+        if (result.outcome == Outcome.FAIL && run(path, Share.NONE, arguments.consumer).outcome != Outcome.PASS) Result(Outcome.SKIPPED, "fails with K2 alone")
+        else if (result.outcome == Outcome.FAIL && path in differs) Result(Outcome.DIFFERS, result.detail)
         else result
     }
     for ((path, result) in results) {
@@ -171,12 +178,14 @@ fun main(args: Array<String>) {
     // A listed test outside this run's selection is not judged.
     val lost = listed.filter { it in results && it !in passed }
     val unlisted = passed - listed
+    val settled = passed.filter { it in differs }
     if (arguments.update && unlisted.isNotEmpty()) {
         arguments.list.write(listed + unlisted)
         println("Added ${unlisted.size} tests to the list")
     }
     for (path in failed) println("FAILED $path: ${results.getValue(path).detail}")
     for (path in lost) println("LOST $path: ${results.getValue(path).outcome} ${results.getValue(path).detail}".trim())
+    for (path in settled) println("SAME $path passes but is in the list of known differences")
     if (!arguments.update) for (path in unlisted) println("UNLISTED $path passes. Run with --update to record it.")
-    exitProcess(if (failed.isEmpty() && lost.isEmpty() && (arguments.update || unlisted.isEmpty())) 0 else 1)
+    exitProcess(if (failed.isEmpty() && lost.isEmpty() && settled.isEmpty() && (arguments.update || unlisted.isEmpty())) 0 else 1)
 }

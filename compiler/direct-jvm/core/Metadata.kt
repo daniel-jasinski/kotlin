@@ -258,10 +258,10 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
     private fun Level.property(p: PropertySymbol): ProtoBuf.Property.Builder {
         val result = ProtoBuf.Property.newBuilder()
         // Nothing around a delegated variable declares the type parameters for it.
-        val params = p.typeParams + if (p in gen.localDelegates()) mentioned(settled(p.type)).distinct() else emptyList()
+        val params = p.typeParams + if (p in gen.localDelegates) mentioned(settled(p.type)).distinct() else emptyList()
         val local = inner(params)
         val notes = notes(p)
-        val localDelegate = p in gen.localDelegates()
+        val localDelegate = p in gen.localDelegates
         val shown = visibility(if (localDelegate) Visibility.LOCAL else p.visibility)
         val modality = modality(p.modality)
         fun accessor(custom: Boolean, v: Visibility, own: List<Note>) = Flags.getAccessorFlags(own.isNotEmpty(), visibility(v), modality, custom || v != p.visibility, false, false)
@@ -400,7 +400,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         if (c.modality == Modality.SEALED) for (s in c.sealedInheritors.orEmpty()) result.addSealedSubclassFqName(classId(s))
         c.companion?.let { result.companionObjectName = id(it.name) }
         if (emitter.module.name != JvmProtoBufUtil.DEFAULT_MODULE_NAME) result.setExtension(JvmProtoBuf.classModuleName, id(emitter.module.name))
-        for (p in gen.localDelegates()) result.addExtension(JvmProtoBuf.classLocalVariable, level.property(p).build())
+        for (p in gen.localDelegates) result.addExtension(JvmProtoBuf.classLocalVariable, level.property(p).build())
         if (c.value) {
             result.inlineClassUnderlyingPropertyName = id(c.underlyingName!!)
             if (c.properties(c.underlyingName!!).first { it.param != null }.visibility.let { it != Visibility.PUBLIC }) result.setInlineClassUnderlyingType(level.type(c.underlying!!))
@@ -422,7 +422,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
             is AliasSymbol -> result.addTypeAlias(level.aliasProto(m))
         }
         if (emitter.module.name != JvmProtoBufUtil.DEFAULT_MODULE_NAME) result.setExtension(JvmProtoBuf.packageModuleName, id(emitter.module.name))
-        for (p in gen.localDelegates()) result.addExtension(JvmProtoBuf.packageLocalVariable, level.property(p).build())
+        for (p in gen.localDelegates) result.addExtension(JvmProtoBuf.packageLocalVariable, level.property(p).build())
         requirements.serialize()?.let { result.versionRequirementTable = it }
         return result.build()
     }

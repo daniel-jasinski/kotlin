@@ -45,10 +45,17 @@ internal class Env(val parent: Env?, val self: Self?, val types: Subst) {
     /** Whether K2 would not know the elements of some array in [types]. See [hidesElements]. */
     var vague = false
         get() = field || parent?.vague == true
+
+    /** What the only type parameter of the function at hand stands for. K2 follows no other one to find out that an inlined suspension point gives `Unit`. */
+    var only: Pair<TypeParam, Type?>? = null
+        get() = field ?: parent?.only
     fun slot(l: Local): Slot? = slots[l] ?: parent?.slot(l)
     fun lambda(l: Local): InlineLambda? = lambdas[l] ?: if (l in slots) null else parent?.lambda(l)
     fun target(f: Frame): Target? = targets[f] ?: parent?.target(f)
 }
+
+/** Stands for the type parameters of a function that has none or several. */
+private val NO_PARAMETER: Pair<TypeParam, Type?> = TypeParam("", Variance.INV) to null
 
 /** One value that waits on the operand stack, or in a local while a `try` has the stack to itself. */
 private class Held(val desc: String, val slot: Int = -1)
@@ -829,7 +836,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val plan = out.plans.plan(e)
         if (plan != null) return if (plan.code != null) expandLibrary(e, plan) else expandSource(e, plan)
         if (f.inlineOnly) decline("inline function outside a call")
-        return invoke(f, e.dispatch, e.receiver, e.args, e.order, e.viaSuper, e.paramTypes, e.receiverType)
+        return invoke(f, e.dispatch, e.receiver, e.args, e.order, e.viaSuper, e.paramTypes, e.receiverType, e.type)
     }
 
     /** Calls a method with a descriptor of the types at hand. [result] is what the call is cast to, if the method returns any object. */
@@ -863,16 +870,30 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
      * Writes a call where the coroutine can be suspended. The operand stack is
      * empty around it, because nothing of it would be there when it goes on.
      */
-    private inline fun suspends(unit: Boolean, prepare: () -> Unit, call: () -> Unit): String {
+    private inline fun suspends(result: Type, prepare: () -> Unit, call: () -> Unit): String {
         if (continuation < 0 || handsOver) decline("suspend call outside a coroutine")
         isolated(OBJECT) {
             prepare()
             mark(0)
-            if (unit) mark(11)
+            val known = told(result)
+            if (known != null) mark(if (isUnit(known)) 11 else 12)
             call()
             mark(1)
         }
-        return OBJECT
+        return finished(result)
+    }
+
+    /** `Unit`, or a type parameter that the caller of this inline function may use for `Unit`. */
+    private fun told(t: Type): Type? {
+        val s = settled(t)
+        return if (isUnit(s)) s else (s as? ParamType)?.let { p -> env.only?.takeIf { it.first === p.param } }?.second
+    }
+
+    /** What is on the stack after a suspension point. The coroutine can go on with any value where the source sees `Unit`. */
+    private fun finished(result: Type): String {
+        if (!isUnit(settled(result))) return OBJECT
+        op(Opcodes.POP)
+        return NONE
     }
 
     /** Boxes what a suspend function gave its own continuation, unless it is suspended again. */
@@ -931,7 +952,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val lambda = (block as? LambdaExpr)?.let { InlineLambda(it, env) } ?: (block as? GetLocal)?.let { env.lambda(it.local) }
         val function = "kotlin/jvm/functions/Function1"
         var slot = -1
-        return suspends(isUnit(kotlin(e.type)), { if (lambda == null) { gen(block, "L$function;"); slot = alloc(OBJECT); store(OBJECT, slot) } }) {
+        return suspends(e.type, { if (lambda == null) { gen(block, "L$function;"); slot = alloc(OBJECT); store(OBJECT, slot) } }) {
             if (lambda == null) load(OBJECT, slot)
             load(OBJECT, continuation)
             if (lambda != null) coerce(expandInline(lambda, listOf(CONTINUATION)), OBJECT) else iface(function, "invoke", "($OBJECT)$OBJECT")
@@ -1037,7 +1058,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     }
 
     private fun invoke(
-        f: FunctionSymbol, dispatch: Expr?, receiver: Expr?, args: Array<Expr?>, order: IntArray?, viaSuper: Boolean, types: List<Type>, receiverType: Type?,
+        f: FunctionSymbol, dispatch: Expr?, receiver: Expr?, args: Array<Expr?>, order: IntArray?, viaSuper: Boolean, types: List<Type>, receiverType: Type?, result: Type = f.result,
     ): String {
         if (!f.isSuspend) return invoke(f, dispatch, receiver, args, order, viaSuper, types, receiverType) { it() }
         if (continuation < 0) decline("suspend call outside a coroutine")
@@ -1052,13 +1073,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 // The caller of the inline function has to replace the call, and marks it if it does not.
                 val replaced = inline && f.owner is FunctionClass && (dispatch!!.real as? GetLocal)?.local?.inlineable == true
                 if (!replaced) mark(0)
-                if (!replaced && isUnit(settled(f.result))) mark(11)
+                if (!replaced && isUnit(settled(result))) mark(11)
                 call()
                 if (!replaced) mark(1)
                 if (unboxed != null) unboxResumed(unboxed)
             }
         }
-        if (unboxed == null) return OBJECT
+        if (unboxed == null) return finished(result)
         cast(OBJECT, raw(unboxed))
         return unboxed
     }
@@ -2205,6 +2226,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val reified = f.typeParams.indices.filter { f.typeParams[it].reified }
         val types = Subst.of(reified.map { f.typeParams[it] }, reified.map { kotlin(e.typeArgs[it]) })
         val inner = Env(null, self, types)
+        inner.only = f.typeParams.singleOrNull()?.let { it to told(e.typeArgs[0]) } ?: NO_PARAMETER
         inner.vague = env.vague || reified.any { hidesElements(e.typeArgs[it]) }
         fun place(l: Local, a: Expr, t: Type) {
             val d = descOf(l.type, types)
@@ -2341,14 +2363,14 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         fun label(n: LabelNode) = labels.getOrPut(n) { Mark() }
         for (t in node.tryCatchBlocks) mv.visitTryCatchBlock(label(t.start), label(t.end), label(t.handler), t.type)
         val end = Mark()
-        val slot = if (result == NONE) -1 else alloc(result)
+        val count = node.instructions.size()
+        val last = (count - 1 downTo 0).first { node.instructions[it].opcode >= 0 && code.frames[it] != null }
         val outer = held.size
         // The last parameter of a suspend function. Its code runs in the coroutine at hand.
         val own = if (suspends) code.slots.last() else -1
         var pending: Type? = null
         var kind = -1
         var skip = 0
-        val count = node.instructions.size()
         for (i in 0 until count) {
             val insn = node.instructions[i]
             if (insn is LabelNode) { mv.visitLabel(label(insn)); continue }
@@ -2373,9 +2395,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 is IincInsnNode -> mv.visitIincInsn(base + insn.`var`, insn.incr)
                 is InsnNode -> when (insn.opcode) {
                     in Opcodes.IRETURN..Opcodes.RETURN -> {
-                        if (result != NONE) store(result, slot)
                         for (k in 0 until frame.stackSize - (if (result == NONE) 0 else 1)) if (!gone(frame.getStack(k))) decline("inline body returns with a loaded stack")
-                        mv.visitJumpInsn(Opcodes.GOTO, end)
+                        if (i != last) mv.visitJumpInsn(Opcodes.GOTO, end)
                     }
                     Opcodes.POP -> if (!gone(top(0))) op(Opcodes.POP)
                     else -> op(insn.opcode)
@@ -2447,7 +2468,6 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         if (pending != null) decline("reified marker")
         mv.visitLabel(end)
-        if (result != NONE) load(result, slot)
     }
 
     private fun stackDesc(t: AsmType): String = if (t.sort == AsmType.OBJECT || t.sort == AsmType.ARRAY) OBJECT else t.descriptor

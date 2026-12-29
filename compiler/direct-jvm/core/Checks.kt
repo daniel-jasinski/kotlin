@@ -413,7 +413,11 @@ class Checks(private val module: Module) {
         }
         for (o in others) {
             if (s.owner!!.ancestry.containsKey(o.symbol.owner!!)) continue
-            if (o.symbol.owner!!.ancestry.containsKey(s.owner!!)) decline("inherited member hidden by another")
+            if (o.symbol.owner!!.ancestry.containsKey(s.owner!!)) {
+                // The type arguments of `HashMap<String, Int>` make its `merge` one with that of the interface.
+                if (s.origin == Origin.BUILTIN && o.symbol.origin == Origin.JAVA) continue
+                decline("inherited member hidden by another")
+            }
             if (o.symbol.modality != Modality.ABSTRACT) decline("several inherited implementations")
             if (s.modality != Modality.ABSTRACT && s.owner!!.isInterface) decline("several inherited implementations")
             result(s, substOf(m.owner), o.symbol, substOf(o.owner))
@@ -468,7 +472,8 @@ class Checks(private val module: Module) {
     }
 
     private fun propertyOverrides(c: SourceClass, p: PropertySymbol) {
-        val above = overridden(c, p)
+        // A field of Java, such as `size` in `HashMap`, is not a property that one of Kotlin could override.
+        val above = overridden(c, p).filter { it.symbol.origin != Origin.JAVA || (it.symbol as PropertySymbol).getter != null }
         common(c, p, above)
         for (m in above) if (m.symbol.origin == Origin.JAVA) decline("override of a Java property")
         // A property and a function of a Java supertype can share an accessor.

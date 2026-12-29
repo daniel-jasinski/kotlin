@@ -1,0 +1,18 @@
+# Upstream box tests that look at class files and can tell the direct compiler from K2.
+# None of them shows a program that runs differently otherwise. The README says why each
+# group differs. box.sh fails when a test that is not here fails, or one that is passes.
+
+# Private members are reached through nests and not through `access$` methods.
+compiler/testData/codegen/boxJvm/privateConstructors/synthetic.kt
+compiler/testData/codegen/boxJvm/syntheticAccessors/syntheticAccessorNames.kt
+
+# Variables that nothing reads any more are not kept over a suspension.
+compiler/testData/codegen/boxJvm/coroutines/varSpilling/cleanup/if.kt
+compiler/testData/codegen/boxJvm/coroutines/varSpilling/cleanup/twoRefs.kt
+compiler/testData/codegen/boxJvm/coroutines/varSpilling/cleanup/when.kt
+
+# Classes in the code of an inline function are used where they are and not made again for each call.
+compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/copySamOnInline.kt
+compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/copySamOnInline2.kt
+compiler/testData/codegen/boxJvm/coroutines/tailCallOptimizations/unit/override4.kt
+compiler/testData/codegen/boxJvm/when/kt47475.kt

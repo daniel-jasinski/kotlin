@@ -117,6 +117,13 @@ private fun giveBack(g: MethodGen, from: String, to: String) {
 
 // ---- members from delegates ----
 
+/** What a class has for a member of an interface that it, or a superclass, implements `by` a value. */
+internal fun fromDelegate(c: ClassSymbol, s: CallableSymbol): CallableSymbol? {
+    if (s.owner?.isInterface != true || s.modality != Modality.ABSTRACT && s.origin != Origin.SOURCE && s.origin != Origin.KOTLIN) return null
+    val k = generateSequence(c) { superclass(it) }.firstOrNull { k -> k is SourceClass && k.delegates.any { (t, _) -> t.symbol.ancestry.containsKey(s.owner!!) } } as SourceClass? ?: return null
+    return copyInto(k, s, k.ancestry.getValue(s.owner!!))
+}
+
 /** Forwards the members of interfaces implemented `by` a value, except those the class declares itself. */
 internal fun ClassGen.delegated(c: SourceClass) {
     for ((type, field) in c.delegates) {

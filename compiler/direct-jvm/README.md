@@ -59,7 +59,13 @@ class is written, so read it through `settled`.
 Class files have the declarations, metadata and generic signatures of K2,
 but not its exact bytes. The known differences are:
 
-* A coroutine has no names of variables for a debugger.
+* A coroutine has no names of variables for a debugger, and does not keep
+  variables over a suspension that nothing reads any more.
+* The classes of a file form a nest, so that nothing needs the `access$`
+  methods with which K2 reaches private members.
+* A class in the code of an inline function is used where it is. K2 makes
+  another one for each call.
+* The methods of lambdas have other numbers in their names.
 * There is no SMAP, so a debugger sees inlined code at its call site.
 * `InnerClasses` leaves out classes that the code only refers to.
 * `val x by ::y` and `val x by SomeObject` keep a delegate field, where K2
@@ -156,16 +162,20 @@ bash box.sh compiler/testData/codegen/box/enum --only inPackage
 ```
 
 Arguments are test data paths relative to the checkout, followed by
-runner options. Without a path the script runs `compiler/testData/codegen/box`
-and `testData/box`, which has tests for defects that no upstream test finds.
-Each test ends in one of four states.
+runner options. Without a path the script runs `box`, `boxJvm`,
+`boxModernJdk` and `boxSpec` in `compiler/testData/codegen`, and
+`testData/box`, which has tests for defects that no upstream test finds.
+Each test ends in one of five states.
 
 * `PASS`: the compiler accepted every module and `box()` returned `OK`.
 * `DECLINED`: the compiler or the facade refused a module. The facade
   refuses Java sources, scripts, multiplatform modules, code generation
   flags and a specific JDK, because the compiler supports none of them.
   It refuses a language flag too, unless Kotlin 2.5 has that default.
-* `SKIPPED`: the test is not for the JVM, or upstream mutes it there.
+* `SKIPPED`: the test is not for the JVM, upstream mutes it there, or it
+  fails with K2 alone too.
+* `DIFFERS`: the test looks at the class files, finds one of the known
+  differences and is in `tests/box/differs.txt`.
 * `FAIL`: the compiler accepted the test and it then failed verification
   or returned another result, or the compiler threw another exception.
 
@@ -179,9 +189,8 @@ threads, 4 by default.
 The framework is built against the unshaded Kotlin compiler and the
 direct compiler against the embeddable one, so `DirectBridge` runs the
 compiler in its own class loader. The compiler always compiles against
-the running JDK, where the upstream box tests default to a mock JDK. It
-also keeps the flags of the local check, such as no parameter assertions,
-which the upstream tests do not assume. A test that fails the framework
+the running JDK, where the upstream box tests default to a mock JDK. A
+test that fails the framework
 before the facade runs is skipped: the test data can be newer than the
 2.5.0 framework. On a failure `JvmBoxRunner` tries to print the bytecode
 as text, which finished class files do not support, so it prints that

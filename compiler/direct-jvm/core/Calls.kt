@@ -815,6 +815,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     private fun inputsKnown(p: Postponed): Boolean {
         val t = infer.zonk(p.wanted)
+        // A reference says what it is on its own, so that it does not wait for the other arguments.
+        if (t is VarType && ast.kind(p.expr.node) == CALLABLE_REFERENCE_EXPRESSION) return t.v.uppers.all { u -> infer.zonk(u).let { it is VarType || functionType(it, null) == null } }
         if (t is VarType) return t.v.lowers.isEmpty() && t.v.equals.isEmpty() && t.v.uppers.all { u -> infer.zonk(u).let { it is VarType || functionType(it, null) == null } }
         return inputVars(p).all { it in builders }
     }
@@ -851,8 +853,10 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val wanted = infer.zonk(p.wanted)
         val n = p.expr.node
         if (ast.kind(n) == CALLABLE_REFERENCE_EXPRESSION) {
-            val e = reference(n, if (wanted is VarType) null else wanted) ?: decline("callable reference")
-            if (wanted is VarType) { if (!infer.sub(e.type, wanted)) decline("type mismatch") }
+            // Neither a type variable nor `Any` says anything about the function.
+            val open = wanted is VarType || wanted.isClass("kotlin/Any")
+            val e = reference(n, if (open) null else wanted) ?: decline("callable reference")
+            if (open) { if (!infer.sub(e.type, wanted)) decline("type mismatch") }
             p.expr.actual = e
         } else {
             val target = functionType(wanted, null)
