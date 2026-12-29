@@ -264,16 +264,16 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         val localDelegate = p in gen.localDelegates
         val shown = visibility(if (localDelegate) Visibility.LOCAL else p.visibility)
         val modality = modality(p.modality)
-        fun accessor(custom: Boolean, v: Visibility, own: List<Note>) = Flags.getAccessorFlags(own.isNotEmpty(), visibility(v), modality, custom || v != p.visibility, false, false)
-        val held = p.fieldNotes + p.delegateField?.fieldNotes.orEmpty()
+        fun accessor(custom: Boolean, v: Visibility, own: List<Note>, inline: Boolean) = Flags.getAccessorFlags(own.isNotEmpty(), visibility(v), modality, custom || v != p.visibility, false, inline)
+        val held = p.fieldNotes + (if (p.explicitField) emptyList() else p.delegateField?.fieldNotes.orEmpty())
         val annotated = notes.isNotEmpty() || p.jvmField || held.isNotEmpty()
         val plain = Flags.getAccessorFlags(annotated, shown, modality, false, false, false)
         val isLocal = p.visibility == Visibility.LOCAL
-        val getter = if (localDelegate) plain else accessor(!isLocal && (p.customGetter || p.delegated) && p !in gen.fromDelegates, p.visibility, p.getterNotes)
+        val getter = if (localDelegate) plain else accessor(!isLocal && (p.customGetter || p.delegated) && p !in gen.fromDelegates, p.visibility, p.getterNotes, p.isInline)
         if (getter != plain) result.getterFlags = getter
         if (p.isVar) {
             val body = p.setterFrame?.takeIf { p.setterNode >= 0 }
-            val setter = if (localDelegate) plain else accessor(!isLocal && (body != null || p.delegated || p.setterParamNotes.isNotEmpty()), p.setterVisibility, p.setterNotes)
+            val setter = if (localDelegate) plain else accessor(!isLocal && (body != null || p.delegated || p.setterParamNotes.isNotEmpty()), p.setterVisibility, p.setterNotes, p.setterInline)
             if (setter != plain) result.setterFlags = setter
             if (Flags.IS_NOT_DEFAULT.get(setter)) {
                 val name = body?.params?.lastOrNull()?.name ?: if (p.delegated) "<set-?>" else "value"

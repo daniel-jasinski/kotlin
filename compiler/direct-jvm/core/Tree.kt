@@ -140,6 +140,9 @@ class Frame(val parent: Frame?, val owner: ClassSymbol?, val name: String) {
     var body: Expr? = null
     var result: Type? = null
     var symbol: FunctionSymbol? = null
+
+    /** The property whose inline accessor this is. */
+    var accessor: PropertySymbol? = null
     var isLambda = false
     var label: String? = null
     var isStatic = false

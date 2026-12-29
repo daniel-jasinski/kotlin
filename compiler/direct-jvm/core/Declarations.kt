@@ -160,7 +160,8 @@ class ModuleBodies(private val module: Module) : BodyInference {
         val owner = p.owner as SourceClass?
         val ast = p.file!!.ast
         if (p.param != null) { annotations.property(p); return checks.property(p) }
-        if (p.delegated) delegate(p)
+        if (p.explicitField) explicitField(p)
+        else if (p.delegated) delegate(p)
         else if (owner == null && ast.has(p.node, EQ)) {
             if (p.initial == null) initializer(p, null)
             initialize(p, resolver(p.file!!, p.node, p.scope!!, topFrame(p)))
@@ -195,6 +196,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         val node = p.getterNode
         val frame = Frame(null, p.owner, p.name)
         frame.isStatic = p.owner == null
+        if (p.isInline) frame.accessor = p
         p.getterFrame = frame
         val r = resolver(p.file!!, node, accessorScope(p, frame), frame)
         val block = ast.child(node, BLOCK)
@@ -240,6 +242,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         val frame = Frame(null, p.owner, p.name)
         frame.isStatic = p.owner == null
         frame.result = Builtins.unit
+        if (p.setterInline) frame.accessor = p
         p.setterFrame = frame
         val scope = LocalScope(accessorScope(p, frame))
         val value = Local(ast.name(param), p.type, false)
@@ -254,6 +257,56 @@ class ModuleBodies(private val module: Module) : BodyInference {
             if (e.type != Builtins.unit && e.type != Builtins.nothing) decline("setter result")
             Discard(e)
         }
+    }
+
+    /** The field that a property declares with a type of its own. */
+    fun explicitField(p: PropertySymbol): PropertySymbol {
+        p.delegateField?.let { return it }
+        if (!running.add(p.name to p)) decline("recursive property type")
+        val ast = p.file!!.ast
+        val owner = p.owner as SourceClass?
+        val node = ast.child(p.node, BACKING_FIELD)
+        val value = ast.after(node, EQ)
+        if (value < 0) decline("explicit backing field without a value")
+        val frame = if (owner != null) initFrame(owner) else topFrame(p)
+        val r = resolver(p.file!!, p.node, if (owner != null) parameters(frame, owner.inside) else LocalScope(p.scope!!), frame)
+        starting(r, owner, frame)
+        r.initializing = p.node
+        val before = r.currentFlow.touched
+        val typeNode = ast.child(node, TYPE_REFERENCE)
+        val written = if (typeNode >= 0) module.typeOf(p.file!!, typeNode, p.scope!!) else null
+        val e = r.full(value, written ?: p.type)
+        settled(r, before)
+        val type = written ?: r.inferredType(r.convertOrDecline(e, p.type))
+        r.convertOrDecline(e, type)
+        val field = PropertySymbol(p.name)
+        place(field, p, type, e)
+        val get = Frame(null, owner, p.name)
+        get.isStatic = owner == null
+        get.result = p.type
+        val read = GetField(field, if (owner == null) null else ThisRef(owner, owner.self), type)
+        read.line = ast.declared(p.node)
+        get.body = Return(get, r.convertOrDecline(read, p.type))
+        p.getterFrame = get
+        p.delegateField = field
+        running.remove(p.name to p)
+        return field
+    }
+
+    /** Fills in the private field that stands behind a property. */
+    private fun place(field: PropertySymbol, p: PropertySymbol, type: Type, value: Expr) {
+        val owner = p.owner as SourceClass?
+        field.owner = owner
+        field.file = p.file
+        field.type = type
+        field.visibility = Visibility.PRIVATE
+        field.hasField = true
+        field.fieldName = field.name
+        field.fieldStatic = owner == null || owner.isObject
+        val moved = owner != null && owner.companionObject && !owner.outer!!.isInterface
+        field.fieldOwner = if (moved) owner.outer.jvmName else owner?.jvmName ?: p.file!!.facade
+        field.jvmOwner = field.fieldOwner
+        field.initial = value
     }
 
     /** A delegated property keeps its delegate in a field of its own. Its accessors call the delegate. */
@@ -274,17 +327,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         val before = r.currentFlow.touched
         val (holder, _) = r.delegate(ast.last(ast.child(p.node, PROPERTY_DELEGATE)), p, self(), p.declaredType, p.receiver ?: self().type)
         settled(r, before)
-        field.owner = owner
-        field.file = p.file
-        field.type = r.inferredType(holder)
-        field.visibility = Visibility.PRIVATE
-        field.hasField = true
-        field.fieldName = field.name
-        field.fieldStatic = owner == null || owner.isObject
-        val moved = owner != null && owner.companionObject && !owner.outer!!.isInterface
-        field.fieldOwner = if (moved) owner.outer.jvmName else owner?.jvmName ?: p.file!!.facade
-        field.jvmOwner = field.fieldOwner
-        field.initial = holder
+        place(field, p, r.inferredType(holder), holder)
         val get = Frame(null, owner, p.name)
         get.isStatic = owner == null
         fun receiver(frame: Frame) = frame.receiver?.let { GetLocal(it, it.type) } ?: self()
@@ -397,8 +440,8 @@ class ModuleBodies(private val module: Module) : BodyInference {
                 continue
             }
             val p = c.allDeclaredProperties.first { it.node == n }
-            if (p.delegated) {
-                delegate(p)
+            if (p.delegated || p.explicitField) {
+                if (p.explicitField) explicitField(p) else delegate(p)
                 init.add(SetField(p.delegateField!!, body.self(c), p.delegateField!!.initial!!))
             } else if (ast.has(n, EQ)) {
                 if (p.initial == null) p.initial = body.full(ast.after(n, EQ), p.declaredType)

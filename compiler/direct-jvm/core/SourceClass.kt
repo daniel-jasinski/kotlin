@@ -53,6 +53,7 @@ class SourceClass(
         }
     }
 
+    override val published: Boolean by lazy(LazyThreadSafetyMode.NONE) { module.published(file, node, outside) }
     override val optIn: List<String> by lazy(LazyThreadSafetyMode.NONE) { module.markers(file, node, outside) + outer?.optIn.orEmpty() }
 
     private var holding = false
@@ -219,6 +220,7 @@ class SourceClass(
             modality == Modality.SEALED -> Visibility.PROTECTED
             else -> Visibility.PUBLIC
         }
+        f.published = n >= 0 && module.published(file, n, outside)
         return f
     }
 
@@ -266,7 +268,7 @@ class SourceClass(
                 PROPERTY -> {
                     val p = module.property(file, n, this, inside)
                     add(p)
-                    if (p.hasField || p.delegated) initializers.add(n)
+                    if (p.hasField || p.delegated || p.explicitField) initializers.add(n)
                 }
                 CLASS_INITIALIZER -> initializers.add(n)
                 CLASS, OBJECT_DECLARATION, ENUM_ENTRY, SECONDARY_CONSTRUCTOR, MODIFIER_LIST -> Unit
@@ -307,6 +309,21 @@ class SourceClass(
     val statics = ArrayList<FunctionSymbol>()
 
     private fun dataMembers() {
+        if (!isObject) dataFields()
+        fun explicit(name: String, count: Int): Boolean {
+            val own = functionTable[name].orEmpty().any { it.params.size == count && it.receiver == null }
+            val above = !own && supertypes.any { t -> t.symbol.allFunctions(name).any { it.symbol.modality == Modality.FINAL && it.symbol.params.size == count } }
+            if (isObject && name != "toString" && (own || above)) decline("equality of a data object")
+            return own || above
+        }
+        if (!explicit("toString", 0)) add(synthetic("toString", Builtins.string, emptyList(), "data:toString").also { it.isOverride = true; it.modality = Modality.OPEN })
+        if (!explicit("hashCode", 0)) add(synthetic("hashCode", Builtins.int, emptyList(), "data:hashCode").also { it.isOverride = true; it.modality = Modality.OPEN })
+        if (isObject) explicit("equals", 1)
+        if (functionTable["equals"].orEmpty().none { it.params.size == 1 && it.params[0].type == Builtins.anyOrNull } && !explicitFinal("equals"))
+            add(synthetic("equals", Builtins.boolean, listOf(Param("other", Builtins.anyOrNull)), "data:equals").also { it.isOverride = true; it.modality = Modality.OPEN; it.isOperator = true })
+    }
+
+    private fun dataFields() {
         if (primaryParams.isEmpty() || primaryParams.any { !ast.has(it, KW_VAL) && !ast.has(it, KW_VAR) }) decline("data class parameters")
         val fields = primary!!.params
         fields.forEachIndexed { i, p ->
@@ -317,17 +334,10 @@ class SourceClass(
             add(f)
         }
         val copy = synthetic("copy", self, fields.map { Param(it.name, it.type, default = true, vararg = null) }, "data:copy")
-        copy.visibility = primary!!.visibility
-        if (primary!!.visibility != Visibility.PUBLIC) decline("copy of a hidden constructor")
+        // Everyone sees the copy of a hidden constructor, unless the class asks for the rule of later versions.
+        if (ast.children(ast.child(node, MODIFIER_LIST), ANNOTATION_ENTRY).any { module.annotationClass(file, it, outside)?.id == "kotlin/ConsistentCopyVisibility" }) copy.visibility = primary!!.visibility
+        if (copy.visibility == Visibility.INTERNAL) copy.jvmName = "copy\$" + sanitize(module.name)
         add(copy)
-        fun explicit(name: String, count: Int): Boolean {
-            if (functionTable[name].orEmpty().any { it.params.size == count && it.receiver == null }) return true
-            return supertypes.any { t -> t.symbol.allFunctions(name).any { it.symbol.modality == Modality.FINAL && it.symbol.params.size == count } }
-        }
-        if (!explicit("toString", 0)) add(synthetic("toString", Builtins.string, emptyList(), "data:toString").also { it.isOverride = true; it.modality = Modality.OPEN })
-        if (!explicit("hashCode", 0)) add(synthetic("hashCode", Builtins.int, emptyList(), "data:hashCode").also { it.isOverride = true; it.modality = Modality.OPEN })
-        if (functionTable["equals"].orEmpty().none { it.params.size == 1 && it.params[0].type == Builtins.anyOrNull } && !explicitFinal("equals"))
-            add(synthetic("equals", Builtins.boolean, listOf(Param("other", Builtins.anyOrNull)), "data:equals").also { it.isOverride = true; it.modality = Modality.OPEN; it.isOperator = true })
     }
 
     private fun valueMembers() {

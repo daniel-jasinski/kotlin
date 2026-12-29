@@ -43,10 +43,14 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     fun isInterface(name: String) = hierarchy.isInterface(name)
 
     fun emit(): Map<String, ByteArray> {
-        for (file in module.files) for (f in file.functions) if (f.isInline) plans.analyze(f)
+        for (file in module.files) {
+            for (f in file.functions) if (f.isInline) plans.analyze(f)
+            file.properties.forEach(plans::analyze)
+        }
         for (c in module.allClasses() + module.localClasses) {
             header(c)
             for (f in c.allDeclaredFunctions) if (f.isInline) plans.analyze(f)
+            c.allDeclaredProperties.forEach(plans::analyze)
         }
         closures.run()
         for (file in module.files) if (file.isFacade) facade(file)
@@ -1439,7 +1443,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             if (p.modality == Modality.ABSTRACT) return@let method(a or Opcodes.ACC_ABSTRACT, setter.name, desc, null, header = setterHeader(p), code = null)
             val header = setterHeader(p)
             if (self != null && p.isOverride) onBox(p, a or final, boxName(setter), setter.name, desc, header)
-            method(a or final, setter.name, desc, symbol.takeIf { self != null }, inline = p.isInline && p.setterVisibility != Visibility.PRIVATE, header = if (self != null) header.onValue(symbol!!, boxDesc(p, desc)) else header) { g ->
+            method(a or final, setter.name, desc, symbol.takeIf { self != null }, inline = p.setterInline && p.setterVisibility != Visibility.PRIVATE, header = if (self != null) header.onValue(symbol!!, boxDesc(p, desc)) else header) { g ->
                 val frame = p.setterFrame
                 val descs = paramDescs(boxDesc(p, desc))
                 if (frame != null) bind(g, frame, first, descs)
@@ -1784,7 +1788,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
                     g.special(name, "<init>", desc.substringBefore(')') + ")V")
                     g.ret(OBJECT)
                 }
-                method(PUBLIC or STATIC or SYNTHETIC, f.binaryName() + "\$default", defaultDesc(f, desc), null) { g ->
+                method((if (f.visibility == Visibility.PRIVATE) 0 else PUBLIC) or STATIC or SYNTHETIC, f.binaryName() + "\$default", defaultDesc(f, desc), null) { g ->
                     val wide = carried(descs, 0, f)
                     val masks = 1 + wide.sumOf { sizeOf(it) }
                     var at = 1
@@ -1806,6 +1810,10 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
                     g.virtual(name, f.binaryName(), desc)
                     g.ret(OBJECT)
                 }
+            }
+            c.isObject && what != "equals" -> method(access, what, f.desc(), null, header = header(f, f.name, f.desc())) { g ->
+                if (what == "toString") g.mv.visitLdcInsn(c.localName ?: c.name) else g.int(c.id.removePrefix("/").replace('/', '.').hashCode())
+                g.ret(f.resultDesc())
             }
             what == "toString" -> method(access, "toString", "()Ljava/lang/String;", null, header = header(f, f.name, f.desc())) { g ->
                 g.type(Opcodes.NEW, "java/lang/StringBuilder")

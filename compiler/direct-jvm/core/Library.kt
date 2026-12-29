@@ -77,6 +77,10 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
 
     fun hasPackage(name: String): Boolean = path.hasPackage(name) || name in parts || name in builtins || parent != null && parent.hasPackage(name)
 
+    /** A class of the language itself, which hides one of the same name from a star import. */
+    fun builtin(name: String): ClassSymbol? =
+        if (parent != null) parent.builtin(name) else builtinPackages.firstOrNull { "$it/$name" in builtinClasses }?.let { classOrNull("$it/$name") }
+
     fun packageScope(name: String): PackageScope = packages.getOrPut(name) { PackageScope(name) }
 
     private val copies = java.util.concurrent.ConcurrentHashMap<String, Copied>()
@@ -92,6 +96,8 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
     }
 
     private object Missing
+
+    private val builtinPackages = listOf("kotlin", "kotlin/collections", "kotlin/annotation", "kotlin/ranges")
 
     private fun load(id: String): ClassSymbol? {
         functionClass(id)?.let { return it }

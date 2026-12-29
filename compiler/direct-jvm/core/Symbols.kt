@@ -14,6 +14,7 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
     abstract val visibility: Visibility
     abstract val outer: ClassSymbol?
     open val inner: Boolean get() = false
+    open val published: Boolean get() = false
     open val data: Boolean get() = false
     open val value: Boolean get() = false
 
@@ -220,6 +221,9 @@ sealed class CallableSymbol(val name: String) {
     var isOverride = false
     var isExternal = false
     var isInline = false
+
+    /** An internal declaration that public inline functions can use. */
+    var published = false
     var hidden = false
     var lowPriority = false
 
@@ -329,6 +333,10 @@ class PropertySymbol(name: String) : CallableSymbol(name) {
     fun infer(compute: () -> Type) { pending = compute }
 
     var isVar = false
+    var setterInline = false
+
+    /** The property declares the type of its field, which only the code that sees its private parts knows. */
+    var explicitField = false
     var isConst = false
     var isLateinit = false
     var constant: Any? = null

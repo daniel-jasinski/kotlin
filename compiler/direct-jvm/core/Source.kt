@@ -141,7 +141,13 @@ internal fun nestedClass(symbol: ClassSymbol, name: String): ClassSymbol? {
     return beside ?: above
 }
 
+/** The place of the star imports among the levels of a file. */
+internal const val STARS = 2
+
 class FileScope(val file: SourceFile) : Scope(null) {
+    /** Whether a class of the language hides one from a star import, whose constructors are still there. */
+    fun hides(name: String): Boolean = file.module.library.builtin(name).let { c -> c != null && c === classifier(name) && file.imports.any { it.star && file.module.classifier(it.path, name).let { found -> found != null && found !== c } } }
+
     private val known = HashMap<String, Any>()
 
     override fun classifier(name: String): Any? {
@@ -156,6 +162,7 @@ class FileScope(val file: SourceFile) : Scope(null) {
         if (explicit.size > 1) decline("ambiguous import")
         explicit.singleOrNull()?.let { return it }
         if (!renamed(file.pack, name)) module.classifier(file.pack, name)?.let { return it }
+        module.library.builtin(name)?.let { if (!renamed(it.id.substringBeforeLast('/'), name)) return it }
         val stars = file.imports.filter { it.star && !renamed(it.path, name) }.mapNotNull { import ->
             module.classifier(import.path, name) ?: (module.classifierByPath(import.path) as? ClassSymbol)?.nested(name)
         }.distinct()
@@ -706,7 +713,8 @@ class Module(val name: String, val library: Library) {
         }
         f.scope = inner
         if (f.isOverride && owner != null) inheritFlags(f, owner, ast, n)
-        if (f.visibility == Visibility.INTERNAL && owner != null && "JvmName" !in notes) f.jvmName = f.name + "\$" + sanitize(name)
+        f.published = published(file, n, scope)
+        if (f.visibility == Visibility.INTERNAL && owner != null && "JvmName" !in notes && !f.published) f.jvmName = f.name + "\$" + sanitize(name)
         return f
     }
 
@@ -753,17 +761,15 @@ class Module(val name: String, val library: Library) {
         val initialized = ast.has(n, EQ)
         p.modality = modality(ast, n, owner, p.customGetter || hasBody(setter) || p.delegated)
         p.setterVisibility = if (setter >= 0 && explicitVisibility(ast, setter)) visibility(ast, setter) else p.visibility
-        for (a in accessors) {
-            checkModifiers(ast, a)
-            if (ast.modifier(a, KW_INLINE)) decline("inline accessor")
-        }
-        if (ast.modifier(n, KW_INLINE)) decline("inline property")
-        if (ast.has(n, BACKING_FIELD)) decline("explicit backing field")
+        accessors.forEach { checkModifiers(ast, it) }
+        p.isInline = ast.modifier(n, KW_INLINE) || getter >= 0 && ast.modifier(getter, KW_INLINE)
+        p.setterInline = p.isVar && ast.modifier(n, KW_INLINE) || setter >= 0 && ast.modifier(setter, KW_INLINE)
+        p.explicitField = ast.has(n, BACKING_FIELD)
         val notes = annotations(ast, n)
         p.hidden = hides(ast, notes)
         if ("JvmName" in notes) decline("JVM annotation")
         annotate(p, ast, n)
-        p.hasField = !p.delegated && p.modality != Modality.ABSTRACT && owner?.kind != ClassKind.INTERFACE &&
+        p.hasField = !p.delegated && !p.explicitField && p.modality != Modality.ABSTRACT && owner?.kind != ClassKind.INTERFACE &&
             (initialized || !p.customGetter || p.isVar && !hasBody(setter) || mentionsField(ast, getter) || mentionsField(ast, setter))
         if (initialized && p.customGetter && !(p.isVar && !hasBody(setter)) && !mentionsField(ast, getter) && !mentionsField(ast, setter)) decline("initializer without a field")
         p.getterNode = getter
@@ -794,7 +800,8 @@ class Module(val name: String, val library: Library) {
     fun names(p: PropertySymbol, holder: String) {
         val owner = p.owner as SourceClass?
         p.jvmOwner = holder
-        val suffix = if (p.visibility == Visibility.INTERNAL && owner != null) "\$" + sanitize(name) else ""
+        p.published = published(p.file!!, p.node, p.scope ?: owner!!.outside)
+        val suffix = if (p.visibility == Visibility.INTERNAL && owner != null && !p.published) "\$" + sanitize(name) else ""
         val special = if (p.isOverride && owner != null) owner.supertypes.sortedBy { it.symbol.isInterface }.firstNotNullOfOrNull { parent ->
             parent.symbol.allProperties(p.name).firstOrNull()?.symbol?.takeIf { it.origin != Origin.BUILTIN && (it.visibility != Visibility.INTERNAL || p.visibility == Visibility.INTERNAL) }?.getter?.base
         } else null
@@ -807,7 +814,7 @@ class Module(val name: String, val library: Library) {
         if (!p.isConst && !p.jvmField) {
             // Only Java could call the getter of what a value class holds.
             if (!plain && !(p.onValue && p.param != null && p.visibility != Visibility.PUBLIC)) p.getter = method(special ?: (JvmAbi.getterName(p.name) + suffix), setter = false)
-            val setterSuffix = if (p.setterVisibility == Visibility.INTERNAL && owner != null) "\$" + sanitize(name) else ""
+            val setterSuffix = if (p.setterVisibility == Visibility.INTERNAL && owner != null && !p.published) "\$" + sanitize(name) else ""
             if (p.isVar && !(p.setterVisibility == Visibility.PRIVATE && p.setterNode.let { it < 0 || !(p.file!!.ast.has(it, BLOCK) || p.file!!.ast.has(it, EQ)) } && !p.delegated))
                 p.setter = method(JvmAbi.setterName(p.name) + setterSuffix, setter = true)
         }

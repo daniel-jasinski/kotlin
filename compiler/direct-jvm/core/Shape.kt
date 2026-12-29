@@ -88,7 +88,7 @@ internal class Shape(private val ast: Ast) {
 
     private fun accessor(n: Int) {
         val getter = ast.has(n, KW_GET)
-        modifiers(n, if (getter) emptySet() else visibilities)
+        modifiers(n, (if (getter) emptySet() else visibilities) + KW_INLINE)
         val result = ast.child(n, TYPE_REFERENCE)
         if (!getter && result >= 0 && ast.raw(result) != "Unit") decline("setter result type")
         ast.each(ast.child(n, VALUE_PARAMETER_LIST)) { if (declares(it)) decline("val on a setter parameter") }

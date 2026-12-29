@@ -218,6 +218,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 val properties = s.propertyLevels(name)
                 var i = 0
                 for (level in s.functionLevels(name)) {
+                    if (i == STARS && s.hides(name)) { yield(constructors(found)); decline("class hidden by one of the language") }
                     yield(level.filter { it.receiver == null }.map { extension(it, null) } + if (i == at) constructors(found) else emptyList())
                     call(properties[i].filter { it.receiver == null }.map { topProperty(it) })
                     if (i == at) yield(invokeObject(found))

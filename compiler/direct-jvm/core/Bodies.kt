@@ -264,29 +264,33 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     /** The inline function whose body this is, which its callers copy. */
-    private val inlined: CallableSymbol? get() = generateSequence(frame) { it.parent }.last().symbol?.takeIf { it.isInline }
+    private val inlined: CallableSymbol? get() = generateSequence(frame) { it.parent }.last().let { root -> root.symbol?.takeIf { it.isInline } ?: root.accessor }
     var guarded: Int? = null
 
     /** The widest place [inlined] can be copied to: 0 in its file, 1 in the module, 2 anywhere. */
-    private fun reach(): Int = guarded ?: (inlined?.let { minOf(2, reachOf(it.visibility, it.owner)) } ?: 0).also { guarded = it }
+    private fun reach(): Int = guarded ?: (inlined?.let { minOf(2, reachOf(it)) } ?: 0).also { guarded = it }
 
-    private fun reachOf(v: Visibility, owner: ClassSymbol?): Int {
-        val own = when (v) { Visibility.PUBLIC -> 3; Visibility.PROTECTED -> 2; Visibility.INTERNAL -> 1; else -> 0 }
-        return if (owner == null) own else minOf(own, reachOf(owner.visibility, owner.outer))
+    private fun reachOf(s: CallableSymbol): Int = reachOf(s.visibility, s.published, s.owner)
+
+    private fun reachOf(c: ClassSymbol): Int = reachOf(c.visibility, c.published, c.outer)
+
+    private fun reachOf(v: Visibility, published: Boolean, owner: ClassSymbol?): Int {
+        val own = when (v) { Visibility.PUBLIC -> 3; Visibility.PROTECTED -> 2; Visibility.INTERNAL -> if (published) 3 else 1; else -> 0 }
+        return if (owner == null) own else minOf(own, reachOf(owner))
     }
 
     /** Code copied elsewhere can only use what is visible there. */
     private fun copied(s: CallableSymbol) {
-        if (s.isInline && s.origin == Origin.SOURCE && reach() > 0 && reachOf(s.visibility, s.owner) == 0) decline("private inline function in another inline function")
+        if (s.isInline && s.origin == Origin.SOURCE && reach() > 0 && reachOf(s) == 0) decline("private inline function in another inline function")
         if (s.visibility == Visibility.PROTECTED && reach() > 0 && inlined?.visibility != Visibility.PROTECTED) decline("protected member in an inline function")
         val widest = if (inlined?.visibility == Visibility.PROTECTED) 2 else 3
-        if (reach() == 2 && s.origin == Origin.SOURCE && s.visibility != Visibility.LOCAL && generateSequence(s.owner) { it.outer }.none { it is SourceClass && it.home != null } && reachOf(s.visibility, s.owner) < widest) decline("hidden declaration in a public inline function")
+        if (reach() == 2 && s.origin == Origin.SOURCE && s.visibility != Visibility.LOCAL && generateSequence(s.owner) { it.outer }.none { it is SourceClass && it.home != null } && reachOf(s) < widest) decline("hidden declaration in a public inline function")
     }
 
     private fun copied(t: Type) {
         when (t) {
             is ClassType -> {
-                if (t.symbol is SourceClass && !(t.symbol.home != null && generateSequence(frame) { it.parent }.any { it === t.symbol.home }) && reachOf(t.symbol.visibility, t.symbol.outer).let { it == 0 || it < 3 && reach() == 2 })
+                if (t.symbol is SourceClass && !(t.symbol.home != null && generateSequence(frame) { it.parent }.any { it === t.symbol.home }) && reachOf(t.symbol).let { it == 0 || it < 3 && reach() == 2 })
                     decline("hidden type in an inline function")
                 for (a in t.args) if (a.variance != Variance.STAR) copied(a.type)
             }
@@ -1381,6 +1385,15 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (entry != null) generateSequence(scope) { it.parent }.firstOrNull { it is ClassScope && it.symbol === entry && !it.static }?.let { s -> implicitThis(s)?.let { return it.also { e -> e.type = p.type } } }
         }
         if (receiver != null) return extensionRead(p, owner, dispatch, receiver) ?: decline("extension property receiver")
+        if (p.explicitField && p.origin == Origin.SOURCE && dispatch !is SuperRef) {
+            if (runsNow() && initializing in 0..p.node && (constructing?.let { p.owner === it && dispatch is ThisRef } ?: (p.owner == null && p.file === file))) decline("property must be initialized")
+            if (canSee(p, dispatch, Visibility.PRIVATE)) {
+                if (reach() == 1) decline("explicit backing field in an inline function")
+                val field = module.bodies.explicitField(p)
+                if (module.ownOnly(field) && (dispatch as? ThisRef)?.owner !== p.owner) decline("private to this")
+                if (reach() == 0) return readField(field, owner, dispatch)
+            }
+        }
         val declared = if (owner == null) p.type else infer.approximate(substOf(owner)(p.type), true)
         val e = GetProp(p, dispatch, null, declared, dispatch is SuperRef)
         e.declared = declared
@@ -1390,6 +1403,15 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             frame === constructingFrame && !p.customGetter && p !in flow.assigned && p.node >= 0) { if (assigning) return e else decline("property must be initialized") }
         if (c != null && p.owner === c && dispatch is ThisRef && p.hasField && p.param == null && p.initialized() && p.node >= initializing && initializing >= 0 && runsNow()) decline("property must be initialized")
         key(e)?.let { e.type = refine(it, declared) }
+        return e
+    }
+
+    private fun readField(field: PropertySymbol, owner: ClassType?, dispatch: Expr?): Expr {
+        val type = if (owner == null) field.type else infer.approximate(substOf(owner)(field.type), true)
+        val e = GetProp(field, dispatch, null, type)
+        e.declared = type
+        e.owner = owner
+        key(e)?.let { e.type = refine(it, type) }
         return e
     }
 

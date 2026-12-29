@@ -1,9 +1,12 @@
 # Upstream box tests that pass with the direct compiler. box.sh fails when a listed test
 # stops passing or an unlisted test passes; "--update" adds tests and never removes one.
 compiler/direct-jvm/testData/box/bareTypes.kt
+compiler/direct-jvm/testData/box/dataObjects.kt
 compiler/direct-jvm/testData/box/delegatedExtensions.kt
 compiler/direct-jvm/testData/box/deprecationLevels.kt
 compiler/direct-jvm/testData/box/destructuringForms.kt
+compiler/direct-jvm/testData/box/explicitBackingFields.kt
+compiler/direct-jvm/testData/box/inlineProperties.kt
 compiler/direct-jvm/testData/box/javaCollections.kt
 compiler/direct-jvm/testData/box/lambdaResults.kt
 compiler/direct-jvm/testData/box/optInMarkers.kt
@@ -14,6 +17,7 @@ compiler/direct-jvm/testData/box/protectedInline.kt
 compiler/direct-jvm/testData/box/referencesAsArguments.kt
 compiler/direct-jvm/testData/box/referencesToLocalFunctions.kt
 compiler/direct-jvm/testData/box/smartCastsAndClosures.kt
+compiler/direct-jvm/testData/box/starImportsAndLanguageClasses.kt
 compiler/direct-jvm/testData/box/subclassesOfJavaMaps.kt
 compiler/direct-jvm/testData/box/suspendFunctionTypes.kt
 compiler/direct-jvm/testData/box/suspendReferences.kt
@@ -1036,6 +1040,7 @@ compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/funInterf
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/inlineClassFakeOverrideMangling.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/inlineClassFromBinaryDependencies.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/inlineClassInlineFunctionCall.kt
+compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/inlineClassInlineProperty.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/oldMangling/useOldMangling.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/privateCompanionObjectValInDifferentModule.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/inlineClasses/privateConstructor.kt
@@ -1195,6 +1200,7 @@ compiler/testData/codegen/box/controlStructures/kt8148.kt
 compiler/testData/codegen/box/controlStructures/kt8148_break.kt
 compiler/testData/codegen/box/controlStructures/kt8148_continue.kt
 compiler/testData/codegen/box/controlStructures/kt870.kt
+compiler/testData/codegen/box/controlStructures/kt88544.kt
 compiler/testData/codegen/box/controlStructures/kt9022Return.kt
 compiler/testData/codegen/box/controlStructures/kt9022Throw.kt
 compiler/testData/codegen/box/controlStructures/kt910.kt
@@ -1788,6 +1794,9 @@ compiler/testData/codegen/box/dataClasses/toString/unitComponent.kt
 compiler/testData/codegen/box/dataClasses/twoValParams.kt
 compiler/testData/codegen/box/dataClasses/twoVarParams.kt
 compiler/testData/codegen/box/dataClasses/unitComponent.kt
+compiler/testData/codegen/box/dataObjects/equals.kt
+compiler/testData/codegen/box/dataObjects/hashCode.kt
+compiler/testData/codegen/box/dataObjects/toString.kt
 compiler/testData/codegen/box/dataflow/scope1.kt
 compiler/testData/codegen/box/dataflow/uninitialized_val.kt
 compiler/testData/codegen/box/deadCodeElimination/emptyVariableRange.kt
@@ -2328,6 +2337,7 @@ compiler/testData/codegen/box/extensionFunctions/extensionFunctionWithInlineModi
 compiler/testData/codegen/box/extensionFunctions/extensionFunctionWithNestedReceiver.kt
 compiler/testData/codegen/box/extensionFunctions/extensionFunctionWithReceiverConflict.kt
 compiler/testData/codegen/box/extensionFunctions/extensionMemberWithTypeParameter.kt
+compiler/testData/codegen/box/extensionFunctions/extensionReceiverIsNotInlined.kt
 compiler/testData/codegen/box/extensionFunctions/functionWithTheSameDispatchAndExtensionReceiver.kt
 compiler/testData/codegen/box/extensionFunctions/kt1061.kt
 compiler/testData/codegen/box/extensionFunctions/kt1249.kt
@@ -2418,6 +2428,7 @@ compiler/testData/codegen/box/finally/someStuff.kt
 compiler/testData/codegen/box/finally/tryFinally.kt
 compiler/testData/codegen/box/finally/tryLoopTry.kt
 compiler/testData/codegen/box/fir/classCanNotBeCastedToVoid.kt
+compiler/testData/codegen/box/fir/copyOnObject.kt
 compiler/testData/codegen/box/fir/deserializedOptInDeprecated.kt
 compiler/testData/codegen/box/fir/falsePositiveBoundSmartcast.kt
 compiler/testData/codegen/box/fir/inferenceWithTypeAliasFromOtherModule.kt
@@ -2516,6 +2527,7 @@ compiler/testData/codegen/box/function/intrinsic.kt
 compiler/testData/codegen/box/function/localFunction.kt
 compiler/testData/codegen/box/function/localFunction2.kt
 compiler/testData/codegen/box/function/localFunction3.kt
+compiler/testData/codegen/box/function/manglingImportedFromObjectWithNI.kt
 compiler/testData/codegen/box/function/minus_eq.kt
 compiler/testData/codegen/box/function/named.kt
 compiler/testData/codegen/box/function/nothingNReturningSafeCall.kt
@@ -2833,6 +2845,7 @@ compiler/testData/codegen/box/initializers/static_smallIntIdentity.kt
 compiler/testData/codegen/box/initializers/static_varargChange.kt
 compiler/testData/codegen/box/initializers/throw1.kt
 compiler/testData/codegen/box/initializers/throw2.kt
+compiler/testData/codegen/box/inline/LocalEntitiesInAnonymousObjectInInlineCallables.kt
 compiler/testData/codegen/box/inline/anonymousFunction.kt
 compiler/testData/codegen/box/inline/anonymousObjectInlineMethod.kt
 compiler/testData/codegen/box/inline/astCopy.kt
@@ -3479,6 +3492,7 @@ compiler/testData/codegen/box/inlineClasses/iterateOverArrayOfInlineClassValuesG
 compiler/testData/codegen/box/inlineClasses/iterateOverListOfInlineClassValues.kt
 compiler/testData/codegen/box/inlineClasses/iterateOverListOfInlineClassValuesGeneric.kt
 compiler/testData/codegen/box/inlineClasses/jvmInline.kt
+compiler/testData/codegen/box/inlineClasses/kt25246.kt
 compiler/testData/codegen/box/inlineClasses/kt25750.kt
 compiler/testData/codegen/box/inlineClasses/kt25750Generic.kt
 compiler/testData/codegen/box/inlineClasses/kt25771.kt
@@ -3692,6 +3706,8 @@ compiler/testData/codegen/box/inlineClasses/useThisInsideInlineClassGeneric.kt
 compiler/testData/codegen/box/inlineClasses/valueClassInstanceOfNumberAndComparable.kt
 compiler/testData/codegen/box/inlineClasses/valueClassInstanceOfNumberAndComparableInFunction.kt
 compiler/testData/codegen/box/inlineClasses/valueClassInstanceOfNumberAndComparableInInlineFunction.kt
+compiler/testData/codegen/box/inlineClasses/whenWithSubject.kt
+compiler/testData/codegen/box/inlineClasses/whenWithSubjectGeneric.kt
 compiler/testData/codegen/box/inlineClasses/withReturnTypeMangling.kt
 compiler/testData/codegen/box/inlineClasses/withReturnTypeManglingGeneric.kt
 compiler/testData/codegen/box/inlineEvaluationOrder/alsoWithReassingment.kt
@@ -3754,6 +3770,7 @@ compiler/testData/codegen/box/inlineSizeReduction/multiModuleDefaultArgsCleanup.
 compiler/testData/codegen/box/inlineSizeReduction/noDuplicateVariableDeclaration.kt
 compiler/testData/codegen/box/inlineSizeReduction/oneTopLevelReturn.kt
 compiler/testData/codegen/box/inlineSizeReduction/propertyAssignment.kt
+compiler/testData/codegen/box/inlineSizeReduction/propertyReassignment.kt
 compiler/testData/codegen/box/inlineSizeReduction/propertyReferenceDoesNotProduceSideEffect.kt
 compiler/testData/codegen/box/inlineSizeReduction/returnInlineCall.kt
 compiler/testData/codegen/box/inlineSizeReduction/simpleReturnFunction.kt
@@ -4382,6 +4399,19 @@ compiler/testData/codegen/box/properties/accessorForProtectedPropertyWithPrivate
 compiler/testData/codegen/box/properties/accessorForProtectedPropertyWithPrivateSetterViaSuper.kt
 compiler/testData/codegen/box/properties/accessorForProtectedPropertyWithPrivateSetterWithIntermediateClass.kt
 compiler/testData/codegen/box/properties/augmentedAssignmentsAndIncrements.kt
+compiler/testData/codegen/box/properties/backingField/anyPropertyWithValueClassExplicitBackingField.kt
+compiler/testData/codegen/box/properties/backingField/anySupertypeValueClassAnyMethodsWithExplicitBackingField.kt
+compiler/testData/codegen/box/properties/backingField/backingFieldAndPropertyWithTheSameName.kt
+compiler/testData/codegen/box/properties/backingField/backingFieldWithSmartTypeParameters.kt
+compiler/testData/codegen/box/properties/backingField/equalsHashCodeWithValueClassExplicitBackingFieldAndSupertype.kt
+compiler/testData/codegen/box/properties/backingField/explicitFieldCallableReference.kt
+compiler/testData/codegen/box/properties/backingField/genericSupertypeWithValueClassExplicitBackingField.kt
+compiler/testData/codegen/box/properties/backingField/multipleInterfacesExplicitBackingField.kt
+compiler/testData/codegen/box/properties/backingField/nullableAnySupertypeWithValueClassExplicitBackingField.kt
+compiler/testData/codegen/box/properties/backingField/nullableSupertypeWithValueClassExplicitBackingField.kt
+compiler/testData/codegen/box/properties/backingField/overrideWithExplicitBackingField.kt
+compiler/testData/codegen/box/properties/backingField/supertypePropertyWithValueClassExplicitBackingField.kt
+compiler/testData/codegen/box/properties/backingField/typeCheckSupertypeWithValueClassExplicitBackingField.kt
 compiler/testData/codegen/box/properties/classArtificialFieldInsideNested.kt
 compiler/testData/codegen/box/properties/classFieldInsideLambda.kt
 compiler/testData/codegen/box/properties/classFieldInsideLocalInSetter.kt
@@ -4491,6 +4521,8 @@ compiler/testData/codegen/box/propertyCallableReference/valModule.kt
 compiler/testData/codegen/box/propertyCallableReference/varClass.kt
 compiler/testData/codegen/box/propertyCallableReference/varExtension.kt
 compiler/testData/codegen/box/propertyCallableReference/varModule.kt
+compiler/testData/codegen/box/publishedApi/simple.kt
+compiler/testData/codegen/box/publishedApi/topLevel.kt
 compiler/testData/codegen/box/ranges/capturedLoopVar.kt
 compiler/testData/codegen/box/ranges/contains/charInCharRangeWithPossibleOverflow.kt
 compiler/testData/codegen/box/ranges/contains/comparisonWithRangeBoundEliminated.kt
@@ -5508,6 +5540,7 @@ compiler/testData/codegen/box/serialization/deserializedMembers.kt
 compiler/testData/codegen/box/serialization/intrinsicConstFromLibrary.kt
 compiler/testData/codegen/box/serialization/serializedCatch.kt
 compiler/testData/codegen/box/serialization/serializedCharConstant.kt
+compiler/testData/codegen/box/serialization/serializedDefaultArgs.kt
 compiler/testData/codegen/box/serialization/serializedDoWhile.kt
 compiler/testData/codegen/box/serialization/serializedEnumOrdinal.kt
 compiler/testData/codegen/box/serialization/serializedVararg.kt
@@ -5952,6 +5985,7 @@ compiler/testData/codegen/box/when/exceptionOnNoMatch.kt
 compiler/testData/codegen/box/when/exhaustiveBreakContinue.kt
 compiler/testData/codegen/box/when/exhaustiveWhenInitialization.kt
 compiler/testData/codegen/box/when/exhaustiveWhenReturn.kt
+compiler/testData/codegen/box/when/guard/whenWithGuard.kt
 compiler/testData/codegen/box/when/implicitExhaustiveAndReturn.kt
 compiler/testData/codegen/box/when/inferredTypeParameters.kt
 compiler/testData/codegen/box/when/integralWhenWithNoInlinedConstants.kt
@@ -6145,6 +6179,7 @@ compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/inlineClasses/oldMan
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/inlineClasses/oldMangling/inlineClassFakeOverrideMangling.kt
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/inlineClasses/oldMangling/inlineClassFromBinaryDependencies.kt
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/inlineClasses/oldMangling/inlineClassInlineFunctionCall.kt
+compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/inlineClasses/oldMangling/inlineClassInlineProperty.kt
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/inlineClasses/oldMangling/privateCompanionObjectValInDifferentModule.kt
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/inlineClasses/oldMangling/privateConstructor.kt
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/inlineClasses/oldMangling/privateConstructorWithPrivateField.kt
@@ -6251,6 +6286,8 @@ compiler/testData/codegen/boxJvm/dataClasses/hashCode/array.kt
 compiler/testData/codegen/boxJvm/dataClasses/kt5002.kt
 compiler/testData/codegen/boxJvm/dataClasses/toString/alreadyDeclaredWrongSignature.kt
 compiler/testData/codegen/boxJvm/dataClasses/typeParameterWithNonTrivialBound.kt
+compiler/testData/codegen/boxJvm/dataObjects/multipleInstances.kt
+compiler/testData/codegen/boxJvm/dataObjects/serialization.kt
 compiler/testData/codegen/boxJvm/defaultArguments/constructor/checkIfConstructorIsSynthetic.kt
 compiler/testData/codegen/boxJvm/defaultArguments/constructor/manyArgs.kt
 compiler/testData/codegen/boxJvm/defaultArguments/kt36972_companion.kt
@@ -6500,6 +6537,7 @@ compiler/testData/codegen/boxJvm/jvm8/defaults/enable/funInterface.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/funInterfaceMixedMode.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/inheritedFunctionWithDefaultParameters.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/inline.kt
+compiler/testData/codegen/boxJvm/jvm8/defaults/enable/inlineProperty.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/interfaceExtension.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/multiModuleClassInheritanceWithSuperCall.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/oneImplementation.kt
@@ -6527,6 +6565,7 @@ compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/funInterface.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/funInterfaceMixedMode.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/inheritedFunctionWithDefaultParameters.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/inline.kt
+compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/inlineProperty.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/interfaceExtension.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/kt14243.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/kt14243_2.kt
@@ -6555,6 +6594,7 @@ compiler/testData/codegen/boxJvm/jvm8/kt14243_prop.kt
 compiler/testData/codegen/boxJvm/jvm8/kt16581.kt
 compiler/testData/codegen/boxJvm/jvm8/kt16581_2.kt
 compiler/testData/codegen/boxJvm/jvm8/kt16588.kt
+compiler/testData/codegen/boxJvm/jvm8/kt33054.kt
 compiler/testData/codegen/boxJvm/jvm8/oneImplementation.kt
 compiler/testData/codegen/boxJvm/jvm8/oneImplementation2.kt
 compiler/testData/codegen/boxJvm/jvm8/simpleCall.kt
@@ -6661,6 +6701,7 @@ compiler/testData/codegen/boxJvm/primitiveTypes/comparisonWithNaN.kt
 compiler/testData/codegen/boxJvm/primitiveTypes/kt243.kt
 compiler/testData/codegen/boxJvm/primitiveTypes/kt42415_javaClassOfLongLiteral.kt
 compiler/testData/codegen/boxJvm/primitiveTypes/kt48659_identityEqualsWithCastToAny.kt
+compiler/testData/codegen/boxJvm/properties/backingField/explicitBackingFieldsIrConsistencyTest.kt
 compiler/testData/codegen/boxJvm/properties/const/constFlags.kt
 compiler/testData/codegen/boxJvm/properties/const/constInObjectWithInit.kt
 compiler/testData/codegen/boxJvm/properties/const/constValInAnnotationDefault.kt
@@ -6671,6 +6712,7 @@ compiler/testData/codegen/boxJvm/properties/kt1482_2279.kt
 compiler/testData/codegen/boxJvm/properties/lateinit/isInitializedAndDeinitialize/jvmStatic.kt
 compiler/testData/codegen/boxJvm/properties/lateinit/kt46267.kt
 compiler/testData/codegen/boxJvm/properties/lateinit/visibility.kt
+compiler/testData/codegen/boxJvm/publishedApi/noMangling.kt
 compiler/testData/codegen/boxJvm/ranges/contains/jvmStaticContainsInObject.kt
 compiler/testData/codegen/boxJvm/ranges/forInDownTo/kt49411.kt
 compiler/testData/codegen/boxJvm/ranges/forInRangeWithUpperBoundMinus1.kt
@@ -6697,6 +6739,7 @@ compiler/testData/codegen/boxJvm/reflection/annotations/simpleValAnnotation.kt
 compiler/testData/codegen/boxJvm/reflection/annotations/spread.kt
 compiler/testData/codegen/boxJvm/reflection/builtins/charSequenceAndNumber.kt
 compiler/testData/codegen/boxJvm/reflection/builtins/charSequenceAndNumberIntersectionOverride.kt
+compiler/testData/codegen/boxJvm/reflection/builtins/collections.kt
 compiler/testData/codegen/boxJvm/reflection/builtins/enumNameOrdinal.kt
 compiler/testData/codegen/boxJvm/reflection/builtins/functionClassMembers.kt
 compiler/testData/codegen/boxJvm/reflection/builtins/kotlinCollectionSubclasses.kt
@@ -7041,6 +7084,7 @@ compiler/testData/codegen/boxJvm/regressions/kt4262.kt
 compiler/testData/codegen/boxJvm/regressions/kt51265.kt
 compiler/testData/codegen/boxJvm/regressions/kt528.kt
 compiler/testData/codegen/boxJvm/regressions/kt529.kt
+compiler/testData/codegen/boxJvm/regressions/kt533.kt
 compiler/testData/codegen/boxJvm/regressions/kt5445.kt
 compiler/testData/codegen/boxJvm/regressions/kt5445_2.kt
 compiler/testData/codegen/boxJvm/regressions/kt715.kt

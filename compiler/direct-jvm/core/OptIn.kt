@@ -58,9 +58,22 @@ internal fun Module.markers(file: SourceFile, node: Int, scope: Scope): List<Str
         // No code can use a hidden function or property, so that the mark is for classes.
         if (name == "Deprecated" && deprecationLevel(ast, a) != "WARNING") return@mapNotNull FORBIDDEN
         if (name in harmless) return@mapNotNull null
-        val c = named(file, ast.child(ast.child(ast.child(a, CONSTRUCTOR_CALLEE), TYPE_REFERENCE), USER_TYPE), scope) as? ClassSymbol
+        val c = annotationClass(file, a, scope)
         c?.jvmName?.takeIf { markerLevel(c) == "ERROR" }
     }
+}
+
+/** Whether an internal declaration says that public inline functions can use it. */
+internal fun Module.published(file: SourceFile, node: Int, scope: Scope): Boolean {
+    val ast = file.ast
+    return ast.children(ast.child(node, MODIFIER_LIST), ANNOTATION_ENTRY).any { annotationName(ast, it) == "PublishedApi" && annotationClass(file, it, scope)?.id == PUBLISHED }
+}
+
+internal const val PUBLISHED = "kotlin/PublishedApi"
+
+internal fun Module.annotationClass(file: SourceFile, a: Int, scope: Scope): ClassSymbol? {
+    val ast = file.ast
+    return named(file, ast.child(ast.child(ast.child(a, CONSTRUCTOR_CALLEE), TYPE_REFERENCE), USER_TYPE), scope) as? ClassSymbol
 }
 
 /** Common annotations that need no look at their class. Another class of such a name is refused elsewhere. */

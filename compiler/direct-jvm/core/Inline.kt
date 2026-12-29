@@ -161,7 +161,7 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
 private val replaced = setOf("isInitialized", "typeOf", "enumEntries", "startCoroutineUninterceptedOrReturn", "contract")
 
 internal class InlinePlans(private val module: Module) {
-    private val analyzed = HashMap<FunctionSymbol, Boolean>()
+    private val analyzed = HashMap<Frame, Boolean>()
 
     fun plan(e: Call): Plan? {
         val f = e.fn
@@ -256,17 +256,23 @@ internal class InlinePlans(private val module: Module) {
      * lambda or class captures has to be an object. Any use as a value breaks
      * the rules of the language.
      */
-    fun analyze(f: FunctionSymbol) {
-        when (analyzed[f]) {
+    fun analyze(f: FunctionSymbol) { f.frame?.let(::analyze) }
+
+    fun analyze(p: PropertySymbol) {
+        if (p.isInline) p.getterFrame?.let(::analyze)
+        if (p.setterInline) p.setterFrame?.let(::analyze)
+    }
+
+    private fun analyze(frame: Frame) {
+        when (analyzed[frame]) {
             true -> return
             false -> decline("recursive inline function")
             null -> Unit
         }
-        analyzed[f] = false
-        val frame = f.frame ?: return
+        analyzed[frame] = false
         for (d in frame.defaults.values) visit(d, false)
         frame.body?.let { visit(it, false) }
-        analyzed[f] = true
+        analyzed[frame] = true
     }
 
     private fun use(l: Local, nested: Boolean) {
@@ -302,6 +308,8 @@ internal class InlinePlans(private val module: Module) {
                     else visit(x, nested)
                 }
             }
+            is GetProp -> { if (e.prop.origin == Origin.SOURCE && e.prop.isInline) e.prop.getterFrame?.let(::analyze); e.children { visit(it, nested) } }
+            is SetProp -> { if (e.prop.origin == Origin.SOURCE && e.prop.setterInline) e.prop.setterFrame?.let(::analyze); e.children { visit(it, nested) } }
             else -> e.children { visit(it, nested) }
         }
     }

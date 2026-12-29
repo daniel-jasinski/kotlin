@@ -21,6 +21,9 @@ private val known = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated", "
 /** Those of an annotation class that say how to use it. */
 private val meta = setOf("kotlin/annotation/Target", "kotlin/annotation/Retention", "kotlin/annotation/MustBeDocumented", "kotlin/RequiresOptIn")
 
+/** Those of a data class that say who sees its copy function. */
+private val copying = setOf("kotlin/ConsistentCopyVisibility", "kotlin/ExposedCopyVisibility")
+
 /** What the declaration of an opt-in marker may not list, and the places where the compiler takes one. */
 private val unmarkable = setOf("EXPRESSION", "FILE", "TYPE", "TYPE_PARAMETER")
 private val marked = setOf("CLASS", "ANNOTATION_CLASS", "FUNCTION", "CONSTRUCTOR", "PROPERTY")
@@ -107,6 +110,8 @@ internal class Annotations(private val module: Module, private val resolver: (So
         val all = applied(c.file, c.node, c.outside)
         for (a in all) if (a.site != null || !a.fits("CLASS") && !(c.kind == ClassKind.ANNOTATION && a.fits("ANNOTATION_CLASS"))) decline("annotation target")
         c.notes = notes(all)
+        val copies = c.notes.count { it.id in copying }
+        if (copies > 1 || copies == 1 && !c.data) decline("annotation for copies")
         if (c.kind == ClassKind.ANNOTATION) declared(c)
     }
 
@@ -234,6 +239,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
             module.note(ast, name, n)
         } else {
             allowed(c)
+            if (c.id == PUBLISHED && !ast.modifier(ast.parent(ast.parent(n)), KW_INTERNAL)) decline("published declaration that is not internal")
             val args = arguments(file, n, c, scope)
             if (rules.retention == "SOURCE") null else Note(c.id, rules.retention == "RUNTIME", args, c)
         }
@@ -251,7 +257,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
     private fun allowed(c: ClassSymbol) {
         val pack = c.pack
         if (module.markerLevel(c) != null) return
-        if ((pack == "kotlin" || pack.startsWith("kotlin/")) && c.id !in meta && pack != "kotlin/test") decline("annotation ${c.name}")
+        if ((pack == "kotlin" || pack.startsWith("kotlin/")) && c.id !in meta && c.id !in copying && c.id != PUBLISHED && pack != "kotlin/test") decline("annotation ${c.name}")
         if (pack.startsWith("java/lang") || pack == "org/jetbrains/annotations") decline("annotation ${c.name}")
     }
 

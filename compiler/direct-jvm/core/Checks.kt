@@ -10,7 +10,7 @@ class Checks(private val module: Module) {
     // ---- modifiers ----
 
     private val functionModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_OPERATOR, KW_INFIX, KW_INLINE, KW_TAILREC, KW_SUSPEND)
-    private val propertyModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_CONST, KW_LATEINIT)
+    private val propertyModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_CONST, KW_LATEINIT, KW_INLINE)
     private val classModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_SEALED, KW_DATA, KW_INNER, KW_ENUM, KW_FUN, KW_COMPANION, KW_VALUE, KW_INLINE, KW_ANNOTATION)
     private val visibilities = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC)
     private val inheritance = setOf(KW_FINAL, KW_OPEN, KW_ABSTRACT, KW_SEALED)
@@ -44,7 +44,7 @@ class Checks(private val module: Module) {
         if (outer != null && (outer.inner || outer.kind == ClassKind.ENUM_ENTRY || outer.anonymous) && KW_INNER !in m && c.kind != ClassKind.ENUM_ENTRY) decline("nested class in an inner class")
         if (c.kind == ClassKind.ENUM && (KW_OPEN in m || KW_ABSTRACT in m || KW_SEALED in m || KW_DATA in m || KW_FINAL in m)) decline("enum modifiers")
         if (c.kind == ClassKind.OBJECT && (KW_OPEN in m || KW_ABSTRACT in m || KW_SEALED in m || KW_FINAL in m)) decline("object modifiers")
-        if (KW_DATA in m && (c.kind != ClassKind.CLASS || KW_INNER in m || KW_OPEN in m || KW_ABSTRACT in m || KW_SEALED in m)) decline("data modifiers")
+        if (KW_DATA in m && (c.kind != ClassKind.CLASS && (c.kind != ClassKind.OBJECT || c.companionObject || c.anonymous) || KW_INNER in m || KW_OPEN in m || KW_ABSTRACT in m || KW_SEALED in m)) decline("data modifiers")
         if (c.isInterface && (KW_FINAL in m || KW_OPEN in m || KW_ABSTRACT in m)) decline("interface modifiers")
         if (KW_FUN in m && (!c.isInterface || KW_SEALED in m)) decline("fun interface")
         if (c.home != null && !c.anonymous && m.any { it in visibilities }) decline("local class visibility")
@@ -693,6 +693,16 @@ class Checks(private val module: Module) {
         if (p.receiver != null && (initialized || p.hasField)) decline("extension property with a field")
         if (initialized && !p.hasField) decline("initializer without a field")
         if (p.delegated && (p.customGetter || p.setterNode >= 0 && ast.has(p.setterNode, BLOCK))) decline("delegated property with accessors")
+        if (p.explicitField) {
+            val fine = !p.isVar && p.declaredType != null && !p.isLateinit && !p.isConst && !p.isInline && !p.delegated && !initialized && p.getterNode < 0 && p.receiver == null && !p.jvmField
+            if (!fine || c != null && (!p.closed || c.isInterface || c.value) || p.visibility == Visibility.PRIVATE) decline("explicit backing field")
+            if (ast.has(ast.child(p.node, BACKING_FIELD), MODIFIER_LIST)) decline("explicit backing field")
+        }
+        if (p.isInline || p.setterInline) {
+            if (p.hasField || p.delegated || p.isLateinit || p.modality == Modality.ABSTRACT) decline("inline property with a field")
+            if (c != null && !p.closed || p.isOverride) decline("open inline function")
+            if (p.setterVisibility != p.visibility || p.setterInline && p.type.classType?.symbol is FunctionClass) decline("inline property")
+        }
         if (p.isConst) {
             if (p.isVar || p.customGetter || p.getterNode >= 0 || !initialized || p.delegated || c != null && !c.isObject || p.isOverride) decline("const property")
             if (p.type !is ClassType || p.type.nullable || (p.type as ClassType).symbol.id.let { it !in primitives && it !in unsignedIntegers && it != "kotlin/String" }) decline("const type")
