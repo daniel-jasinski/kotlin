@@ -391,9 +391,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             if (found.visibility == Visibility.PRIVATE && found.file !== file) decline("invisible alias")
             val target = found.target as? ClassType
             if (target == null || target.symbol.inner) emptyList()
-            else if (target.args.isEmpty()) constructors(target.symbol).map { through(it, found) }
-            else if (found.params.size == target.args.size && target.args.indices.all { (target.args[it].type as? ParamType)?.param === found.params[it] }) constructors(target.symbol).map { through(it, found) }
-            else decline("constructor through a specialized alias")
+            else if (target.args.any { it.variance != Variance.INV } || found.params.any { !mentions(target, it) }) decline("constructor through an alias with a projection")
+            else constructors(target.symbol).map { through(it, found) }
         }
         else -> emptyList()
     }
@@ -440,7 +439,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     protected fun apply(c: Candidate, args: List<CallArg>, types: List<Type>?): Applied? {
         val fn = c.fn
-        if (types != null && types.size != fn.typeParams.size + (if (fn.isConstructor) constructorParams(c).size else 0)) return null
+        if (types != null && types.size != (if (c.alias != null) c.alias.params.size else fn.typeParams.size + (if (fn.isConstructor) constructorParams(c).size else 0))) return null
         val params = fn.params
         val extra = if (c.invoke && c.receiver != null && fn.receiver == null) 1 else 0
         val contexts = implicit(c, extra, args.size) ?: return null
@@ -476,15 +475,16 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             if (fn.hasDefault(i)) defaults = true else if (params[i].vararg == null) return null
         }
 
-        val generic = if (fn.isConstructor && fn.owner != null) constructorParams(c) else fn.typeParams
+        val generic = if (c.alias != null) c.alias.params else if (fn.isConstructor && fn.owner != null) constructorParams(c) else fn.typeParams
         val vars = if (types == null) generic.map { InferVar(it) } else emptyList()
         val own = Subst.of(generic, if (types == null) vars.map { it.type } else types)
         val outer = c.owner?.let { if (fn.isConstructor) Subst.of(it.symbol.params, it.args.map { a -> a.type }) else substOf(it) } ?: Subst.NONE
-        val subst = if (own === Subst.NONE) outer else if (outer === Subst.NONE) own else own.then(outer)
+        val subst = if (c.alias != null) aliased(c, own) else if (own === Subst.NONE) outer else if (outer === Subst.NONE) own else own.then(outer)
         for ((i, p) in generic.withIndex()) for (bound in p.bounds) if (bound != Builtins.anyOrNull) {
             val b = subst(bound)
             if (!infer.sub(if (types == null) vars[i].type else types[i], b)) return null
         }
+        if (c.alias != null) for (p in fn.owner?.params ?: fn.typeParams) for (bound in p.bounds) if (bound != Builtins.anyOrNull && !infer.sub(subst(ParamType(p, false)), subst(bound))) return null
         for (v in vars) v.bounds = v.uppers.size
         if (fn.receiver != null) {
             val actual = c.receiver ?: return null
@@ -500,7 +500,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             if (!accepts(a.expr, wanted, fn, if (p.vararg != null && !a.spreads(p)) p.vararg else p.type)) return null
         }
         val values = (0 until contexts).map { contextValue(paramTypes[it]) ?: return null }
-        val result = subst(fn.result).let { if (c.alias != null && it is ClassType) ClassType(it.symbol, it.args, it.nullable, it.ext, Written(c.alias, it.args, false), it.contexts) else it }
+        val result = subst(fn.result).let { if (c.alias != null && it is ClassType) ClassType(it.symbol, it.args, it.nullable, it.ext, Written(c.alias, c.alias.params.map { p -> Arg(Variance.INV, own(ParamType(p, false))) }, false), it.contexts) else it }
         return Applied(c, slots, vars, subst, paramTypes, result, defaults, types != null || vars.isEmpty(), values)
     }
 
@@ -547,6 +547,9 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             s = around
         }
     }
+
+    /** What the parameters of the class stand for when an alias names it, with [own] for those of the alias. */
+    private fun aliased(c: Candidate, own: Subst): Subst = Subst.of(c.fn.owner?.params ?: c.fn.typeParams, (c.alias!!.target as ClassType).args.map { own(it.type) })
 
     protected fun constructorParams(c: Candidate): List<TypeParam> = c.fn.owner!!.let { o -> if (o.inner) o.params.dropLast(o.outer!!.params.size) else o.params }
 
@@ -755,7 +758,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     /** The candidate at least as specific as every other. Among equals the one without varargs and with fewer defaults wins. */
     private fun mostSpecific(all: List<Applied>, args: List<CallArg>, preferPlain: Boolean): Applied? {
-        fun generic(a: Applied) = a.candidate.fn.let { f -> if (f.isConstructor) f.owner!!.params.isNotEmpty() else f.typeParams.isNotEmpty() }
+        fun generic(a: Applied) = a.candidate.fn.let { f -> if (a.candidate.alias != null) a.candidate.alias.params.isNotEmpty() else if (f.isConstructor) f.owner!!.params.isNotEmpty() else f.typeParams.isNotEmpty() }
         val best = all.filter { a ->
             all.all { b -> a === b || if (preferPlain && (generic(a) || generic(b))) !generic(a) else noLessSpecific(a, b, args) }
         }
@@ -773,10 +776,11 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     private fun noLessSpecific(a: Applied, b: Applied, args: List<CallArg>): Boolean {
         val f = a.candidate.fn
         val g = b.candidate.fn
-        val own = if (g.isConstructor) constructorParams(b.candidate) else g.typeParams
+        val alias = b.candidate.alias
+        val own = if (alias != null) alias.params else if (g.isConstructor) constructorParams(b.candidate) else g.typeParams
         val vars = own.map { InferVar(it) }
-        val gs = Subst.of(own, vars.map { it.type }).then(b.candidate.owner?.let { substOf(it) } ?: Subst.NONE)
-        val fs = a.candidate.owner?.let { substOf(it) } ?: Subst.NONE
+        val gs = Subst.of(own, vars.map { it.type }).let { s -> if (alias != null) aliased(b.candidate, s) else s.then(b.candidate.owner?.let { substOf(it) } ?: Subst.NONE) }
+        val fs = if (a.candidate.alias != null) aliased(a.candidate, Subst.NONE) else a.candidate.owner?.let { substOf(it) } ?: Subst.NONE
         return infer.check {
             own.indices.all { i -> own[i].bounds.all { it == Builtins.anyOrNull || infer.sub(vars[i].type, gs(it)) } } &&
                 (f.receiver == null || g.receiver == null || infer.sub(fs(f.receiver!!), gs(g.receiver!!))) && args.indices.all { i ->
@@ -996,6 +1000,39 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         }
     }
 
+    /** The lambda that does what the reference [e] does, for an inline function that puts the call in its own code. */
+    private fun opened(e: Expr, wanted: Type): Expr {
+        val kind = wanted.classType?.symbol as? FunctionClass ?: return e
+        if (!kind.id.startsWith("kotlin/Function")) return e
+        val f = Frame(frame, frame.owner, frame.name)
+        val inputs: List<Local>
+        val body: Expr
+        // Other values have to be computed before the call, even if nothing uses the reference.
+        fun fixed(x: Expr?) = x == null || x.real is ThisRef || x.real.let { it is GetLocal && !it.local.isVar && !it.local.inlineable && it.local.delegate == null && !it.local.shared }
+        when {
+            e is FunctionRef && fixed(e.bound) && !e.suspends && e.sam == null -> { inputs = e.inputs; body = e.call }
+            // The class of a value is asked of the object that a reference gets, even for a primitive.
+            e is PropertyRef && e.bound == null && e.prop.name != "javaClass" -> {
+                val types = infer.zonk(e.type).classType!!.args.map { it.type }
+                inputs = types.dropLast(1).map { Local("p0", it, false) }
+                val self = inputs.firstOrNull()?.let { GetLocal(it, it.type) }
+                body = GetProp(e.prop, self.takeIf { e.prop.owner != null }, self.takeIf { e.prop.receiver != null }, types.last()).also { it.declared = types.last(); it.owner = e.owner }
+            }
+            else -> return e
+        }
+        for (l in inputs) l.owner = f
+        f.isLambda = true
+        f.inlined = true
+        f.beforeSuper = frame.beforeSuper
+        f.params = inputs
+        f.result = body.type
+        val self = (e as? FunctionRef)?.receiver?.let { l -> l.owner = f; SetLocal(l, e.bound!!, declares = true) }
+        val value = if (infer.zonk(body.type) == Builtins.unit) body else Return(f, body)
+        f.body = if (self == null) value else Block(listOf(self, value), value.type)
+        val type = ClassType(library.classOrNull("kotlin/Function${inputs.size}")!!, (inputs.map { it.type } + body.type).map { Arg(Variance.INV, it) }, false)
+        return LambdaExpr(f, type).also { it.line = e.line; it.name = if (e is FunctionRef) e.name else (e as PropertyRef).name }
+    }
+
     private fun analyze(p: Postponed) {
         val savedScope = scope
         val savedFlow = flow
@@ -1010,7 +1047,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             val open = wanted is VarType || wanted.isClass("kotlin/Any")
             val e = reference(n, if (open) null else wanted) ?: decline("callable reference")
             if (open) { if (!infer.sub(e.type, wanted)) decline("type mismatch") }
-            p.expr.actual = e
+            p.expr.actual = if (p.inlined) opened(e, wanted) else e
         } else {
             val target = functionType(wanted, null)
             val early = p.expr.early

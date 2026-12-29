@@ -877,7 +877,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val value = argument(right)
         val direct = tryOperator(name + "Assign", old, listOf(value), vars, lambdas)
         if (direct != null) {
-            if (place.writable && operatorExists(name, old, value)) decline("ambiguous compound assignment")
+            if (place.writable && operatorFits(name, old, value)) decline("ambiguous compound assignment")
             out.add(direct)
         } else {
             val new = tryOperator(name, old, listOf(value), vars, lambdas) ?: decline("missing operator")
@@ -937,6 +937,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val none = if (type === Builtins.unit) null else Const(null, Builtins.nothingOrNull)
         return Block(listOf(SetLocal(l, source, declares = true), If(Equals(GetLocal(l, l.type), Const(null, Builtins.nothingOrNull), true, true), e, none, type)), type)
     }
+
+    /** Whether the value of the operator could be assigned to what it is applied to. */
+    private fun operatorFits(name: String, receiver: Expr, arg: Expr): Boolean =
+        infer.check { choose(operators(name, receiver), listOf(CallArg(null, false, arg)), null, null)?.let { infer.sub(it.result, receiver.type) } == true }
 
     private fun operatorExists(name: String, receiver: Expr, arg: Expr): Boolean = infer.check { choose(operators(name, receiver), listOf(CallArg(null, false, arg)), null, null) != null }
 
@@ -1886,7 +1890,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     /** Resolves a condition only to see which constant, entry or object it names. */
     private fun peek(n: Int): Expr? = when (ast.kind(n)) {
         BOOLEAN_CONSTANT, NULL -> resolve(n, null, false)
-        PARENTHESIZED -> peek(ast.last(n))
+        PARENTHESIZED, ANNOTATED_EXPRESSION -> peek(ast.last(n))
         REFERENCE_EXPRESSION, DOT_QUALIFIED_EXPRESSION -> {
             val saved = flow
             val e = if (ast.kind(n) == REFERENCE_EXPRESSION || simplePath(n)) resolve(n, null, false) else null
@@ -2211,6 +2215,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     /** Arguments of reified parameters must be known at run time. */
     private fun reified(fn: FunctionSymbol, a: Applied, types: List<Type>?) {
+        if (a.candidate.alias != null) {
+            if (fn.owner?.id == "kotlin/Array") later { known(infer.zonk(a.paramTypes[1]).classType!!.args.last().type.let { val z = infer.zonk(it); if (z is FlexType) z.lower else z }) }
+            return
+        }
         val params = if (fn.isConstructor) (if (fn.owner!!.id == "kotlin/Array") fn.owner!!.params else return) else fn.typeParams
         for ((i, p) in params.withIndex()) {
             if (!p.reified && !fn.isConstructor) continue
@@ -2751,8 +2759,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return ClassLit(null, e, ClassType(kClass, listOf(Arg(Variance.OUT, t)), false))
     }
 
-    /** What a callable reference can name, with the value it is bound to. */
-    private class Named(val symbol: CallableSymbol, val view: ClassType?, val bound: Expr?, val self: Type?, val holder: ClassSymbol? = null)
+    /** What a callable reference can name, with the value it is bound to. The [view] of an [aliased] class has all its type arguments. */
+    private class Named(val symbol: CallableSymbol, val view: ClassType?, val bound: Expr?, val self: Type?, val holder: ClassSymbol? = null, val aliased: Boolean = false)
 
     /** `::f`, `x::f` and `C::f`. Null when nothing matches [wanted]. */
     override fun reference(n: Int, wanted: Type?): Expr? {
@@ -2786,7 +2794,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun narrower(a: Map.Entry<Named, Expr>, b: Map.Entry<Named, Expr>): Boolean {
         val x = a.value as? FunctionRef ?: return false
         val y = b.value as? FunctionRef ?: return false
-        if (x.fn.typeParams.isNotEmpty() || y.fn.typeParams.isNotEmpty()) return false
+        if (x.fn.typeParams.isNotEmpty() || y.fn.typeParams.isNotEmpty()) return narrower(x, y)
         fun inputs(r: Named, e: FunctionRef): List<Type> {
             val values = if (r.self == null) e.inputs else e.inputs.drop(1)
             return listOfNotNull(e.fn.receiver ?: r.self ?: r.bound?.type) + values.map { it.type }
@@ -2796,6 +2804,20 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val other = inputs(b.key, y)
         if (there.any { it.mentionsVar() } || other.any { it.mentionsVar() }) return false
         return below(there, other) && (!below(other, there) || !x.reshaped && y.reshaped)
+    }
+
+    /** The same for generic functions without a receiver. Of equals the one without varargs and with fewer defaults wins. */
+    private fun narrower(x: FunctionRef, y: FunctionRef): Boolean {
+        fun simple(e: FunctionRef) = e.fn.owner == null && e.fn.receiver == null && e.sam == null
+        if (!simple(x) || !simple(y) || x.taken.size != y.taken.size) return false
+        fun below(a: FunctionRef, b: FunctionRef) = infer.check {
+            val general = Subst.of(b.fn.typeParams, b.fn.typeParams.map { InferVar(it).type })
+            b.fn.typeParams.all { p -> p.bounds.all { it == Builtins.anyOrNull || infer.sub(general(ParamType(p, false)), general(it)) } } &&
+                a.taken.indices.all { infer.sub(a.taken[it], general(b.taken[it])) }
+        }
+        fun varargs(e: FunctionRef) = e.fn.params.any { it.vararg != null }
+        fun defaults(e: FunctionRef) = e.fn.params.count { it.vararg == null } - e.taken.size
+        return below(x, y) && (!below(y, x) || if (varargs(x) != varargs(y)) !varargs(x) else !varargs(x) && defaults(x) < defaults(y))
     }
 
     override fun fit(n: Int, wanted: Type): Fit {
@@ -2930,21 +2952,22 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun topLevel(s: CallableSymbol): Named = s.owner?.takeIf { it.isObject }.let { o -> Named(s, o?.plain(false), o?.let { objectRef(it) }, null) }
 
     private fun created(found: Any?): List<Named> {
+        var view: ClassType? = null
         val c = when (found) {
             is ClassSymbol -> found
-            is AliasSymbol -> (found.target as? ClassType)?.takeIf { it.args.isEmpty() }?.symbol ?: decline("constructor through an alias")
+            is AliasSymbol -> (found.target as? ClassType)?.takeIf { t -> found.params.isEmpty() && t.args.all { it.variance == Variance.INV } }?.also { view = it }?.symbol ?: decline("constructor through an alias")
             else -> return emptyList()
         }
         if (c.isInterface) { if (c.functional) decline("reference to a functional interface constructor"); return emptyList() }
         if (c.inner) decline("inner constructor reference")
-        return c.constructors.filter { !c.isObject && canSee(it, null) }.map { Named(it, null, null, null) }
+        return c.constructors.filter { !c.isObject && canSee(it, null) }.map { Named(it, view, null, null, aliased = view != null) }
     }
 
     /** Checks the target against the expected type. Its type parameters become variables, which go to [vars]. */
     private fun referenceTo(r: Named, wanted: Type?, vars: MutableList<InferVar>): Expr? {
         val s = r.symbol
         val outer = r.view?.let { if (s is FunctionSymbol && s.isConstructor) Subst.of(it.symbol.params, it.args.map { a -> a.type }) else substOf(it) } ?: Subst.NONE
-        val generic = if (s is FunctionSymbol && s.isConstructor) s.owner!!.let { o -> if (o.inner) o.params.dropLast(o.outer!!.params.size) else o.params } else s.typeParams
+        val generic = if (r.aliased) emptyList() else if (s is FunctionSymbol && s.isConstructor) s.owner!!.let { o -> if (o.inner) o.params.dropLast(o.outer!!.params.size) else o.params } else s.typeParams
         val fresh = generic.map { InferVar(it) }
         val subst = if (fresh.isEmpty()) outer else Subst.of(generic, fresh.map { it.type }).let { if (outer === Subst.NONE) it else it.then(outer) }
         for ((i, p) in generic.withIndex()) for (b in p.bounds) if (b != Builtins.anyOrNull && !infer.sub(fresh[i].type, subst(b))) return null
@@ -2983,13 +3006,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val inputs = ArrayList<Type>(self)
         val values = arrayOfNulls<Expr>(f.params.size)
         val locals = ArrayList<Local>()
+        val taken = ArrayList<Type>()
         fun input(t: Type): Expr = Local("p${locals.size}", t, false).let { l -> locals.add(l); GetLocal(l, t) }
         val receiver = r.self?.let { input(it) }
         var adapted = converted
         var spreads = false
         var unit = false
         var reshaped = converted
-        if (target == null) for ((i, p) in f.params.withIndex()) { val t = subst(p.type); inputs.add(t); values[i] = input(t) }
+        if (target == null) for ((i, p) in f.params.withIndex()) { val t = subst(p.type); inputs.add(t); taken.add(p.type); values[i] = input(t) }
         else {
             val given = target.args.dropLast(1).drop(self.size)
             if (target.args.size - 1 < self.size) return null
@@ -3005,10 +3029,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                     else {
                         t = subst(p.vararg)
                         items.add(input(t))
+                        taken.add(p.vararg)
                         if (i < given.lastIndex && at < f.params.lastIndex) decline("vararg before other parameters in a reference")
                     }
                 } else values[at++] = input(t)
                 inputs.add(t)
+                if (taken.size < inputs.size - self.size) taken.add(p.type)
             }
             for ((i, p) in f.params.withIndex()) if (values[i] == null) {
                 if (p.vararg != null && (i == at && items.isNotEmpty() || !f.hasDefault(i))) {
@@ -3045,6 +3071,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val e = FunctionRef(f, r.bound, t, locals, bound, if (unit) Discard(call) else call, (if (spreads) 2 else 0) + (if (converted) 4 else 0) + if (unit) 8 else 0, adapted)
         e.holder = r.holder
         e.reshaped = reshaped
+        e.taken = taken
         if (!sam) return e
         val c = wanted.with(false) as ClassType
         if (c.symbol.origin != Origin.JAVA) return SamWrap(e, ClassType(c.symbol, c.args.map { Arg(Variance.INV, if (it.variance == Variance.STAR) Builtins.anyOrNull else it.type) }, false))

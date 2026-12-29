@@ -1,5 +1,6 @@
 # Upstream box tests that pass with the direct compiler. box.sh fails when a listed test
 # stops passing or an unlisted test passes; "--update" adds tests and never removes one.
+compiler/direct-jvm/testData/box/aliasConstructors.kt
 compiler/direct-jvm/testData/box/bareTypes.kt
 compiler/direct-jvm/testData/box/contextParameters.kt
 compiler/direct-jvm/testData/box/dataObjects.kt
@@ -7,8 +8,10 @@ compiler/direct-jvm/testData/box/delegatedExtensions.kt
 compiler/direct-jvm/testData/box/deprecationLevels.kt
 compiler/direct-jvm/testData/box/destructuringForms.kt
 compiler/direct-jvm/testData/box/explicitBackingFields.kt
+compiler/direct-jvm/testData/box/genericReferences.kt
 compiler/direct-jvm/testData/box/inlineDefaultLambdas.kt
 compiler/direct-jvm/testData/box/inlineProperties.kt
+compiler/direct-jvm/testData/box/inlinedReferences.kt
 compiler/direct-jvm/testData/box/javaCollections.kt
 compiler/direct-jvm/testData/box/lambdaResults.kt
 compiler/direct-jvm/testData/box/literalsInBranches.kt
@@ -2573,6 +2576,7 @@ compiler/testData/codegen/box/funInterface/equality/simpleLambdas.kt
 compiler/testData/codegen/box/funInterface/funConversionInVararg.kt
 compiler/testData/codegen/box/funInterface/funInterfaceCallInLambda.kt
 compiler/testData/codegen/box/funInterface/funInterfaceInheritance.kt
+compiler/testData/codegen/box/funInterface/funInterfaceTypealias.kt
 compiler/testData/codegen/box/funInterface/funInterfaceWithReceiver.kt
 compiler/testData/codegen/box/funInterface/functionAndFunInterfaceSharedClassSplit.kt
 compiler/testData/codegen/box/funInterface/implIsNotFunction.kt
@@ -5959,6 +5963,8 @@ compiler/testData/codegen/box/typeMapping/nullNothing.kt
 compiler/testData/codegen/box/typealias/deserializedAbbreviationWithRedundantArgument.kt
 compiler/testData/codegen/box/typealias/enumEntryQualifier.kt
 compiler/testData/codegen/box/typealias/extensionFunction.kt
+compiler/testData/codegen/box/typealias/genericTypeAliasConstructor.kt
+compiler/testData/codegen/box/typealias/genericTypeAliasConstructor2.kt
 compiler/testData/codegen/box/typealias/genericTypeAliasConstructor_implicitTypeArguments.kt
 compiler/testData/codegen/box/typealias/incorrectTypeOfTypealiasForSuspendFTMM.kt
 compiler/testData/codegen/box/typealias/incorrectTypeOfTypealiasForSuspendFunctionalType.kt
@@ -5970,6 +5976,7 @@ compiler/testData/codegen/box/typealias/simple.kt
 compiler/testData/codegen/box/typealias/typeAliasCompanion.kt
 compiler/testData/codegen/box/typealias/typeAliasConstructor.kt
 compiler/testData/codegen/box/typealias/typeAliasConstructorAccessor.kt
+compiler/testData/codegen/box/typealias/typeAliasConstructorForArray.kt
 compiler/testData/codegen/box/typealias/typeAliasConstructorInSuperCall.kt
 compiler/testData/codegen/box/typealias/typeAliasFunction.kt
 compiler/testData/codegen/box/typealias/typeAliasInAnonymousObjectType.kt
@@ -6247,6 +6254,7 @@ compiler/testData/codegen/boxJvm/callableReference/kt21092b.kt
 compiler/testData/codegen/boxJvm/callableReference/kt55138.kt
 compiler/testData/codegen/boxJvm/callableReference/optimizedSuperclasses.kt
 compiler/testData/codegen/boxJvm/callableReference/property/kt6870_privatePropertyReference.kt
+compiler/testData/codegen/boxJvm/callableReference/referenceToTypealiasConstructorInLet.kt
 compiler/testData/codegen/boxJvm/callableReference/serializability/adaptedReferences.kt
 compiler/testData/codegen/boxJvm/casts/arrayDowncastingContravariant.kt
 compiler/testData/codegen/boxJvm/casts/arrayDowncatingInvariant.kt

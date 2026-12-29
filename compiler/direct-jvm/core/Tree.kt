@@ -118,6 +118,9 @@ class FunctionRef(
     /** It does more than to ignore the result. K2 then prefers a function that fits as it is. */
     var reshaped = false
 
+    /** The declared types of the parameters that the inputs go to. */
+    var taken: List<Type> = emptyList()
+
     /** The binary name of the class behind it. */
     var name = ""
 

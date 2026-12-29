@@ -731,12 +731,6 @@ class Checks(private val module: Module) {
         if (!initialized && p.hasField && !p.isLateinit && (p.customGetter || p.setterFrame != null) && c != null) decline("property with an accessor and no initializer")
     }
 
-    private fun mentions(t: Type, p: TypeParam): Boolean = when (t) {
-        is ParamType -> t.param === p
-        is ClassType -> t.args.any { it.variance != Variance.STAR && mentions(it.type, p) }
-        else -> false
-    }
-
     // ---- types ----
 
     /** Written type arguments must satisfy the bounds of their parameters. */
@@ -785,4 +779,10 @@ class Checks(private val module: Module) {
     }
 
     private fun within(c: ClassSymbol, outer: ClassSymbol): Boolean = c === outer || c.outer?.let { within(it, outer) } ?: false
+}
+
+internal fun mentions(t: Type, p: TypeParam): Boolean = when (t) {
+    is ParamType -> t.param === p
+    is ClassType -> t.args.any { it.variance != Variance.STAR && mentions(it.type, p) }
+    else -> false
 }
