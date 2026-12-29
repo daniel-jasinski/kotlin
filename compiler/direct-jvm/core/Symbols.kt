@@ -241,7 +241,22 @@ sealed class CallableSymbol(val name: String) {
     var scope: Scope? = null
 }
 
+/** The class that shares its private members, which for a companion is the class around it. */
+internal val ClassSymbol.sharer: ClassSymbol get() = if (companionObject) outer!!.sharer else this
+
+/** What annotations ask of the JVM method itself. */
+class Traits {
+    /** The class of an object has the method without an instance, or the class around a companion has another one that is. */
+    var static = false
+    var synchronized = false
+
+    /** Java gets a method for each number of arguments that the defaults allow. */
+    var overloads = false
+    var throws: List<String> = emptyList()
+}
+
 class FunctionSymbol(name: String) : CallableSymbol(name) {
+    var traits: Traits? = null
     var params: List<Param> = emptyList()
     private var type: Type? = null
     private var pending: (() -> Type)? = null
@@ -256,6 +271,9 @@ class FunctionSymbol(name: String) : CallableSymbol(name) {
     var isInfix = false
     var isSuspend = false
     var isTailrec = false
+
+    /** Whether each call has a descriptor of its own, made of the types at the call, as for `MethodHandle.invoke`. */
+    var isPolymorphic = false
     var lambdaOverload = false
     var stableNames = true
     var jvmName: String = name
@@ -341,6 +359,7 @@ class PropertySymbol(name: String) : CallableSymbol(name) {
 
 /** [base] is the name as far as it does not depend on the type of the property, which its body may have to tell. */
 class Accessor(val base: String, val desc: String?, private val mangled: (() -> String)? = null) {
+    var traits: Traits? = null
     val name: String by lazy(LazyThreadSafetyMode.PUBLICATION) { mangled?.invoke() ?: base }
 }
 

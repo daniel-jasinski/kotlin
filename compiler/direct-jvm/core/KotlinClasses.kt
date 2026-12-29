@@ -150,6 +150,8 @@ class ProtoSource(
     }
 
     /** Annotations that change how a call resolves. */
+    private val static = "Lkotlin/jvm/JvmStatic;"
+
     private fun annotate(symbol: CallableSymbol, annotations: List<AnnotationData>) {
         for (a in annotations) when (a.desc) {
             "Lkotlin/Deprecated;" -> when (a.values["level"]) {
@@ -196,6 +198,7 @@ class ProtoSource(
                 symbol.body = file.name
                 file.method(signature.name, signature.desc)?.let { m ->
                     annotate(symbol, m.annotations)
+                    if (m.annotations.any { it.desc == static }) symbol.traits = Traits().also { it.static = true }
                     // An inline-only function is private in the class file. A call has no choice but to inline it.
                     symbol.inlineOnly = m.access and org.jetbrains.org.objectweb.asm.Opcodes.ACC_PRIVATE != 0
                 }
@@ -258,10 +261,10 @@ class ProtoSource(
             }
         }
         if (signature.hasSetter()) symbol.setter = Accessor(names.getString(signature.setter.name), names.getString(signature.setter.desc))
-        if (signature.hasSyntheticMethod()) {
-            val desc = names.getString(signature.syntheticMethod.desc)
-            file.method(names.getString(signature.syntheticMethod.name), desc)?.let { annotate(symbol, it.annotations) }
-        }
+        val own = if (signature.hasSyntheticMethod()) file.method(names.getString(signature.syntheticMethod.name), names.getString(signature.syntheticMethod.desc)) else null
+        if (own != null) annotate(symbol, own.annotations)
+        if (owner?.isObject == true) for (a in listOfNotNull(symbol.getter, symbol.setter))
+            if ((own?.annotations.orEmpty() + file.method(a.base, a.desc!!)?.annotations.orEmpty()).any { it.desc == static }) a.traits = Traits().also { it.static = true }
         val field = JvmProtoBufUtil.getJvmFieldSignature(p, names, table)
         if (field != null) {
             symbol.fieldName = field.name
@@ -442,6 +445,9 @@ class FunctionClass(id: String, val arity: Int, private val family: Int, private
         for (p in params) p.bounds = listOf(Builtins.anyOrNull)
         invoke.jvmOwner = "kotlin/jvm/functions/Function$inputs"
     }
+
+    /** The same function type without what only a reference has. */
+    fun simple(t: ClassType): ClassType = if (!reflective) t else ClassType(library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + arity)!!, t.args, t.nullable, t.ext)
 
     /** The function type behind a suspend function type: one more parameter for the continuation, and a result that can say that the call has suspended. */
     fun plain(t: ClassType): ClassType {

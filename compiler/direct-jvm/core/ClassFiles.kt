@@ -105,7 +105,7 @@ class ClassFileField(val access: Int, val name: String, val desc: String, val si
     val annotations = ArrayList<AnnotationData>(0)
 }
 
-class AnnotationData(val desc: String) {
+class AnnotationData(val desc: String, val visible: Boolean = true) {
     val values = HashMap<String, Any?>(2)
 }
 
@@ -166,9 +166,9 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION) {
         val method = ClassFileMethod(access, name, descriptor, signature)
         methods.add(method)
         return object : MethodVisitor(Opcodes.API_VERSION) {
-            override fun visitAnnotation(descriptor: String, visible: Boolean): AnnotationVisitor = AnnotationData(descriptor).let { method.annotations.add(it); Values(it) }
+            override fun visitAnnotation(descriptor: String, visible: Boolean): AnnotationVisitor = AnnotationData(descriptor, visible).let { method.annotations.add(it); Values(it) }
             override fun visitParameterAnnotation(parameter: Int, descriptor: String, visible: Boolean): AnnotationVisitor {
-                val data = AnnotationData(descriptor)
+                val data = AnnotationData(descriptor, visible)
                 method.paramAnnotations.getOrPut(parameter) { ArrayList(1) }.add(data)
                 return Values(data)
             }

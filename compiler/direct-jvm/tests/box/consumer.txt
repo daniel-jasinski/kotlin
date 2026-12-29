@@ -235,6 +235,7 @@ compiler/testData/codegen/box/dataClasses/fromOtherModule.kt
 compiler/testData/codegen/box/defaultArguments/complexInheritance.kt
 compiler/testData/codegen/box/defaultArguments/constructor/anonymousObjectAsDefaultParam.kt
 compiler/testData/codegen/box/defaultArguments/defaultArgumentsInFunctionWithExpressionAsBody.kt
+compiler/testData/codegen/box/defaultArguments/kt48391.kt
 compiler/testData/codegen/box/defaultArguments/private/clashingNames.kt
 compiler/testData/codegen/box/defaultArguments/protected.kt
 compiler/testData/codegen/box/defaultArguments/referenceAsArg.kt
@@ -468,6 +469,8 @@ compiler/testData/codegen/box/inlineClasses/checkLambdaWithInlineClassesInFuncti
 compiler/testData/codegen/box/inlineClasses/checkLambdaWithInlineClassesInFunctionalTypeGeneric.kt
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/inlineLambdaInInlineClassFun.kt
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/inlineLambdaInInlineClassFunGeneric.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/kt30780.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/kt30780Generic.kt
 compiler/testData/codegen/box/inlineClasses/crossinlineWithInlineClassInParameter.kt
 compiler/testData/codegen/box/inlineClasses/crossinlineWithInlineClassInParameterGeneric.kt
 compiler/testData/codegen/box/inlineClasses/crossinlineWithInlineClassInParameterGeneric2.kt
@@ -792,6 +795,7 @@ compiler/testData/codegen/box/syntheticAccessors/functionsWithDefaultValues/seve
 compiler/testData/codegen/box/syntheticAccessors/functionsWithDefaultValues/severalDefaultValuesCrossModuleCase.kt
 compiler/testData/codegen/box/syntheticAccessors/functionsWithDefaultValues/topLevelFunction.kt
 compiler/testData/codegen/box/syntheticAccessors/functionsWithDefaultValues/topLevelFunctionCrossModuleCase.kt
+compiler/testData/codegen/box/syntheticAccessors/inline.kt
 compiler/testData/codegen/box/syntheticAccessors/inlineInOtherClass.kt
 compiler/testData/codegen/box/syntheticAccessors/kt10047.kt
 compiler/testData/codegen/box/syntheticAccessors/kt9717.kt

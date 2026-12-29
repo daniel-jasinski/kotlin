@@ -762,6 +762,7 @@ compiler/testData/codegen/box/classes/classObjectAsStaticInitializer.kt
 compiler/testData/codegen/box/classes/classObjectField.kt
 compiler/testData/codegen/box/classes/classObjectInTrait.kt
 compiler/testData/codegen/box/classes/classObjectNotOfEnum.kt
+compiler/testData/codegen/box/classes/classObjectWithPrivateGenericMember.kt
 compiler/testData/codegen/box/classes/classObjectsWithParentClasses.kt
 compiler/testData/codegen/box/classes/comanionObjectFieldVsClassField.kt
 compiler/testData/codegen/box/classes/defaultObjectSameNamesAsInOuter.kt
@@ -793,6 +794,7 @@ compiler/testData/codegen/box/classes/inner/kt6708.kt
 compiler/testData/codegen/box/classes/inner/properOuter.kt
 compiler/testData/codegen/box/classes/inner/properSuperLinking.kt
 compiler/testData/codegen/box/classes/innerClass.kt
+compiler/testData/codegen/box/classes/kt1018.kt
 compiler/testData/codegen/box/classes/kt1120.kt
 compiler/testData/codegen/box/classes/kt1157.kt
 compiler/testData/codegen/box/classes/kt1247.kt
@@ -849,6 +851,7 @@ compiler/testData/codegen/box/classes/kt725.kt
 compiler/testData/codegen/box/classes/kt8011.kt
 compiler/testData/codegen/box/classes/kt8011a.kt
 compiler/testData/codegen/box/classes/kt940.kt
+compiler/testData/codegen/box/classes/kt9642.kt
 compiler/testData/codegen/box/classes/namedClassObject.kt
 compiler/testData/codegen/box/classes/nestedInitBlocksWithLambda.kt
 compiler/testData/codegen/box/classes/outerThis.kt
@@ -1804,6 +1807,7 @@ compiler/testData/codegen/box/defaultArguments/function/trait.kt
 compiler/testData/codegen/box/defaultArguments/inheritedFromInterfaceViaAbstractSuperclass.kt
 compiler/testData/codegen/box/defaultArguments/kt47073.kt
 compiler/testData/codegen/box/defaultArguments/kt47073_nested.kt
+compiler/testData/codegen/box/defaultArguments/kt48391.kt
 compiler/testData/codegen/box/defaultArguments/kt59326.kt
 compiler/testData/codegen/box/defaultArguments/kt6382.kt
 compiler/testData/codegen/box/defaultArguments/private/clashingNames.kt
@@ -2911,6 +2915,8 @@ compiler/testData/codegen/box/inlineArgsInPlace/suspensionPointInsideArgument.kt
 compiler/testData/codegen/box/inlineClass/defaultEquals.kt
 compiler/testData/codegen/box/inlineClass/nestedInlineClasses.kt
 compiler/testData/codegen/box/inlineClass/secondaryConstructorWithGenerics.kt
+compiler/testData/codegen/box/inlineClasses/UIntArraySortExample.kt
+compiler/testData/codegen/box/inlineClasses/UIntArraySortExampleGeneric.kt
 compiler/testData/codegen/box/inlineClasses/UIntSafeAsInt.kt
 compiler/testData/codegen/box/inlineClasses/annotatedMemberExtensionProperty.kt
 compiler/testData/codegen/box/inlineClasses/annotatedMemberExtensionPropertyGeneric.kt
@@ -3128,6 +3134,10 @@ compiler/testData/codegen/box/inlineClasses/conformToComparableAndCallInterfaceM
 compiler/testData/codegen/box/inlineClasses/conformToComparableAndCallInterfaceMethodGeneric.kt
 compiler/testData/codegen/box/inlineClasses/constructorCallableReference.kt
 compiler/testData/codegen/box/inlineClasses/constructorCallableReferenceGeneric.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/accessPrivateInlineClassCompanionMethod.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/accessPrivateInlineClassCompanionMethod2.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/accessPrivateInlineClassCompanionMethod2Generic.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/accessPrivateInlineClassCompanionMethodGeneric.kt
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/accessPrivateInlineClassConstructorFromCompanion.kt
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/accessPrivateInlineClassConstructorFromCompanionGeneric.kt
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/accessPrivateInlineClassConstructorFromLambda.kt
@@ -3152,12 +3162,20 @@ compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/captureInlineCl
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/captureInlineClassInstanceInObjectGeneric.kt
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/inlineLambdaInInlineClassFun.kt
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/inlineLambdaInInlineClassFunGeneric.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/kt26858.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/kt26858Generic.kt
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/kt27513.kt
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/kt27513Generic.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/kt30780.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/kt30780Generic.kt
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/lambdaInInlineClassFun.kt
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/lambdaInInlineClassFunGeneric.kt
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/objectInInlineClassFun.kt
 compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/objectInInlineClassFunGeneric.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/toPrivateCompanionFun.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/toPrivateCompanionFunGeneric.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/toPrivateCompanionVal.kt
+compiler/testData/codegen/box/inlineClasses/contextsAndAccessors/toPrivateCompanionValGeneric.kt
 compiler/testData/codegen/box/inlineClasses/correctBoxingForBranchExpressions.kt
 compiler/testData/codegen/box/inlineClasses/correctBoxingForBranchExpressionsGeneric.kt
 compiler/testData/codegen/box/inlineClasses/createInlineClassInArgumentPosition.kt
@@ -3712,7 +3730,9 @@ compiler/testData/codegen/box/innerNested/innerWithThisInDefaultArguments.kt
 compiler/testData/codegen/box/innerNested/kt3132.kt
 compiler/testData/codegen/box/innerNested/kt3927.kt
 compiler/testData/codegen/box/innerNested/kt46829.kt
+compiler/testData/codegen/box/innerNested/kt5363.kt
 compiler/testData/codegen/box/innerNested/kt63732.kt
+compiler/testData/codegen/box/innerNested/kt6804.kt
 compiler/testData/codegen/box/innerNested/nestedClassInObject.kt
 compiler/testData/codegen/box/innerNested/nestedClassObject.kt
 compiler/testData/codegen/box/innerNested/nestedEnumConstant.kt
@@ -4007,6 +4027,9 @@ compiler/testData/codegen/box/objectIntrinsics/objects.kt
 compiler/testData/codegen/box/objects/anonymousObjectPropertyInitialization.kt
 compiler/testData/codegen/box/objects/anonymousObjectReturnsFromTopLevelFun.kt
 compiler/testData/codegen/box/objects/classCompanion.kt
+compiler/testData/codegen/box/objects/companionObjectAccess/kt27117.kt
+compiler/testData/codegen/box/objects/companionObjectAccess/kt27117_lv12.kt
+compiler/testData/codegen/box/objects/companionObjectAccess/kt27117_lv13.kt
 compiler/testData/codegen/box/objects/companionObjectAccess/kt27121.kt
 compiler/testData/codegen/box/objects/companionObjectAccess/kt27121_lv12.kt
 compiler/testData/codegen/box/objects/companionObjectAccess/kt27121_lv13.kt
@@ -4053,6 +4076,8 @@ compiler/testData/codegen/box/objects/initializerBlockResetToDefault.kt
 compiler/testData/codegen/box/objects/innerClassInsideAnonymousObject.kt
 compiler/testData/codegen/box/objects/interfaceCompanion.kt
 compiler/testData/codegen/box/objects/interfaceCompanionObjectReference.kt
+compiler/testData/codegen/box/objects/kt1047.kt
+compiler/testData/codegen/box/objects/kt1047a.kt
 compiler/testData/codegen/box/objects/kt11117.kt
 compiler/testData/codegen/box/objects/kt1186.kt
 compiler/testData/codegen/box/objects/kt1600.kt
@@ -4337,6 +4362,7 @@ compiler/testData/codegen/box/properties/kt3551.kt
 compiler/testData/codegen/box/properties/kt3556.kt
 compiler/testData/codegen/box/properties/kt3930.kt
 compiler/testData/codegen/box/properties/kt4140.kt
+compiler/testData/codegen/box/properties/kt4252.kt
 compiler/testData/codegen/box/properties/kt4252_2.kt
 compiler/testData/codegen/box/properties/kt4340.kt
 compiler/testData/codegen/box/properties/kt4373.kt
@@ -4344,7 +4370,10 @@ compiler/testData/codegen/box/properties/kt4383.kt
 compiler/testData/codegen/box/properties/kt49203_lateinit.kt
 compiler/testData/codegen/box/properties/kt49203_var.kt
 compiler/testData/codegen/box/properties/kt613.kt
+compiler/testData/codegen/box/properties/kt8928.kt
 compiler/testData/codegen/box/properties/kt9603.kt
+compiler/testData/codegen/box/properties/lateinit/accessor.kt
+compiler/testData/codegen/box/properties/lateinit/accessorException.kt
 compiler/testData/codegen/box/properties/lateinit/accessorExceptionPublic.kt
 compiler/testData/codegen/box/properties/lateinit/exceptionField.kt
 compiler/testData/codegen/box/properties/lateinit/exceptionGetter.kt
@@ -4362,6 +4391,7 @@ compiler/testData/codegen/box/properties/lateinit/overrideException.kt
 compiler/testData/codegen/box/properties/lateinit/privateSetter.kt
 compiler/testData/codegen/box/properties/lateinit/privateSetterFromLambda.kt
 compiler/testData/codegen/box/properties/lateinit/privateSetterViaSubclass.kt
+compiler/testData/codegen/box/properties/lateinit/privateVarInCompanion.kt
 compiler/testData/codegen/box/properties/lateinit/simpleVar.kt
 compiler/testData/codegen/box/properties/lateinit/topLevel/accessorException.kt
 compiler/testData/codegen/box/properties/lateinit/topLevel/accessorForTopLevelLateinit.kt
@@ -5552,10 +5582,12 @@ compiler/testData/codegen/box/syntheticAccessors/accessorForGenericMethod.kt
 compiler/testData/codegen/box/syntheticAccessors/accessorForGenericMethodWithDefaults.kt
 compiler/testData/codegen/box/syntheticAccessors/accessorForPrivatePropertyReference.kt
 compiler/testData/codegen/box/syntheticAccessors/accessorForProtected.kt
+compiler/testData/codegen/box/syntheticAccessors/accessorForProtectedPropertyReference.kt
 compiler/testData/codegen/box/syntheticAccessors/functionsWithDefaultValues/extensionFunction.kt
 compiler/testData/codegen/box/syntheticAccessors/functionsWithDefaultValues/memberFunction.kt
 compiler/testData/codegen/box/syntheticAccessors/functionsWithDefaultValues/severalDefaultValues.kt
 compiler/testData/codegen/box/syntheticAccessors/functionsWithDefaultValues/topLevelFunction.kt
+compiler/testData/codegen/box/syntheticAccessors/inline.kt
 compiler/testData/codegen/box/syntheticAccessors/inlineInOtherClass.kt
 compiler/testData/codegen/box/syntheticAccessors/kt10047.kt
 compiler/testData/codegen/box/syntheticAccessors/kt21258_indirect.kt
@@ -5563,6 +5595,10 @@ compiler/testData/codegen/box/syntheticAccessors/kt21258_simple.kt
 compiler/testData/codegen/box/syntheticAccessors/kt9717.kt
 compiler/testData/codegen/box/syntheticAccessors/kt9717DifferentPackages.kt
 compiler/testData/codegen/box/syntheticAccessors/protectedFromLambda.kt
+compiler/testData/codegen/box/syntheticAccessors/protectedMemberReferenceAccessor/kt46597_crossinline_method.kt
+compiler/testData/codegen/box/syntheticAccessors/protectedMemberReferenceAccessor/kt46597_crossinline_property.kt
+compiler/testData/codegen/box/syntheticAccessors/protectedMemberReferenceAccessor/kt46597_method.kt
+compiler/testData/codegen/box/syntheticAccessors/protectedMemberReferenceAccessor/kt46597_property.kt
 compiler/testData/codegen/box/syntheticAccessors/superCallFromMultipleSubclasses.kt
 compiler/testData/codegen/box/toArray/kt3177-toTypedArray.kt
 compiler/testData/codegen/box/toArray/returnToTypedArray.kt

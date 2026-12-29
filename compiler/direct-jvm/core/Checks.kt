@@ -198,7 +198,7 @@ class Checks(private val module: Module) {
             }
         }
         for (t in c.supertypes) check(t, Variance.OUT)
-        for (f in c.allDeclaredFunctions.ifEmpty { c.memberNames; c.allDeclaredFunctions }) {
+        for (f in c.allDeclaredFunctions) {
             if (f.visibility == Visibility.PRIVATE) decline("private member of a variant class")
             if (f.intrinsic != null) continue
             f.receiver?.let { check(it, Variance.IN) }
@@ -230,6 +230,7 @@ class Checks(private val module: Module) {
             if (functions.size > 1) clashes(functions)
         }
         signatures(c)
+        fields(c)
         delegated(c, inherited)
         for (f in c.allDeclaredFunctions) if (f.modality == Modality.ABSTRACT && c.modality == Modality.FINAL && !c.isInterface) decline("abstract member of a final class")
         if (c.kind == ClassKind.ENUM) for (f in c.allDeclaredFunctions + emptyList()) {
@@ -285,6 +286,7 @@ class Checks(private val module: Module) {
                 if (f.isStatic || f.visibility == Visibility.PRIVATE && a !== c || f.origin == Origin.JAVA && !source && sources.isEmpty()) continue
                 val family = c.allFunctions(name).firstOrNull { it.symbol === f || overrides(it.symbol, substOf(it.owner), f, view) } ?: continue
                 put(f.binaryName(), raw(f.desc()), family.symbol, source)
+                if (f.traits?.overloads == true) for (w in shorter(f)) put(f.binaryName(), raw(w.desc()), f, source)
                 if (source && name !in objectMethods) sources.add(f.binaryName())
             }
             for (p in a.properties(name)) {
@@ -296,14 +298,31 @@ class Checks(private val module: Module) {
         }
         for (p in c.allDeclaredProperties) if (p.hasField && (c.isObject && p.name == "INSTANCE" || p.name.substringAfterLast('$', "").toIntOrNull() != null)) decline("name of a JVM field")
         val own = c.ancestry.entries.filter { it.key.origin == Origin.SOURCE }
-        if (own.size == 1 && c.allDeclaredFunctions.isEmpty() && c.allDeclaredProperties.isEmpty()) return
+        if (own.size == 1 && c.allDeclaredFunctions.isEmpty() && c.allDeclaredProperties.isEmpty() && c.companion == null) return
         for ((a, t) in own) { val s = substOf(t); for (name in a.memberNames) visit(a, s, name) }
+        for ((a) in own) (a.companion as SourceClass?)?.let { standIns(it) { name, desc, s -> sources.add(name); put(name, desc, s, true) } }
         for (name in sources) if (name.endsWith("\$default")) decline("name of a JVM method")
         if (own.size == c.ancestry.size || own.size + 1 == c.ancestry.size && c.ancestry.keys.any { it === Builtins.any.symbol }) return
         for ((a, t) in c.ancestry) {
             if (a.origin == Origin.SOURCE || a === Builtins.any.symbol) continue
             val s = substOf(t)
             for (name in ArrayList(sources)) for (n in property(name) + name) visit(a, s, n)
+        }
+    }
+
+    /** K2 gives a class the accessors of a field that it inherits when one of its interfaces has the property. */
+    private fun fields(c: SourceClass) {
+        val interfaces = c.supertypes.filter { it.symbol.isInterface }.ifEmpty { return }
+        for (a in c.ancestry.keys) if (a !== c && !a.isInterface && a.origin != Origin.JAVA) for (name in a.memberNames) for (p in a.properties(name))
+            if (p.hasField && p.getter == null && !p.isConst && p.visibility != Visibility.PRIVATE && interfaces.any { it.symbol.allProperties(name).isNotEmpty() }) decline("inherited field for a property of an interface")
+    }
+
+    /** The static methods that the class around a companion has for it. */
+    private fun standIns(c: SourceClass, put: (String, String, CallableSymbol) -> Unit) {
+        for (f in c.allDeclaredFunctions) if (f.traits?.static == true) for (w in listOf(f) + if (f.traits!!.overloads) shorter(f) else emptyList()) put(f.binaryName(), raw(w.desc()), f)
+        for (p in c.allDeclaredProperties) {
+            p.getter?.let { if (it.traits?.static == true) put(it.name, raw(getterDesc(p)), p) }
+            p.setter?.let { if (it.traits?.static == true) put(it.name, raw(setterDesc(p)), p) }
         }
     }
 
@@ -535,6 +554,8 @@ class Checks(private val module: Module) {
         member(c, m, f, hasBody)
         if (!hasBody && f.modality != Modality.ABSTRACT) decline("function without a body")
         if (hasBody && KW_ABSTRACT in m) decline("abstract function with a body")
+        f.traits?.let { traits(it, f, c) }
+        if (f.explicitName) renamed(f, c)
         if (KW_OPERATOR in m) operator(f, c)
         if (KW_INFIX in m && !(f.params.size == 1 && (c != null || f.receiver != null) && f.params[0].vararg == null && !f.params[0].default)) decline("infix modifier")
         if (KW_TAILREC in m && (f.isInline || !f.closed && f.visibility != Visibility.PRIVATE)) decline("open tailrec function")
@@ -638,9 +659,36 @@ class Checks(private val module: Module) {
         if (!typed) decline("operator signature")
     }
 
+    /** The rules for the JVM annotations of a function or accessor. */
+    fun traits(t: Traits, s: CallableSymbol, c: SourceClass?, visibility: Visibility = s.visibility) {
+        if (t.static) shared(s, c, visibility)
+        if (t.synchronized && (s.isInline || s is FunctionSymbol && s.isSuspend || s.modality == Modality.ABSTRACT || c != null && (c.isInterface || c.value))) decline("synchronized method")
+        if (c?.kind == ClassKind.ANNOTATION) decline("JVM annotation in an annotation class")
+        if (!t.overloads) return
+        val f = s as FunctionSymbol
+        if (c != null && (c.isInterface || c.home != null || c.value) || f.modality == Modality.ABSTRACT || f.visibility == Visibility.PRIVATE || f.params.none { it.default }) decline("overloads for Java")
+        if (f.typeParams.any { it.reified } || f.isConstructor && (c!!.kind != ClassKind.CLASS || c.inner || c.modality == Modality.SEALED)) decline("overloads for Java")
+        if ((listOfNotNull(f.receiver, f.result) + f.params.map { it.type }).any { it.classType?.symbol?.value == true }) decline("overloads for Java with a value class")
+    }
+
+    private fun shared(s: CallableSymbol, c: SourceClass?, visibility: Visibility) {
+        if (c == null || c.kind != ClassKind.OBJECT || c.anonymous) decline("static member outside an object")
+        if (!c.companionObject) { if (s.isOverride) decline("static override") }
+        else if (c.outer!!.kind == ClassKind.ANNOTATION || c.outer.isInterface && visibility != Visibility.PUBLIC) decline("static member of an interface")
+    }
+
+    private fun renamed(s: CallableSymbol, c: SourceClass?) {
+        if (s.isOverride || c != null && (c.modality != Modality.FINAL && !s.closed || c.isInterface || c.value)) decline("JVM name of a member that can be overridden")
+    }
+
     fun property(p: PropertySymbol) {
         val ast = p.file!!.ast
         val c = p.owner as SourceClass?
+        val static = p.notes.any { it.id == "kotlin/jvm/JvmStatic" }
+        if (static) { if (p.isConst || p.jvmField) decline("static field") else shared(p, c, p.visibility) }
+        p.getter?.traits?.let { traits(it, p, c) }
+        p.setter?.traits?.let { traits(it, p, c, p.setterVisibility) }
+        if ((p.getterNotes + p.setterNotes).any { it.id == "kotlin/jvm/JvmName" }) renamed(p, c)
         bounds(p.type)
         val level = effective(p)
         exposure(p.type, level, "property", c)
@@ -666,7 +714,7 @@ class Checks(private val module: Module) {
         if (p.isLateinit) {
             if (!p.isVar || initialized || p.customGetter || p.setterNode >= 0 && p.setterFrame != null || p.delegated || p.receiver != null || admitsNull(p.type) || p.type.classType?.symbol.let { it != null && (it.id in primitives || it.value) }) decline("lateinit property")
         }
-        if (p.jvmField && (p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true || p.type.classType?.symbol?.value == true)) decline("JvmField")
+        if (p.jvmField && (p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true && (c.anonymous || c.companionObject && c.outer!!.isInterface) || p.type.classType?.symbol?.value == true)) decline("JvmField")
         if (p.isVar && rank(p.setterVisibility) > rank(p.visibility)) decline("setter visibility")
         if (p.setterVisibility == Visibility.PRIVATE && p.visibility != Visibility.PRIVATE && !p.closed) decline("private setter of an open property")
         for (q in p.typeParams) { checkBounds(q); if (p.receiver == null || !mentions(p.receiver!!, q)) decline("type parameter of a property"); if (q.reified || q.variance != Variance.INV) decline("type parameter of a property") }

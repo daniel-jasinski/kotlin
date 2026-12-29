@@ -49,6 +49,21 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
     val direct = HashSet<Int>()
     val catches: Boolean get() = node.tryCatchBlocks.isNotEmpty()
 
+    /** Whether K2 clears the operand stack for it: it catches, suspends or goes back. */
+    val clears: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val list = node.instructions
+        fun back(from: AbstractInsnNode, to: LabelNode) = list.indexOf(to) < list.indexOf(from)
+        catches || list.any { insn ->
+            when (insn) {
+                is JumpInsnNode -> back(insn, insn.label)
+                is LookupSwitchInsnNode -> (insn.labels + listOfNotNull(insn.dflt)).any { back(insn, it) }
+                is TableSwitchInsnNode -> (insn.labels + listOfNotNull(insn.dflt)).any { back(insn, it) }
+                is MethodInsnNode -> isInlineMarker(insn) && !isFinallyMarker(insn)
+                else -> false
+            }
+        }
+    }
+
     /** The classes of expressions in the code. */
     val nameless = LinkedHashSet<String>()
 
@@ -161,7 +176,6 @@ internal class InlinePlans(private val module: Module) {
         val out = f.params.indices.any { (e.args[it]?.real as? LambdaExpr)?.frame?.returnsOut == true }
         val reified = f.typeParams.any { it.reified }
         val must = f.inlineOnly || reified || out || handed(e)
-        if (!must && lambdas.none { it }) return null
         checkReified(f, e.typeArgs)
         val defaults = f.params.indices.any { e.args[it] == null && f.params[it].vararg == null }
         val desc = f.desc()
@@ -179,12 +193,13 @@ internal class InlinePlans(private val module: Module) {
             else -> null
         }
         if (problem != null) { if (must) decline(problem) else return null }
-        val shift = (if (f.receiver == null) 0 else 1) + if (f.onValue || defaults && f.owner != null) 1 else 0
+        val shift = (if (f.receiver == null) 0 else 1) + if (f.onValue || defaults && !f.standsAlone) 1 else 0
         for (i in lambdas.indices) if (lambdas[i] && code.slots[i + shift] !in code!!.direct) {
             if ((e.args[i]?.real as? LambdaExpr)?.frame?.returnsOut == true) decline("return from a lambda that is not inlined")
             lambdas[i] = false
         }
-        if (!must && lambdas.none { it }) return null
+        // Each copy of the code would need its own copy of the classes, and a call does as well.
+        if (!must && lambdas.none { it } && (code!!.nameless.isNotEmpty() || f.isSuspend)) return null
         return Plan(lambdas, code)
     }
 
@@ -213,10 +228,21 @@ internal class InlinePlans(private val module: Module) {
         val frame = f.frame ?: decline("inline function without a body")
         val lambdas = BooleanArray(f.params.size) { i -> candidate(f.params[i], e.args[i]) && !frame.params[i].escapes }
         for (i in lambdas.indices) if (!lambdas[i] && (e.args[i]?.real as? LambdaExpr)?.frame?.returnsOut == true) decline("return from a lambda that is not inlined")
-        val reified = f.typeParams.any { it.reified }
-        if (!reified && !handed(e) && lambdas.none { it }) return null
+        val must = f.typeParams.any { it.reified } || handed(e) || lambdas.any { it }
+        if (!must && classes.getOrPut(f) { frame.body?.let(::makesClass) == true }) return null
         checkReified(f, e.typeArgs)
         return Plan(lambdas, null)
+    }
+
+    private val classes = HashMap<FunctionSymbol, Boolean>()
+
+    /** Whether the code makes a class of its own. K2 gives each copy of the code another one, and a call does as well. */
+    private fun makesClass(expr: Expr): Boolean {
+        val e = expr.real
+        if (e is DeclareClass || e is New && (e.ctor.owner as? SourceClass)?.anonymous == true || e is PropertyRef || e is LambdaExpr && (e.frame.suspends || e.frame.body?.let(::makesClass) == true)) return true
+        if (e is SetLocal && e.local.name.endsWith("\$delegate")) return true
+        e.children { if (makesClass(it)) return true }
+        return false
     }
 
     private fun checkReified(f: FunctionSymbol, args: List<Type>) {
@@ -314,7 +340,7 @@ internal fun defaultDesc(f: FunctionSymbol, desc: String): String {
     val masks = "I".repeat((f.params.size + 31) / 32)
     val params = paramDescs(desc).let { carried(it, f.firstParam(it.size), f) }.joinToString("")
     if (f.isConstructor) return "($params${masks}Lkotlin/jvm/internal/DefaultConstructorMarker;)" + desc.substringAfter(')')
-    val self = if (f.owner != null && !f.onValue) "L${f.owner!!.jvmName};" else ""
+    val self = if (!f.standsAlone && !f.onValue) "L${f.owner!!.jvmName};" else ""
     return "($self$params$masks$OBJECT)" + desc.substringAfter(')')
 }
 

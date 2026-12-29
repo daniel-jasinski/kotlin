@@ -191,7 +191,7 @@ internal class Closures(private val module: Module, private val inliner: InlineP
         val init = method()
         c.initFrame?.let { frame(it, init, c) }
         before(c) { c.superCall?.let { walk(it, init) } }
-        before(c.takeIf { !it.isObject }) { for ((_, field) in c.delegates) walk(field.initial!!, init) }
+        before(c.takeIf { !it.isObject }) { for ((_, field) in c.delegates) if (field.param == null) walk(field.initial!!, init) }
         for (f in c.constructors) if (!f.primary) function(f, method())
         for (f in c.allDeclaredFunctions) function(f, method())
         for (p in c.allDeclaredProperties) property(p, c, init)

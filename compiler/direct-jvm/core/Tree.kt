@@ -160,6 +160,9 @@ class Frame(val parent: Frame?, val owner: ClassSymbol?, val name: String) {
     val explicit = ArrayList<Type>()
     var bare = false
 
+    /** The line of the closing brace of a block body. */
+    var end = 0
+
     /** What is known where a `return` leaves the frame. */
     var exit: Flow? = null
 

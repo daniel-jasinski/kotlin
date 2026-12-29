@@ -201,7 +201,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             // The Unit that K2 tries for the result of `getOrPut` reaches the map before the lambda does.
             if (e.fn.receiver?.mentions(r.param) == true || e.fn.params.indices.any { i -> e.fn.params[i].type.let { it.classType?.symbol !is FunctionClass && it.mentions(r.param) && (it !is ParamType || e.args[i]?.type is VarType) } }) decline("unused value in builder inference")
         }
-        e.line = ast.line(ast.start(n))
+        e.line = lineOf(n)
         return e
     }
 
@@ -222,7 +222,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (flow.dead && asValue && s == last && expected != Builtins.unit) decline("unreachable value")
             if (asValue && s == last && isExpression(s)) {
                 val e = if (expected != null && expected == Builtins.unit) statement(s) else value(s, expected, dependent)
-                body.add(e.also { it.line = ast.line(ast.start(s)) })
+                body.add(e.also { it.line = lineOf(s) })
                 type = if (expected == Builtins.unit) Builtins.unit else e.type
             } else if (ast.kind(s) == DESTRUCTURING_DECLARATION) {
                 // Its variables belong to this block.
@@ -296,7 +296,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         ast.each(ast.child(n, MODIFIER_LIST)) {
             if (ast.kind(it) != ANNOTATION_ENTRY && ast.kind(it) != KW_LATEINIT) decline("local modifier")
         }
-        module.bodies.checkVariable(file, n, scope)
+        // Reflection shows the annotations of a delegated variable.
+        if (module.bodies.checkVariable(file, n, scope).isNotEmpty() && ast.has(n, PROPERTY_DELEGATE)) decline("annotation of a delegated variable")
     }
 
     private fun localProperty(n: Int): Expr {
@@ -502,6 +503,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (block >= 0) {
                 into.result = f.result
                 into.body = block(block, null, false)
+                into.end = ast.line(ast.end(block) - 1)
                 if (!flow.dead && f.result != Builtins.unit) decline("missing return")
                 f.result
             } else if (expression >= 0) {
@@ -510,7 +512,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 val result = if (declared) f.result else if (into.isLocalFunction || f.visibility == Visibility.LOCAL) inferredType(e) else publicType(e, f)
                 convertOrDecline(e, result)
                 into.result = result
-                into.body = if (result == Builtins.unit && e.type != Builtins.unit) Block(listOf(Discard(e)), Builtins.unit) else Return(into, e).also { it.line = ast.line(ast.start(expression)) }
+                into.body = if (result == Builtins.unit && e.type != Builtins.unit) Block(listOf(Discard(e)), Builtins.unit) else Return(into, e).also { it.line = ast.line(ast.end(expression)) }
                 result
             } else f.result
         }
@@ -773,9 +775,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             target = ast.last(target)
         }
         val right = ast.last(n)
-        if (ast.kind(target) == SAFE_ACCESS_EXPRESSION) return assignSafely(target, op, right)
-        if (op == EQ) return assign(target, right)
-        return compound(target, binaryNames.getValue(op), right)
+        val safe = if (ast.kind(target) == SAFE_ACCESS_EXPRESSION) target else safeBase(target)
+        if (safe >= 0 && op != EQ && target != ast.first(n)) decline("compound assignment to a safe call in parentheses")
+        fun change() = if (op == EQ) assign(target, right) else compound(target, binaryNames.getValue(op), right)
+        return if (safe == target) assignSafely(target, op, right) else if (safe >= 0) underSafe(safe) { change() } else change()
     }
 
     private fun compound(target: Int, name: String, right: Int): Expr = when (ast.kind(target)) {
@@ -822,22 +825,46 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     /** Changes the property that a safe access names, unless the receiver is null. */
-    private inline fun safely(target: Int, change: (Place, MutableList<Expr>) -> Expr): Expr {
+    private inline fun safely(target: Int, change: (Place, MutableList<Expr>) -> Expr): Expr = present(target) { self ->
         val selector = ast.last(target)
         if (ast.kind(selector) != REFERENCE_EXPRESSION) decline("assignment target ${kindNames[ast.kind(selector)]}")
-        val source = receiver(full(ast.first(target), null))
+        val out = ArrayList<Expr>()
+        assigning = true
+        val found = selectName(self, ast.name(selector), true)
+        assigning = false
+        change(placeOf(found, out), out).also { it.line = lineOf(target) }
+    }
+
+    /** What was made of a safe access, for the expression around it that depends on the same receiver. */
+    private val selected = HashMap<Int, Expr>()
+
+    /** The safe access that decides whether `a?.b[i]` happens at all, or -1. */
+    private fun safeBase(n: Int): Int {
+        var base = n
+        while (ast.kind(base) == ARRAY_ACCESS_EXPRESSION) base = ast.first(base)
+        return if (base != n && ast.kind(base) == SAFE_ACCESS_EXPRESSION && base !in selected) base else -1
+    }
+
+    /** In `a?.b[i]`, the index and the access are as conditional as `b`. */
+    private inline fun underSafe(access: Int, use: () -> Expr): Expr = present(access) { self ->
+        val vars = open.size
+        val lambdas = postponed.size
+        val e = selector(self, ast.last(access), null, false)
+        complete(vars, lambdas)
+        selected[access] = settle(e)
+        use().also { selected.remove(access) }
+    }
+
+    /** Does something with the receiver of a safe access unless it is null. */
+    private inline fun present(access: Int, use: (Expr) -> Expr): Expr {
+        val source = receiver(full(ast.first(access), null))
         if (needless(source)) decline("needless null check of a type parameter")
         val l = Local("\$safe", source.type, false)
         l.owner = frame
         val before = flow
         val k = key(source)
         flow = flow.learn(l, Builtins.any).learn(k, Builtins.any)
-        val out = ArrayList<Expr>()
-        assigning = true
-        val found = selectName(GetLocal(l, refine(k, refine(l, l.type))), ast.name(selector), true)
-        assigning = false
-        val place = placeOf(found, out)
-        val e = change(place, out)
+        val e = use(GetLocal(l, refine(k, refine(l, l.type))))
         flow = before.join(flow)
         val type = if (e.type == Builtins.unit) e.type else orNull(e.type)
         val none = if (type === Builtins.unit) null else Const(null, Builtins.nothingOrNull)
@@ -1080,11 +1107,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         Visibility.INTERNAL -> s.origin == Origin.SOURCE
         Visibility.LOCAL -> s.origin == Origin.SOURCE
         Visibility.PACKAGE -> (s.owner?.pack ?: s.pack) == file.pack
-        Visibility.PRIVATE -> if (s.owner == null) s.file === file else s.origin == Origin.SOURCE && enclosing().any { inside(it, s.owner!!) }
+        Visibility.PRIVATE -> if (s.owner == null) s.file === file else s.origin == Origin.SOURCE && s.owner!!.sharer.let { c -> enclosing().any { inside(it, c) } }
         Visibility.PROTECTED -> {
             val owner = s.owner!!
             enclosing().any { c ->
-                (c.ancestry.containsKey(owner) || owner.outer != null && owner.companionObject && c.ancestry.containsKey(owner.outer!!) && (inside(c, owner.outer!!) || decline("protected member of a companion"))) && (dispatch == null || dispatch is ThisRef || dispatch is ObjectRef && owner.companionObject ||
+                (c.ancestry.containsKey(owner) || owner.outer != null && owner.companionObject && c.ancestry.containsKey(owner.outer!!) && (inside(c, owner.outer!!) || s.traits(false)?.static == true && (s !is PropertySymbol || !s.isVar || s.traits(true)?.static == true) || decline("protected member of a companion"))) && (dispatch == null || dispatch is ThisRef || dispatch is ObjectRef && owner.companionObject ||
                     dispatch is SuperRef || memberTypes(infer.zonk(dispatch.type)).any { it.symbol.ancestry.containsKey(c) }) || inside(c, owner)
             } || s.origin == Origin.JAVA && owner.pack == file.pack
         }
@@ -1301,11 +1328,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
      */
     private fun resolve(n: Int, expected: Type?, dependent: Boolean, statement: Boolean = false): Expr {
         val e = expression(n, expected, dependent, statement)
-        if (e.line == 0) e.line = ast.line(ast.start(n))
+        if (e.line == 0) e.line = lineOf(n)
         if (e.type.isClass("kotlin/Nothing") && !e.type.nullable && e !is Deferred) flow = flow.end()
         if (reach() > 0 && e !is Deferred) copied(infer.zonk(e.type))
         return e
     }
+
+    /** The line of an expression. A call is on the line of its name, and not on that of what it is called on. */
+    private fun lineOf(n: Int): Int = ast.line(ast.start(if (ast.kind(n) == DOT_QUALIFIED_EXPRESSION || ast.kind(n) == SAFE_ACCESS_EXPRESSION) ast.last(n) else n))
 
     private fun expression(n: Int, expected: Type?, dependent: Boolean, statement: Boolean): Expr = when (ast.kind(n)) {
         BLOCK -> block(n, expected, true, dependent)
@@ -1319,8 +1349,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         STRING_TEMPLATE -> template(n)
         CALL_EXPRESSION -> call(n, null, expected, dependent)
         DOT_QUALIFIED_EXPRESSION -> select(n, expected, dependent)
-        SAFE_ACCESS_EXPRESSION -> safe(n, expected)
-        ARRAY_ACCESS_EXPRESSION -> {
+        SAFE_ACCESS_EXPRESSION -> selected[n] ?: safe(n, expected)
+        ARRAY_ACCESS_EXPRESSION -> if (safeBase(n) >= 0) underSafe(safeBase(n)) { full(n, null) } else {
             val base = full(ast.first(n), null)
             val vars = open.size
             val lambdas = postponed.size
@@ -1767,6 +1797,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val selected = selector(inner, ast.last(n), null, false)
         complete(vars, lambdas)
         settle(selected)
+        if (selected.line == 0) selected.line = lineOf(n)
         val after = flow
         flow = before.join(after)
         val type = orNull(selected.type)
@@ -2252,6 +2283,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             PLUSPLUS, MINUSMINUS -> {
                 val out = ArrayList<Expr>()
                 if (ast.kind(operand) == SAFE_ACCESS_EXPRESSION) decline("prefix step on a safe call")
+                if (safeBase(operand) >= 0) return underSafe(safeBase(operand)) { prefix(n, null) }
                 val place = stepPlace(operand, out)
                 val new = settle(tryOperator(if (op == PLUSPLUS) "inc" else "dec", place.read(), emptyList()) ?: decline("missing operator"))
                 out.add(place.write(new))
@@ -2297,6 +2329,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             return NotNull(e, type)
         }
         if (op != PLUSPLUS && op != MINUSMINUS) decline("postfix operator")
+        if (safeBase(operand) >= 0) return underSafe(safeBase(operand)) { postfix(n, null) }
         if (ast.kind(operand) == SAFE_ACCESS_EXPRESSION) return safely(operand) { place, out -> postfix(op, place, out) }
         val out = ArrayList<Expr>()
         return postfix(op, stepPlace(operand, out), out)
@@ -2382,6 +2415,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val arity = types.size
         val symbol = library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + arity) ?: decline("large function type")
         val type = ClassType(symbol, types.map { Arg(Variance.INV, it) } + Arg(Variance.INV, f.result!!), false, f.receiver != null)
+        f.end = ast.line(ast.end(n) - 1)
         return LambdaExpr(f, type).also { it.line = ast.line(ast.start(n)) }
     }
 
@@ -2620,7 +2654,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         if (c.isInterface) { if (c.functional) decline("reference to a functional interface constructor"); return emptyList() }
         if (c.inner) decline("inner constructor reference")
-        return c.constructors.filter { canSee(it, null) }.map { Named(it, null, null, null) }
+        return c.constructors.filter { !c.isObject && canSee(it, null) }.map { Named(it, null, null, null) }
     }
 
     /** Checks the target against the expected type. Its type parameters become variables, which go to [vars]. */

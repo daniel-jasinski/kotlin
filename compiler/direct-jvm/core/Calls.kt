@@ -325,7 +325,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             found.kind == ClassKind.ANNOTATION -> found.constructors.map { Candidate(it, null, null, null) }
             found.isInterface -> if (found.functional) listOf(Candidate(samConstructor(found), null, null, null)) else emptyList()
             found.inner -> implicits().firstOrNull { e -> memberTypes(e.type).any { it.symbol.ancestry.containsKey(found.outer!!) } }?.let { self -> innerConstructors(found, self) }.orEmpty()
-            else -> found.constructors.filter { canSee(it, null) }.map { Candidate(it, null, null, null) }
+            else -> found.constructors.filter { !found.isObject && canSee(it, null) }.map { Candidate(it, null, null, null) }
         }
         is AliasSymbol -> {
             if (found.visibility == Visibility.PRIVATE && found.file !== file) decline("invisible alias")

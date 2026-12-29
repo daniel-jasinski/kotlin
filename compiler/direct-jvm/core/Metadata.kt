@@ -237,6 +237,13 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         return result
     }
 
+    private fun mentioned(t: Type): List<TypeParam> = when (t) {
+        is ParamType -> listOf(t.param)
+        is ClassType -> t.args.filter { it.variance != Variance.STAR }.flatMap { mentioned(settled(it.type)) }
+        is FlexType -> mentioned(t.lower)
+        else -> emptyList()
+    }
+
     private fun Level.constructor(f: FunctionSymbol, desc: String): ProtoBuf.Constructor.Builder {
         val result = ProtoBuf.Constructor.newBuilder()
         val flags = Flags.getConstructorFlags(f.notes.isNotEmpty(), visibility(f.visibility), !f.primary, true, ProtoBuf.ReturnValueStatus.UNSPECIFIED)
@@ -250,7 +257,9 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
 
     private fun Level.property(p: PropertySymbol): ProtoBuf.Property.Builder {
         val result = ProtoBuf.Property.newBuilder()
-        val local = inner(p.typeParams)
+        // Nothing around a delegated variable declares the type parameters for it.
+        val params = p.typeParams + if (p in gen.localDelegates()) mentioned(settled(p.type)).distinct() else emptyList()
+        val local = inner(params)
         val notes = notes(p)
         val localDelegate = p in gen.localDelegates()
         val shown = visibility(if (localDelegate) Visibility.LOCAL else p.visibility)
@@ -279,7 +288,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         if (flags != result.flags) result.flags = flags
         result.name = id(p.name)
         result.setReturnType(local.type(p.type))
-        for (t in p.typeParams) result.addTypeParameter(local.param(t))
+        for (t in params) result.addTypeParameter(local.param(t))
         p.receiver?.let { result.setReceiverType(local.type(it, upper = false)) }
         if (!isLocal) signature(p)?.let { result.setExtension(JvmProtoBuf.propertySignature, it) }
         for (n in notes) result.addAnnotation(annotation(n))
@@ -313,7 +322,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
     private fun notes(s: CallableSymbol): List<Note> = s.notes
 
     private fun annotation(n: Note): ProtoBuf.Annotation.Builder {
-        val result = ProtoBuf.Annotation.newBuilder().setId(strings.getQualifiedClassNameIndex(n.id, false))
+        val result = ProtoBuf.Annotation.newBuilder().setId(strings.getQualifiedClassNameIndex(n.id.removePrefix("/"), false))
         for ((name, v) in n.args) result.addArgument(ProtoBuf.Annotation.Argument.newBuilder().setNameId(id(name)).setValue(value(v)))
         return result
     }

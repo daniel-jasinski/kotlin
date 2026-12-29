@@ -275,6 +275,7 @@ class JavaClass(id: String, private val file: ClassFile, private val library: Li
             else -> Modality.OPEN
         }
         symbol.isStatic = m.access and Opcodes.ACC_STATIC != 0
+        symbol.isPolymorphic = m.access and Opcodes.ACC_NATIVE != 0 && (jvmName == "java/lang/invoke/MethodHandle" || jvmName == "java/lang/invoke/VarHandle") && varargs && types.size == 1
         symbol.jvmOwner = jvmName
         symbol.jvmName = m.name
         symbol.jvmDesc = m.desc

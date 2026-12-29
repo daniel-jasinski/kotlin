@@ -180,6 +180,9 @@ class SourceClass(
 
     override fun nested(name: String): ClassSymbol? = nestedClasses[name]
     val nestedList: Collection<SourceClass> get() = nestedClasses.values
+
+    /** The class and all that are nested in it. */
+    val within: List<SourceClass> get() = listOf(this) + nestedList.flatMap { it.within }
     override val companion: ClassSymbol? by lazy(LazyThreadSafetyMode.NONE) { nestedClasses.values.find { it.companionObject } }
 
     val primaryParams: List<Int> = ast.children(ast.child(primaryNode, VALUE_PARAMETER_LIST), VALUE_PARAMETER)
@@ -217,8 +220,10 @@ class SourceClass(
         return f
     }
 
-    val allDeclaredProperties = ArrayList<PropertySymbol>()
-    val allDeclaredFunctions = ArrayList<FunctionSymbol>()
+    private val propertyList = ArrayList<PropertySymbol>()
+    private val functionList = ArrayList<FunctionSymbol>()
+    val allDeclaredProperties: List<PropertySymbol> get() { members(); return propertyList }
+    val allDeclaredFunctions: List<FunctionSymbol> get() { members(); return functionList }
     private var membersBuilt = false
     private val functionTable = HashMap<String, ArrayList<FunctionSymbol>>()
     private val propertyTable = HashMap<String, ArrayList<PropertySymbol>>()
@@ -247,7 +252,7 @@ class SourceClass(
             p.scope = inside
             val notes = module.annotations(ast, n)
             module.annotate(p, ast, n)
-            if ("JvmStatic" in notes || "JvmName" in notes) decline("JVM annotation")
+            if ("JvmName" in notes) decline("JVM annotation")
             if (kind == ClassKind.ANNOTATION) { p.jvmOwner = jvmName; p.getter = Accessor(p.name, annotationDesc(p.type)) } else module.names(p, jvmName)
             add(p)
         }
@@ -275,14 +280,14 @@ class SourceClass(
         val list = propertyTable.getOrPut(p.name) { ArrayList(1) }
         if (list.any { overridesProperty(it, Subst.NONE, p, Subst.NONE) }) decline("redeclaration")
         list.add(p)
-        allDeclaredProperties.add(p)
+        propertyList.add(p)
     }
 
     private fun add(f: FunctionSymbol) {
         val list = functionTable.getOrPut(f.name) { ArrayList(1) }
         if (list.any { overrides(it, Subst.NONE, f, Subst.NONE) }) decline("conflicting overloads")
         list.add(f)
-        allDeclaredFunctions.add(f)
+        functionList.add(f)
     }
 
     private fun synthetic(name: String, result: Type, params: List<Param>, intrinsic: String, static: Boolean = false): FunctionSymbol {
@@ -305,7 +310,7 @@ class SourceClass(
         fields.forEachIndexed { i, p ->
             val f = synthetic("component${i + 1}", p.type, emptyList(), "data:component$i")
             f.isOperator = true
-            f.visibility = allDeclaredProperties[i].visibility
+            f.visibility = propertyList[i].visibility
             if (functionTable["component${i + 1}"]?.any { it.params.isEmpty() } == true) decline("conflicting overloads")
             add(f)
         }

@@ -13,6 +13,21 @@ private const val SYNTHETIC = Opcodes.ACC_SYNTHETIC
 private const val BRIDGE = Opcodes.ACC_BRIDGE
 private const val ABSTRACT = Opcodes.ACC_ABSTRACT
 
+/** Takes over the annotations that a class file has for the member [s], which its symbol does not keep. */
+private fun ClassGen.annotate(copy: CallableSymbol, s: CallableSymbol) {
+    if (s.origin != Origin.KOTLIN && s.origin != Origin.JAVA) return
+    for (m in methods(s)) {
+        val method = module.classFile(s.owner!!.jvmName)?.method(m.name, raw(m.desc)) ?: continue
+        fun notes(all: List<AnnotationData>) = all.filter { !it.desc.startsWith("Lorg/jetbrains/annotations/") }.map {
+            if (it.values.isNotEmpty() || s.origin == Origin.JAVA) decline("annotation of an inherited member")
+            Note(it.desc.substring(1, it.desc.length - 1).replace('$', '.'), it.visible, emptyList(), module.module.library.classByJavaName(it.desc.substring(1, it.desc.length - 1)))
+        }
+        if (method.paramAnnotations.values.any { notes(it).isNotEmpty() }) decline("annotation of an inherited member")
+        val notes = notes(method.annotations)
+        if (copy is FunctionSymbol) copy.notes = notes else if (m.setter) (copy as PropertySymbol).setterNotes = notes else (copy as PropertySymbol).getterNotes = notes
+    }
+}
+
 /** An inherited member in the terms of [c], where [view] is the supertype that declares it. */
 private fun copyInto(c: SourceClass, s: CallableSymbol, view: ClassType): CallableSymbol {
     val params = s.typeParams.map { TypeParam(it.name, it.variance, it.reified) }
@@ -24,7 +39,7 @@ private fun copyInto(c: SourceClass, s: CallableSymbol, view: ClassType): Callab
     }
     val copy = when (s) {
         is FunctionSymbol -> FunctionSymbol(s.name).also { f ->
-            f.params = s.params.map { p -> Param(p.name, subst(p.type), p.default, p.vararg?.let { subst(it) }, p.crossinline, p.noinline) }
+            f.params = s.params.map { p -> Param(p.name, subst(p.type), p.default, p.vararg?.let { subst(it) }, p.crossinline, p.noinline).also { it.notes = p.notes } }
             f.result = subst(s.result)
             f.isOperator = s.isOperator
             f.isInfix = s.isInfix
@@ -37,6 +52,9 @@ private fun copyInto(c: SourceClass, s: CallableSymbol, view: ClassType): Callab
             p.isVar = s.isVar
             p.setterVisibility = s.setterVisibility
             p.customGetter = true
+            p.getterNotes = s.getterNotes
+            p.setterNotes = s.setterNotes
+            p.setterParamNotes = s.setterParamNotes
             p.getter = accessor(p, s.getter?.base?.takeIf { s.origin != Origin.BUILTIN } ?: JvmAbi.getterName(s.name), setter = false)
             if (s.isVar) p.setter = accessor(p, s.setter?.base ?: JvmAbi.setterName(s.name), setter = true)
         }
@@ -110,6 +128,7 @@ internal fun ClassGen.delegated(c: SourceClass) {
             val view = c.ancestry[s.owner!!] ?: decline("delegated member")
             if ((declared(c, name) + fromDelegates).any { it.name == name && same(it, s, view) }) continue
             val copy = copyInto(c, s, view)
+            annotate(copy, s)
             adopted[s] = copy
             fromDelegates.add(copy)
             for ((own, target) in methods(copy).zip(methods(s))) method(visibility(own) or varargs(copy), own.name, own.desc, null, header = headerOf(own)) { g ->
@@ -153,11 +172,13 @@ internal fun ClassGen.defaultMethods(c: SourceClass) {
         if (!compiledDefault(s) || s in adopted || fromDelegates.any { it.name == name && same(it, s, m.owner) }) continue
         if (parent != null && parent.ancestry.containsKey(s.owner!!) && members(parent, name).any { it.symbol === s }) continue
         val copy = copyInto(c, s, m.owner)
+        annotate(copy, s)
         adopted[s] = copy
         val from = c.supertypes.first { it.symbol.isInterface && it.symbol.ancestry.containsKey(s.owner!!) }.symbol
         for ((own, target) in methods(copy).zip(methods(s))) {
             if (declares(own.name, own.desc)) continue
             method(visibility(own) or BRIDGE or varargs(copy), own.name, own.desc, null, header = headerOf(own)) { g ->
+                atClass(g)
                 g.load(OBJECT, 0)
                 arguments(g, own.desc, target.desc, 1)
                 if (elsewhere(s, target)) g.static("${s.owner!!.jvmName}\$DefaultImpls", target.name, "(L${s.owner!!.jvmName};" + target.desc.substring(1))
@@ -223,6 +244,7 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
     }
 
     private fun forward(name: String, desc: String) = out.method(PUBLIC or STATIC or SYNTHETIC, name, desc, null) { g ->
+        gen.atClass(g)
         arguments(g, desc, desc, 0)
         g.static(gen.name, name, desc, true)
         g.ret(desc.substringAfter(')'))
@@ -233,6 +255,7 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
         val full = "(L${gen.name};" + own.desc.substring(1)
         val name = "access$${own.name}\$jd"
         gen.method(PUBLIC or STATIC or SYNTHETIC, name, full, null) { g ->
+            gen.atClass(g)
             g.load(OBJECT, 0)
             arguments(g, own.desc, target.desc, 1)
             if (gen.elsewhere(target.symbol, target)) g.static("${target.symbol.owner!!.jvmName}\$DefaultImpls", target.name, "(L${target.symbol.owner!!.jvmName};" + target.desc.substring(1))
@@ -240,14 +263,10 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
             giveBack(g, target.desc, own.desc)
         }
         val inner = gen.headerOf(own)
-        val types = listOf<Type>(c.self) + when (s) {
-            is FunctionSymbol -> listOfNotNull(s.receiver) + s.params.map { it.type }
-            is PropertySymbol -> listOfNotNull(s.receiver) + if (own.setter) listOf(s.type) else emptyList()
-        }
-        val result = when (s) { is FunctionSymbol -> s.result; is PropertySymbol -> s.type }.takeIf { !own.desc.endsWith(")V") }
-        val signature = SignatureWriter().method(c.params + s.typeParams, types, result, result != null && !isPrimitive(own.desc.substringAfter(')')))
-        val header = Header(signature, inner.result, listOf(if (c.isLocal) null else NOT_NULL) + inner.params, listOf(Note("java/lang/Deprecated", true, emptyList())) + inner.notes, deprecated = true)
+        val header = Header(gen.staticSignature(c, s, own.setter), inner.result, listOf(if (c.isLocal) null else NOT_NULL) + inner.params, inner.notes + Note("java/lang/Deprecated", true, emptyList()), deprecated = true,
+            paramNotes = if (inner.paramNotes.isEmpty()) emptyList() else listOf(emptyList<Note>()) + inner.paramNotes)
         out.method(PUBLIC or STATIC or varargs(s), own.name, full, null, header = header) { g ->
+            gen.atClass(g)
             arguments(g, full, full, 0)
             g.static(gen.name, name, full, true)
             g.ret(full.substringAfter(')'))
@@ -268,10 +287,15 @@ private val javaMutators = mapOf(
     "MutableMap" to listOf("computeIfAbsent", "computeIfPresent", "compute", "merge", "putIfAbsent", "replaceAll", "replace"),
 )
 
-/** Java collections can be changed. A class that implements only the read-only Kotlin view refuses to do so. */
-internal fun ClassGen.mutators(c: SourceClass) {
+/**
+ * Java collections can be changed. A class that implements only the read-only
+ * Kotlin view refuses to do so. The result is what Java needs beside the
+ * members of the class that take the place of a refusal.
+ */
+internal fun ClassGen.mutators(c: SourceClass): List<String> {
     val chosen = readOnlyViews(c)
-    if (chosen.isEmpty()) return
+    if (chosen.isEmpty()) return emptyList()
+    val needed = ArrayList<String>()
     val present = HashSet<String>()
     var k = superclass(c)
     while (k != null) {
@@ -280,7 +304,12 @@ internal fun ClassGen.mutators(c: SourceClass) {
     }
     for (id in chosen) for (f in mutating(id)) {
         val copy = stub(c, id, f)
-        if (!present.add(copy.name + copy.desc()) || c.allFunctions(f.name).any { has(c, it, copy) }) continue
+        if (!present.add(copy.name + copy.desc())) continue
+        val own = c.allFunctions(f.name).filter { has(c, it, copy) }
+        if (own.isNotEmpty()) {
+            if (superclass(c).let { k -> k == null || readOnlyViews(k).isEmpty() || own.none { it.symbol.owner!! in k.ancestry } }) needed.add((if (f.name == "removeAt") "remove" else copy.jvmName) + raw(f.desc()))
+            continue
+        }
         if (f.name == "remove") { copy.params.forEach { it.type = Builtins.anyOrNull }; copy.typedDesc = null }
         val hashed = copy.binaryName()
         if (f.name == "remove") { copy.mangled = null; copy.explicitName = true }
@@ -301,6 +330,7 @@ internal fun ClassGen.mutators(c: SourceClass) {
         val erased = f.desc()
         if (erased != desc && !declares(copy.jvmName, erased)) refuse(PUBLIC or SYNTHETIC or BRIDGE or final, erased, null)
     }
+    return needed
 }
 
 private fun unsupported(g: MethodGen) {
@@ -341,7 +371,7 @@ private fun ClassGen.has(c: SourceClass, m: Member<FunctionSymbol>, stub: Functi
     if (s.modality == Modality.ABSTRACT && s.owner !== c && s !in adopted) return false
     // Java's own methods of the collection are the ones to refuse.
     if (s.owner!!.let { it.isInterface && it.origin != Origin.SOURCE && it.jvmName.startsWith("java/util/") }) return false
-    if (s.params.size != stub.params.size || s.typeParams.size != stub.typeParams.size || s.receiver != null) return false
+    if (s.params.size != stub.params.size || s.typeParams.size != stub.typeParams.size || s.receiver != null || s.isSuspend || s.visibility == Visibility.INTERNAL) return false
     val view = substOf(m.owner)
     return s.params.indices.all { view(s.params[it].type) == stub.params[it].type } && Infer().let { it.check { it.sub(view(s.result), stub.result) } }
 }
@@ -349,8 +379,8 @@ private fun ClassGen.has(c: SourceClass, m: Member<FunctionSymbol>, stub: Functi
 /** `Collection.toArray`, which Kotlin does not declare. */
 internal fun ClassGen.toArray(c: SourceClass) {
     fun collection(k: ClassSymbol) = k.ancestry.keys.any { it.id == "kotlin/collections/Collection" }
+    if (collection(c) && declared(c, "toArray").any { it.visibility != Visibility.PUBLIC }) decline("toArray that is not public")
     if (!collection(c) || generateSequence(superclass(c)) { superclass(it) }.any(::collection)) return
-    if (declared(c, "toArray").any { it.visibility != Visibility.PUBLIC }) decline("toArray that is not public")
     val runtime = "kotlin/jvm/internal/CollectionToArray"
     if (!declares("toArray", "([$OBJECT)[$OBJECT")) method(PUBLIC, "toArray", "([$OBJECT)[$OBJECT", null, header = Header("<T:$OBJECT>([TT;)[TT;", null, emptyList())) { g ->
         g.load(OBJECT, 0)
@@ -549,6 +579,7 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
     /** Writes a method that calls the method [name] of this class. */
     private fun lead(access: Int, from: String, shape: String, name: String, desc: String, special: Special?, signature: String?, notes: List<Note>) {
         gen.method(access, from, shape, null, header = Header(signature, null, emptyList(), notes)) { g ->
+            gen.atClass(g)
             val have = paramDescs(shape)
             val want = paramDescs(desc)
             if (have.size != want.size) decline("bridge shape")

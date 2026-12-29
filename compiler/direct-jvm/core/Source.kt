@@ -427,7 +427,7 @@ class Module(val name: String, val library: Library) {
 
     /** Whether code in [scope] may name the class. */
     fun visible(c: ClassSymbol, scope: Scope, file: SourceFile): Boolean = when (c.visibility) {
-        Visibility.PRIVATE -> if (c.outer == null) c is SourceClass && c.file === file else enclosing(scope).any { it === c.outer || outermost(it) === outermost(c) && inside(it, c.outer!!) }
+        Visibility.PRIVATE -> if (c.outer == null) c is SourceClass && c.file === file else enclosing(scope).any { it === c.outer || outermost(it) === outermost(c) && inside(it, c.outer!!.sharer) }
         Visibility.PROTECTED -> enclosing(scope).any { it.ancestry.containsKey(c.outer!!) }
         Visibility.INTERNAL -> c is SourceClass
         Visibility.PACKAGE -> c.pack == file.pack
@@ -578,6 +578,8 @@ class Module(val name: String, val library: Library) {
     fun note(ast: Ast, name: String, a: Int): Note? = when (name) {
         "Deprecated" -> Note("kotlin/Deprecated", true, arguments(ast, a, listOf("message", "replaceWith")))
         "JvmName" -> Note("kotlin/jvm/JvmName", false, arguments(ast, a, listOf("name")))
+        "JvmStatic" -> Note("kotlin/jvm/JvmStatic", true, emptyList())
+        "JvmOverloads" -> Note("kotlin/jvm/JvmOverloads", false, emptyList())
         "ExperimentalStdlibApi" -> Note("kotlin/ExperimentalStdlibApi", false, emptyList())
         else -> null
     }
@@ -596,6 +598,27 @@ class Module(val name: String, val library: Library) {
 
     private fun text(ast: Ast, n: Int): String = buildString {
         ast.each(n) { if (ast.kind(it) == LITERAL_STRING_TEMPLATE_ENTRY) append(ast.raw(it)) else append(escape(ast.raw(it))) }
+    }
+
+    /** The types that a method throws are resolved later. */
+    fun traits(names: Collection<String>): Traits? {
+        if ("JvmStatic" !in names && "JvmOverloads" !in names && "Synchronized" !in names && "Throws" !in names) return null
+        return Traits().also { it.static = "JvmStatic" in names; it.overloads = "JvmOverloads" in names; it.synchronized = "Synchronized" in names }
+    }
+
+    /** The annotations of an accessor, which can stand at the property as well. */
+    private fun accessorAnnotations(p: PropertySymbol, setter: Boolean): Map<String, Int> {
+        val ast = p.file!!.ast
+        val result = LinkedHashMap<String, Int>()
+        val own = if (setter) p.setterNode else p.getterNode
+        if (own >= 0) result.putAll(annotations(ast, own))
+        val list = if (p.node >= 0) ast.child(p.node, MODIFIER_LIST) else -1
+        if (list >= 0 && ast.has(list, ANNOTATION_ENTRY)) for (a in ast.children(list, ANNOTATION_ENTRY)) {
+            val name = annotationName(ast, a)
+            val site = ast.child(a, ANNOTATION_TARGET).let { if (it < 0) null else ast.raw(it).trim().removeSuffix(":").trim() }
+            if (name in jvmAnnotations && (site == (if (setter) "set" else "get") || site == null && name == "JvmStatic")) result[checkAnnotation(ast, a)] = a
+        }
+        return result
     }
 
     fun annotate(p: PropertySymbol, ast: Ast, n: Int) {
@@ -638,7 +661,7 @@ class Module(val name: String, val library: Library) {
         f.notes = notes(ast, n)
         val notes = annotations(ast, n)
         notes["JvmName"]?.let { f.jvmName = stringArgument(ast, it) ?: decline("JvmName argument"); f.explicitName = true }
-        if ("JvmStatic" in notes || "JvmOverloads" in notes || "Synchronized" in notes || "Throws" in notes) decline("JVM annotation")
+        f.traits = traits(notes.keys)
         when {
             result >= 0 -> f.result = typeOf(file, result, inner)
             body >= 0 || !hasBody -> f.result = Builtins.unit
@@ -695,13 +718,12 @@ class Module(val name: String, val library: Library) {
         p.setterVisibility = if (setter >= 0 && explicitVisibility(ast, setter)) visibility(ast, setter) else p.visibility
         for (a in accessors) {
             checkModifiers(ast, a)
-            if (annotations(ast, a).keys.any { it in jvmAnnotations }) decline("accessor annotation")
             if (ast.modifier(a, KW_INLINE)) decline("inline accessor")
         }
         if (ast.modifier(n, KW_INLINE)) decline("inline property")
         if (ast.has(n, BACKING_FIELD)) decline("explicit backing field")
         val notes = annotations(ast, n)
-        if ("JvmStatic" in notes || "JvmName" in notes) decline("JVM annotation")
+        if ("JvmName" in notes) decline("JVM annotation")
         annotate(p, ast, n)
         p.hasField = !p.delegated && p.modality != Modality.ABSTRACT && owner?.kind != ClassKind.INTERFACE &&
             (initialized || !p.customGetter || p.isVar && !hasBody(setter) || mentionsField(ast, getter) || mentionsField(ast, setter))
@@ -738,13 +760,18 @@ class Module(val name: String, val library: Library) {
         val special = if (p.isOverride && owner != null) owner.supertypes.sortedBy { it.symbol.isInterface }.firstNotNullOfOrNull { parent ->
             parent.symbol.allProperties(p.name).firstOrNull()?.symbol?.takeIf { it.origin != Origin.BUILTIN && (it.visibility != Visibility.INTERNAL || p.visibility == Visibility.INTERNAL) }?.getter?.base
         } else null
+        fun method(base: String, setter: Boolean): Accessor {
+            val notes = accessorAnnotations(p, setter)
+            val name = notes["JvmName"]?.let { stringArgument(p.file!!.ast, it) ?: decline("JvmName argument") }
+            return (if (name == null) accessor(p, base, setter) else Accessor(name, null)).also { it.traits = traits(notes.keys) }
+        }
         val plain = !p.customGetter && p.visibility == Visibility.PRIVATE && !p.delegated && p.hasField
         if (!p.isConst && !p.jvmField) {
             // Only Java could call the getter of what a value class holds.
-            if (!plain && !(p.onValue && p.param != null && p.visibility != Visibility.PUBLIC)) p.getter = accessor(p, special ?: (JvmAbi.getterName(p.name) + suffix), setter = false)
+            if (!plain && !(p.onValue && p.param != null && p.visibility != Visibility.PUBLIC)) p.getter = method(special ?: (JvmAbi.getterName(p.name) + suffix), setter = false)
             val setterSuffix = if (p.setterVisibility == Visibility.INTERNAL && owner != null) "\$" + sanitize(name) else ""
             if (p.isVar && !(p.setterVisibility == Visibility.PRIVATE && p.setterNode.let { it < 0 || !(p.file!!.ast.has(it, BLOCK) || p.file!!.ast.has(it, EQ)) } && !p.delegated))
-                p.setter = accessor(p, JvmAbi.setterName(p.name) + setterSuffix, setter = true)
+                p.setter = method(JvmAbi.setterName(p.name) + setterSuffix, setter = true)
         }
         if (p.hasField) {
             p.fieldName = p.name

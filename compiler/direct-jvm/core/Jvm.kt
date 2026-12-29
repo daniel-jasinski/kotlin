@@ -68,6 +68,16 @@ internal fun raw(desc: String): String {
 internal fun settled(t: Type): Type = if (!t.mentionsVar()) t else zonker.zonk(t)
 private val zonker = Infer()
 
+/** The classes of which every value of the type is an instance. */
+internal fun classesOf(t: Type): List<ClassSymbol> = when (t) {
+    is ClassType -> listOf(t.symbol)
+    is ParamType -> t.param.bounds.flatMap(::classesOf)
+    is FlexType -> classesOf(t.lower)
+    is CapturedType -> classesOf(t.upper)
+    is InterType -> t.parts.flatMap(::classesOf)
+    is LitType, is VarType -> emptyList()
+}
+
 /** The JVM type of a value. [reified] supplies the arguments of an inline function being expanded. */
 internal fun descOf(type: Type, reified: Subst = Subst.NONE): String {
     val t = if (reified === Subst.NONE) settled(type) else reified(settled(type))
@@ -152,6 +162,51 @@ internal object SpecialNames {
 
 /** Where the declared parameters start among the [count] that a descriptor has. The continuation is behind them. */
 internal fun FunctionSymbol.firstParam(count: Int): Int = count - params.size - if (isSuspend) 1 else 0
+
+internal fun CallableSymbol.traits(setter: Boolean): Traits? = when (this) {
+    is FunctionSymbol -> traits
+    is PropertySymbol -> (if (setter) this.setter else getter)?.traits
+}
+
+/** Whether the method of a member of an object takes no instance. */
+internal fun CallableSymbol.isFree(setter: Boolean = false): Boolean = traits(setter)?.static == true && !owner!!.companionObject
+
+/** The functions with fewer parameters that stand for one with defaults, from the longest on. */
+internal fun shorter(f: FunctionSymbol): List<FunctionSymbol> {
+    val optional = f.params.filter { it.default }
+    return optional.indices.reversed().map { n ->
+        FunctionSymbol(f.name).also {
+            it.owner = f.owner
+            it.file = f.file
+            it.node = f.node
+            it.isConstructor = f.isConstructor
+            it.isInline = f.isInline
+            it.isSuspend = f.isSuspend
+            it.typeParams = f.typeParams
+            it.receiver = f.receiver
+            it.params = f.params.filter { p -> !p.default || optional.indexOf(p) < n }
+            it.result = f.result
+            it.visibility = f.visibility
+            it.jvmName = f.jvmName
+            it.jvmOwner = f.jvmOwner
+            it.explicitName = f.explicitName
+            it.notes = f.notes
+            it.traits = f.traits
+        }
+    }
+}
+
+/** Whether a function, or a member of an object, has a method without an instance. */
+internal val FunctionSymbol.standsAlone: Boolean get() = owner == null || isFree()
+
+/** The class with the static method to call in place of an instance method. K2 has it called for a companion only where Java needs that to see the member. */
+internal fun CallableSymbol.staticHolder(setter: Boolean): ClassSymbol? {
+    if (traits(setter)?.static != true) return null
+    val c = owner!!
+    if (!c.companionObject) return c
+    val seen = if (this is PropertySymbol && setter) setterVisibility else visibility
+    return c.outer.takeIf { seen == Visibility.PROTECTED }
+}
 
 internal fun FunctionSymbol.resultDesc(): String = desc().substringAfter(')')
 

@@ -45,7 +45,7 @@ internal fun Library.annotationRules(c: ClassSymbol): AnnotationRules = rules.ge
 
 /** Resolves the annotations in the source, checks where they stand and hands them to what carries them. */
 internal class Annotations(private val module: Module, private val resolver: (SourceFile, Int, Scope, Frame) -> BodyResolver) {
-    private class Applied(val symbol: ClassSymbol, val rules: AnnotationRules, val note: Note?, val site: String?) {
+    private class Applied(val symbol: ClassSymbol, val rules: AnnotationRules, val note: Note?, val site: String?, val throws: List<String> = emptyList()) {
         fun fits(target: String) = target in rules.targets
     }
 
@@ -57,16 +57,21 @@ internal class Annotations(private val module: Module, private val resolver: (So
     fun function(f: FunctionSymbol) {
         val file = f.file!!
         val scope = f.scope!!
-        if (f.node >= 0) f.notes = plain(file, f.node, scope, if (f.isConstructor) "CONSTRUCTOR" else "FUNCTION")
-        if (!f.isConstructor || !f.primary) for (p in f.params) p.notes = plain(file, p.node, scope, "VALUE_PARAMETER")
+        if (f.node >= 0) {
+            val all = plainly(file, f.node, scope, "FUNCTION")
+            f.notes = notes(all)
+            f.traits?.throws = all.flatMap { it.throws }
+        }
+        for (p in f.params) p.notes = plain(file, p.node, scope, "VALUE_PARAMETER")
     }
 
     /** A local function becomes a method that K2 annotates as well, which is left to it. */
     fun local(f: FunctionSymbol) {
+        if (f.traits != null) decline("JVM annotation of a local function")
         for (n in listOf(f.node) + f.params.map { it.node }) if (applied(f.file!!, n, f.scope!!).any { it.note != null }) decline("annotation of a local function")
     }
 
-    fun variable(file: SourceFile, n: Int, scope: Scope) { plain(file, n, scope, "LOCAL_VARIABLE") }
+    fun variable(file: SourceFile, n: Int, scope: Scope): List<Note> = plain(file, n, scope, "LOCAL_VARIABLE")
 
     fun expression(file: SourceFile, n: Int, scope: Scope) {
         val all = ArrayList<Applied>()
@@ -79,8 +84,10 @@ internal class Annotations(private val module: Module, private val resolver: (So
 
     fun constructor(c: SourceClass, f: FunctionSymbol) {
         if (f.node >= 0) {
-            if (module.annotations(c.file.ast, f.node).keys.any { it.startsWith("Jvm") }) decline("JVM annotation of a constructor")
-            f.notes = plain(c.file, f.node, c.staticInside, "CONSTRUCTOR")
+            f.traits = module.traits(module.annotations(c.file.ast, f.node).keys)
+            val all = plainly(c.file, f.node, c.staticInside, "CONSTRUCTOR")
+            f.notes = notes(all)
+            f.traits?.throws = all.flatMap { it.throws }
         }
         if (!f.primary) for (p in f.params) p.notes = plain(c.file, p.node, c.staticInside, "VALUE_PARAMETER")
         else for (p in f.params) if (c.allDeclaredProperties.none { it.param === p }) p.notes = plain(c.file, p.node, c.staticInside, "VALUE_PARAMETER", "param")
@@ -169,6 +176,8 @@ internal class Annotations(private val module: Module, private val resolver: (So
         p.setterNotes = of("set")
         p.setterParamNotes = of("setparam")
         p.delegateField?.fieldNotes = of("delegate")
+        p.getter?.traits?.throws = carried["get"].orEmpty().flatMap { it.throws }
+        p.setter?.traits?.throws = carried["set"].orEmpty().flatMap { it.throws }
         param?.notes = of("param")
     }
 
@@ -185,10 +194,12 @@ internal class Annotations(private val module: Module, private val resolver: (So
 
     // ---- entries ----
 
-    private fun plain(file: SourceFile, n: Int, scope: Scope, target: String, site: String? = null): List<Note> {
+    private fun plain(file: SourceFile, n: Int, scope: Scope, target: String, site: String? = null): List<Note> = notes(plainly(file, n, scope, target, site))
+
+    private fun plainly(file: SourceFile, n: Int, scope: Scope, target: String, site: String? = null): List<Applied> {
         val all = applied(file, n, scope)
         for (a in all) if (a.site != null && a.site != site || !a.fits(target)) decline("annotation target")
-        return notes(all)
+        return all
     }
 
     private fun notes(all: List<Applied>): List<Note> { distinct(all); return all.mapNotNull { it.note } }
@@ -218,7 +229,8 @@ internal class Annotations(private val module: Module, private val resolver: (So
             val args = arguments(file, n, c, scope)
             if (rules.retention == "SOURCE") null else Note(c.id, rules.retention == "RUNTIME", args, c)
         }
-        return Applied(c, rules, note, site)
+        val throws = if (name != "Throws") emptyList() else (arguments(file, n, c, scope).single().second as List<*>).map { raw(descOf((it as ClassValue).type)).removeSurrounding("L", ";") }.distinct()
+        return Applied(c, rules, note, site, throws)
     }
 
     private fun symbol(file: SourceFile, n: Int, scope: Scope): ClassSymbol {

@@ -171,6 +171,15 @@ internal class SignatureWriter {
         return result()
     }
 
+    /** The signature of a class for a lambda or a reference of the type [t]. */
+    fun functionClass(parent: String, t: ClassType): String {
+        val c = t.symbol as FunctionClass
+        out.append('L').append(parent).append(';')
+        type(c.simple(t), Mode.SUPERTYPE, boxed = true)
+        if (c.suspends && parent != "kotlin/coroutines/jvm/internal/SuspendLambda" && parent != "kotlin/coroutines/jvm/internal/RestrictedSuspendLambda") out.append('L').append(SUSPEND_FUNCTION).append(';')
+        return out.toString()
+    }
+
     fun method(typeParams: List<TypeParam>, params: List<Type>, back: Type?, boxed: Boolean = false, wildcards: Boolean = false, hidden: Boolean = false): String? {
         formal(typeParams)
         out.append('(')
@@ -237,9 +246,10 @@ private fun afterFirst(signature: String): String {
 internal class Header(
     val signature: String?, val result: String?, val params: List<String?>, val notes: List<Note> = emptyList(), deprecated: Boolean = false, hidden: Boolean = false,
     /** The annotations of each parameter, or nothing if there are none. */
-    val paramNotes: List<List<Note>> = emptyList(), private val default: Any? = null,
+    val paramNotes: List<List<Note>> = emptyList(), private val default: Any? = null, traits: Traits? = null,
 ) {
-    val access = (if (deprecated || notes.any { it.id == "kotlin/Deprecated" }) Opcodes.ACC_DEPRECATED else 0) or if (hidden) Opcodes.ACC_SYNTHETIC else 0
+    val throws: Array<String>? = traits?.throws?.takeIf { it.isNotEmpty() }?.toTypedArray()
+    val access = (if (traits?.synchronized == true) Opcodes.ACC_SYNCHRONIZED else 0) or (if (deprecated || notes.any { it.id == "kotlin/Deprecated" }) Opcodes.ACC_DEPRECATED else 0) or if (hidden) Opcodes.ACC_SYNTHETIC else 0
 
     fun write(mv: org.jetbrains.org.objectweb.asm.MethodVisitor) {
         for (n in notes) write(n) { desc, visible -> mv.visitAnnotation(desc, visible) }

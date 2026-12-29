@@ -195,6 +195,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         if (block >= 0) {
             frame.result = p.type
             frame.body = r.block(block, null, false)
+            frame.end = ast.line(ast.end(block) - 1)
             if (!r.currentFlow.dead && p.type != Builtins.unit) decline("missing return")
             return p.type
         }
@@ -241,6 +242,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         if (value.name != "_") scope.variables[value.name] = value
         val r = resolver(p.file!!, node, scope, frame)
         val block = ast.child(node, BLOCK)
+        if (block >= 0) frame.end = ast.line(ast.end(block) - 1)
         frame.body = if (block >= 0) r.block(block, null, false) else {
             val e = r.full(ast.after(node, EQ), Builtins.unit)
             if (e.type != Builtins.unit && e.type != Builtins.nothing) decline("setter result")
@@ -285,6 +287,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         gr.convertOrDecline(read, type)
         p.delegateType = type
         get.result = type
+        read.line = p.file!!.ast.declared(p.node)
         get.body = Return(get, read)
         p.getterFrame = get
         if (p.isVar) {
@@ -295,7 +298,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
             value.owner = set
             set.params = listOf(value)
             val sr = resolver(p.file!!, p.node, p.scope!!, set)
-            set.body = Discard(sr.delegateWrite(GetField(field, if (owner == null) null else self(), field.type), p, self(), GetLocal(value, type)))
+            set.body = Discard(sr.delegateWrite(GetField(field, if (owner == null) null else self(), field.type), p, self(), GetLocal(value, type)).also { it.line = read.line })
             p.setterFrame = set
         }
     }
@@ -312,16 +315,16 @@ class ModuleBodies(private val module: Module) : BodyInference {
     fun resolveLocal(c: SourceClass, flow: Flow, names: Set<String>, pending: List<(Any) -> Boolean>, reach: Int) {
         places[c] = Place(flow, names, pending, reach)
         checks.header(c)
-        for (k in c.nestedList) checks.header(k)
-        classBodies(c)
-        for (k in c.nestedList) classBodies(k)
+        val all = c.within
+        all.drop(1).forEach(checks::header)
+        all.forEach(::classBodies)
     }
 
     private fun classBodies(c: SourceClass) {
         val ast = c.file.ast
         c.memberNames
         annotations.header(c)
-        for (f in c.constructors) annotations.constructor(c, f)
+        for (f in c.constructors) { annotations.constructor(c, f); f.traits?.let { checks.traits(it, f, c) } }
         initFrame(c)
         if (!c.isInterface) constructors(c)
         else if (c.initializers.isNotEmpty()) decline("interface initializer")
@@ -394,7 +397,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
                 if (p.initial == null) p.initial = body.full(ast.after(n, EQ), p.declaredType)
                 p.type
                 initialize(p, body)
-                if (!p.isConst && !isDefault(p, p.initial!!)) init.add(SetField(p, body.self(c), p.initial!!).also { it.line = ast.line(ast.start(n)) })
+                if (!p.isConst && !isDefault(p, p.initial!!)) init.add(SetField(p, body.self(c), p.initial!!).also { it.line = p.initial!!.line })
             }
         }
         frame.body = Block(init, Builtins.unit)
@@ -413,6 +416,9 @@ class ModuleBodies(private val module: Module) : BodyInference {
             val type = module.typeOf(c.file, ast.child(entry, TYPE_REFERENCE), c.header) as ClassType
             if (!type.symbol.isInterface) decline("delegation to a class")
             val e = r.convertOrDecline(r.full(ast.last(entry), type), type)
+            if (c.data && type.symbol.ancestry.keys.any { it !== Builtins.any.symbol && it.isInterface && it.memberNames.any { n -> n == "equals" || n == "hashCode" || n == "toString" } }) decline("data class with a delegate for a generated member")
+            val same = (e.real as? GetLocal)?.local?.let { l -> c.allDeclaredProperties.find { it.param != null && it.param!!.local === l && it.hasField && !it.isVar } }
+            if (same != null) { c.delegates.add(type to same); continue }
             val field = PropertySymbol("\$\$delegate_${c.delegates.size}")
             field.owner = c
             field.file = c.file
@@ -479,6 +485,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         body.initializing = Int.MAX_VALUE
         body.currentFlow = r.currentFlow.withAssignments(if (own) open.fold(afterInit) { flow, p -> flow.assign(p) } else afterInit)
         val block = ast.child(f.node, BLOCK)
+        if (block >= 0) frame.end = ast.line(ast.end(block) - 1)
         frame.body = if (block >= 0) body.block(block, null, false) else Block(emptyList(), Builtins.unit)
         if (!own && open.any { p -> !body.currentFlow.dead && p !in body.currentFlow.assigned || frame.exit?.let { p !in it.assigned } == true }) decline("property must be initialized")
     }

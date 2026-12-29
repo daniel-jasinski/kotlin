@@ -147,6 +147,18 @@ class Ast(val file: String, val text: String, parser: DirectParser) : SyntaxSink
         return result ?: emptyList()
     }
 
+    /** The line of a declaration, which starts after its annotations. */
+    fun declared(n: Int): Int {
+        each(n) { part ->
+            if (kind(part) != MODIFIER_LIST) return line(start(part))
+            each(part) { if (kind(it) != ANNOTATION_ENTRY) return line(start(it)) }
+        }
+        return line(start(n))
+    }
+
+    /** The line of a declaration with its annotations, but without its comment. */
+    fun annotated(n: Int): Int = line(start(if (first(n) >= 0 && text.startsWith("/*", start(n))) first(n) else n))
+
     /** The text of an identifier, or of the identifier a node holds, without its backticks. */
     fun name(n: Int): String {
         val id = if (kind(n) == IDENTIFIER) n else child(n, IDENTIFIER)
