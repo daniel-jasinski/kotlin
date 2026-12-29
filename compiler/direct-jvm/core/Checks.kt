@@ -302,6 +302,7 @@ class Checks(private val module: Module) {
         fields(c)
         delegated(c, inherited)
         for (f in c.allDeclaredFunctions) if (f.modality == Modality.ABSTRACT && c.modality == Modality.FINAL && !c.isInterface) decline("abstract member of a final class")
+        if (c.kind == ClassKind.ENUM && c.allDeclaredProperties.any { it.modality == Modality.ABSTRACT } && (c.modality == Modality.FINAL || c.entries.isEmpty() || c.entries.any { !c.file.ast.has(it.node, CLASS_BODY) })) decline("abstract member of an enum")
         if (c.kind == ClassKind.ENUM) for (f in c.allDeclaredFunctions + emptyList()) {
             if (f.name in setOf("values", "valueOf") && f.params.size == (if (f.name == "values") 0 else 1)) decline("enum member name")
             if (f.modality == Modality.ABSTRACT && !concrete && c.entries.isEmpty()) decline("abstract member of an enum")

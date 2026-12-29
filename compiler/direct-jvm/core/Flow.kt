@@ -60,7 +60,8 @@ class Flow(
     /** What holds after either of two paths. [shared] finds what the types of a value on both have in common. */
     fun join(other: Flow, shared: (List<Type>, List<Type>) -> List<Type>): Flow {
         val all = if (written === other.written) written else written + other.written
-        if (dead) return if (other.dead) Flow(facts, assigned, touched + other.touched, true, all, implied) else Flow(other.facts, other.assigned, other.touched, false, all, other.implied)
+        // Behind two jumps only what both know is left.
+        if (dead) return if (other.dead) Flow(if (facts === other.facts) facts else facts.mapValues { (key, types) -> types.filter { it in other.facts[key].orEmpty() } }.filterValues { it.isNotEmpty() }, assigned, touched + other.touched, true, all, implied) else Flow(other.facts, other.assigned, other.touched, false, all, other.implied)
         if (other.dead) return Flow(facts, assigned, touched, false, all, implied)
         val common = HashMap<Any, List<Type>>()
         for ((key, types) in facts) {

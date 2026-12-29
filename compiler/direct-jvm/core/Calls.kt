@@ -1230,10 +1230,15 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             val target = shape ?: functionType(wanted, null)
             // K2 does not take the shape of a lambda from one anonymous function before it.
             if (target?.ext == true && p.wanted.let { it is VarType && it.v.lowers.size <= 1 } && ast.has(ast.child(n, FUNCTION_LITERAL), VALUE_PARAMETER_LIST) && followsFunction(n)) decline("lambda with the type of another value")
+            // As an argument, a lambda does not name the receiver of its type.
+            if (target?.ext == true && p.wanted !is VarType && ast.child(ast.child(n, FUNCTION_LITERAL), VALUE_PARAMETER_LIST).let { it >= 0 && ast.children(it, VALUE_PARAMETER).size == target.args.size - 1 }) decline("lambda that names its receiver")
             if (builders.isNotEmpty() && target != null && target.args.dropLast(1).any { a -> infer.zonk(a.type).classType?.args.orEmpty().any { it.variance == Variance.OUT || it.variance == Variance.IN } }) decline("projection in builder inference")
             val early = p.expr.early
+            val definite = p.expr.definite
+            if (definite && (early != null || target == null || shape != null)) decline("lambda for an interface of Java with explicit type arguments")
             val lambda = if (early != null) resolved(early, target!!) else if (target == null) lambda(n, null, false, 0, null, p.inlined, p.inPlace, false)
-            else lambda(n, target.args.dropLast(1).map { input(it) }, target.ext, target.contexts, output(target.args.last()), p.inlined, p.inPlace, target.symbol.isSuspendFunction)
+            else lambda(n, target.args.dropLast(1).map { input(it) }, target.ext, target.contexts, output(target.args.last()).let { if (definite && it is FlexType) it.lower else it }, p.inlined, p.inPlace, target.symbol.isSuspendFunction)
+            if (definite) lambda.frame.result = output(target!!.args.last())
             if (target == null || shape != null) {
                 if (!infer.sub(lambda.type, wanted)) decline("type mismatch")
             } else {

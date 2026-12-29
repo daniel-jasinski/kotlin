@@ -305,7 +305,7 @@ class Infer {
 
     /** Chooses a type for the variable from its constraints. Null when nothing determines it. */
     fun solve(v: InferVar): Type? {
-        v.equals.map { zonk(it) }.firstOrNull { !it.mentionsVar() }?.let { return it }
+        v.equals.map { zonk(it) }.firstOrNull { !it.mentionsVar() }?.let { return ofNull(it) }
         val lowers = v.lowers.map { zonk(it) }.filter { !it.mentionsVar() }
         val uppers = v.uppers.map { zonk(it) }.filter { !it.mentionsVar() }
         if (lowers.isNotEmpty()) {
@@ -319,6 +319,7 @@ class Infer {
                 uppers.firstOrNull { it is ClassType && (it.symbol.id in primitives || it.symbol.id in unsignedIntegers) && joined.fits(it) }?.let { return it.with(joined.nullable) }
                 return joined.default()
             }
+            if (ofNull(joined) !== joined) return ofNull(joined)
             // Null alone does not say what the variable is, if a use of the result does.
             if (joined == Builtins.nothingOrNull && v.loose.isEmpty()) v.asked.map { zonk(it) }.filter { !it.mentionsVar() && it != Builtins.anyOrNull }.let { asked ->
                 asked.firstOrNull { u -> asked.all { it === u || check { sub(u, it) } } }?.let { return it }
@@ -334,6 +335,9 @@ class Infer {
         if (real.any { it is CapturedType }) decline("nothing but a captured type to infer from")
         return real.firstOrNull { u -> real.all { it === u || check { sub(u, it) } } } ?: if (real.count { it is ClassType && !it.symbol.isInterface } > 1) null else InterType(real)
     }
+
+    /** Nothing but null went into a flexible type. K2 keeps it as it is. */
+    private fun ofNull(t: Type): Type = if (t is FlexType && t.lower.isClass("kotlin/Nothing")) Builtins.nothingOrNull else t
 
     /** Whether nothing says anything about any of the variables in the type but the choice for [asking]. */
     private fun undetermined(t: Type, asking: InferVar): Boolean = when (t) {

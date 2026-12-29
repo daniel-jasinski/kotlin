@@ -15,6 +15,9 @@ class AnnotationRules(val targets: Set<String>, val retention: String)
 
 private val defaultTargets = setOf("CLASS", "PROPERTY", "FIELD", "LOCAL_VARIABLE", "VALUE_PARAMETER", "CONSTRUCTOR", "FUNCTION", "PROPERTY_GETTER", "PROPERTY_SETTER")
 
+/** K2 looks for these before it resolves anything else. */
+private val required = setOf("Target", "SinceKotlin", "WasExperimental", "DeprecatedSinceKotlin", "JvmRecord", "JvmExposeBoxed")
+
 /** Annotations the compiler gives a meaning to, or that say nothing about the output. Their arguments are checked by name. */
 private val known = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated", "JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline")
 
@@ -279,6 +282,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
         val c = symbol(file, n, scope)
         val rules = rules(c)
         val name = annotationName(ast, n)
+        if (name in required && c.id != "kotlin/$name" && c.id != "kotlin/annotation/$name" && c.id != "kotlin/jvm/$name") decline("annotation name taken")
         val note = if (name in known) {
             if (c.id != "kotlin/$name" && c.id != "kotlin/jvm/$name") decline("annotation name taken")
             module.checkAnnotation(ast, n)

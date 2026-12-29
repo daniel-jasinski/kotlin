@@ -1,0 +1,6 @@
+// K2: argument type mismatch: actual type is 'Nothing?', but 'String' was expected.
+// FILE: B.java
+public class B<T> { public B(T b) { a = b; } public T a; public static <T> B<T> b(B<T> t) { return t; } }
+// FILE: b.kt
+fun s(x: String) {}
+fun t() { val x = B.b(B(null)).a; s(x) }

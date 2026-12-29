@@ -1,0 +1,3 @@
+// K2: argument type mismatch: actual type is 'String.(??? (Unknown type for value parameter x)) -> String', but 'String.() -> String' was expec...
+fun <T> f(g: T.() -> T, x: T) = x.g()
+fun t() = f({ x -> x }, "")

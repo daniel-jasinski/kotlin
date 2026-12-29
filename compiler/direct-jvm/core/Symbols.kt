@@ -118,14 +118,15 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
         for (parent in supertypes) {
             val subst = substOf(parent)
             for (m in inherited(parent.symbol)) {
-                if (m.symbol.visibility == Visibility.PRIVATE) continue
+                // Nobody sees a field such as `values` in the maps of Java.
+                if (m.symbol.visibility == Visibility.PRIVATE || m.symbol.visibility == Visibility.PACKAGE && m.symbol is PropertySymbol && m.symbol.owner!!.id.startsWith("java/")) continue
                 val view = subst(m.owner) as ClassType
                 val at = result.indexOfFirst { overrides(it.symbol, substOf(it.owner), m.symbol, substOf(view)) }
                 if (at < 0) result.add(Member(m.symbol, view))
                 else {
                     // Neither overrides the other when both are inherited. The one from the subtype wins, then an implementation, then the narrower result.
                     val known = result[at]
-                    if (known.symbol.owner !== this && !(known.symbol.owner !== m.symbol.owner && known.symbol.owner!!.ancestry.containsKey(m.symbol.owner!!)) && (m.symbol.owner !== known.symbol.owner && m.symbol.owner!!.ancestry.containsKey(known.symbol.owner!!) ||
+                    if (known.symbol !== m.symbol && known.symbol.owner !== this && !(known.symbol.owner !== m.symbol.owner && known.symbol.owner!!.ancestry.containsKey(m.symbol.owner!!)) && (m.symbol.owner !== known.symbol.owner && m.symbol.owner!!.ancestry.containsKey(known.symbol.owner!!) ||
                         (known.symbol.modality == Modality.ABSTRACT || origin == Origin.JAVA) && (m.symbol.modality != Modality.ABSTRACT && known.symbol.modality == Modality.ABSTRACT || narrower(Member(m.symbol, view), known) < 0))
                     ) result[at] = Member(m.symbol, view)
                 }

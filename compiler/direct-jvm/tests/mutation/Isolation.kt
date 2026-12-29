@@ -10,8 +10,8 @@ import org.jetbrains.kotlin.direct.DirectCompiler
  * Asks for each error in a diagnostics test whether the direct compiler
  * refuses it. A test marks the places of its errors. For each of them the
  * statements and declarations with other errors are left out, and K2 judges
- * what the direct compiler accepts of the rest. The top level declarations that
- * it refuses without an error are left out too.
+ * what the direct compiler accepts of the rest. What it refuses
+ * without an error is left out too.
  *
  * An error is proved when the test without any error is accepted and the one
  * with it is not. The report names the kinds of errors that no test proves.
@@ -37,6 +37,9 @@ object Isolation {
         val seen = ConcurrentHashMap<String, AtomicInteger>()
         val found = ConcurrentHashMap.newKeySet<String>()
         val programs = ConcurrentHashMap<String, String>()
+        fun keep(test: File, n: Int, program: List<Pair<String, String>>) {
+            programs["${test.nameWithoutExtension}.$n"] = program.joinToString("") { (name, t) -> "// FILE: $name\n" + t.lines().filter { it.isNotBlank() }.joinToString("") { it + "\n" } }
+        }
         fun work() {
             val direct = DirectCompiler(1)
             while (true) {
@@ -62,11 +65,22 @@ object Isolation {
                 var clean = ours(direct, classpath, only(null)) == null
                 if (clean) count("accepted without errors")
                 else {
-                    val top = units.mapIndexed { at, all -> all.filter { u -> all.none { it !== u && it.start <= u.start && u.end <= it.end } && !Regex("(package|import)\\b").matchesAt(marked[at].second, u.start) } }
+                    fun Unit.holds(u: Unit) = this !== u && start <= u.start && u.end <= end
+                    val top = units.mapIndexed { at, all -> all.filter { u -> all.none { it.holds(u) } && !Regex("(package|import)\\b").matchesAt(marked[at].second, u.start) } }
+                    fun accepts() = ours(direct, classpath, only(null)) == null
+                    /** Takes the unit back, if need be without some of the units in it. */
+                    fun take(at: Int, u: Unit, depth: Int) {
+                        if (!refused[at].remove(u) || accepts()) return
+                        val inside = if (depth == 0) emptyList() else units[at].filter { u.holds(it) }.let { all -> all.filter { v -> all.none { it.holds(v) } } }
+                        refused[at].addAll(inside)
+                        if (inside.isNotEmpty() && accepts()) for (v in inside) take(at, v, depth - 1)
+                        else { refused[at].removeAll(inside.toSet()); refused[at].add(u) }
+                    }
                     for ((at, all) in top.withIndex()) refused[at].addAll(all)
                     // A second round takes what needs something further down.
-                    if (ours(direct, classpath, only(null)) == null) repeat(2) {
-                        for ((at, all) in top.withIndex()) for (u in all) if (refused[at].remove(u) && ours(direct, classpath, only(null)) != null) refused[at].add(u)
+                    if (accepts()) {
+                        for ((at, all) in top.withIndex()) for (u in all) take(at, u, 0)
+                        for ((at, all) in top.withIndex()) for (u in all) take(at, u, 3)
                         clean = true
                     }
                     if (clean && refused.indices.any { refused[it].size < top[it].size }) count("accepted in part")
@@ -79,7 +93,7 @@ object Isolation {
                     for (k in e.second.names) seen.computeIfAbsent(k) { AtomicInteger() }.incrementAndGet()
                     val reason = ours(direct, classpath, program)
                     if (reason != null) {
-                        if (reason.startsWith("CRASH")) { count("crash"); found.add("CRASH\t${e.second.names}\t${tests[i]}\t$reason") }
+                        if (reason.startsWith("CRASH")) { count("crash"); found.add("CRASH\t${e.second.names}\t${tests[i]}\t$n\t$reason"); keep(test, n, program) }
                         if (clean) { count("proved"); for (k in e.second.names) proved.computeIfAbsent(k) { AtomicInteger() }.incrementAndGet() }
                         continue
                     }
@@ -89,7 +103,7 @@ object Isolation {
                     count("WRONGLY ACCEPTED")
                     val line = marked[e.first].second.substring(0, e.second.start).count { it == '\n' }
                     found.add(listOf(error, e.second.names, tests[i], n, line + 1, marked[e.first].second.lines()[line].trim()).joinToString("\t"))
-                    programs["${test.nameWithoutExtension}.$n"] = program.joinToString("") { (name, t) -> "// FILE: $name\n" + t.lines().filter { it.isNotBlank() }.joinToString("") { it + "\n" } }
+                    keep(test, n, program)
                 }
             }
         }

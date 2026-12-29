@@ -68,6 +68,9 @@ class ArrayOf(val element: Type, val items: List<Expr>, val spread: BooleanArray
 class Block(val body: List<Expr>, override var type: Type) : Expr() {
     /** For a safe call, the test of its receiver, which the block ends with. */
     var safeCall: If? = null
+
+    /** Whether this is `a ?: b` where `b` gives a value. */
+    var elvis = false
 }
 class If(val condition: Expr, val then: Expr, val otherwise: Expr?, override var type: Type) : Expr() {
     /** The place around the expression says what its branches have to be. Otherwise only the value of the whole does. */
@@ -251,6 +254,9 @@ class Qualifier(val symbol: ClassSymbol?, val pack: String?, val aliased: Boolea
 /** An argument whose meaning depends on its parameter: a lambda or an overloaded reference. */
 class Deferred(val node: Int, override var type: Type) : Expr() {
     var actual: Expr? = null
+
+    /** The code named the result of the Java interface, which cannot be null then. */
+    var definite = false
 
     /** A lambda whose result chose the function, with the flow [before] and [after] it. */
     class Early(val lambda: LambdaExpr, val before: Flow, val after: Flow)

@@ -1,0 +1,3 @@
+// K2: resolution of the annotation type is ambiguous between 'C.Target' and the compiler-required annotation 'Target'. Specify a fully qualifie...
+class C { annotation class Target(val x: Int)
+ @Target(1) annotation class A }
