@@ -299,15 +299,24 @@ class Module(val name: String, val library: Library) {
 
     // ---- types ----
 
-    fun typeOf(file: SourceFile, n: Int, scope: Scope): Type {
+    /** `suspend () -> T`. The modifier belongs to a function type right behind it. */
+    private fun suspendType(file: SourceFile, n: Int, scope: Scope): Type {
+        val ast = file.ast
+        val modifiers = ast.child(n, MODIFIER_LIST)
+        val type = ast.child(n, FUNCTION_TYPE)
+        if (type < 0 || ast.children(modifiers, KW_SUSPEND).size != 1 || ast.first(modifiers) != ast.last(modifiers)) decline("type modifier")
+        return typeOf(file, type, scope, suspends = true)
+    }
+
+    fun typeOf(file: SourceFile, n: Int, scope: Scope, suspends: Boolean = false): Type {
         val ast = file.ast
         if (n < 0) decline("absent type")
         when (ast.kind(n)) {
             TYPE_REFERENCE, 0 -> {
                 val modifiers = ast.child(n, MODIFIER_LIST)
+                if (ast.has(modifiers, KW_SUSPEND)) return suspendType(file, n, scope)
                 ast.each(modifiers) {
                     when (ast.kind(it)) {
-                        KW_SUSPEND -> decline("suspend")
                         ANNOTATION_ENTRY -> if (annotationName(ast, it) != "UnsafeVariance") decline("type annotation")
                         else -> decline("type modifier")
                     }
@@ -317,7 +326,7 @@ class Module(val name: String, val library: Library) {
             NULLABLE_TYPE -> {
                 var inner = -1
                 ast.each(n) { if (ast.kind(it) != QUEST && ast.kind(it) != MODIFIER_LIST) inner = it }
-                if (ast.has(n, MODIFIER_LIST)) decline("type modifier")
+                if (ast.has(n, MODIFIER_LIST)) return suspendType(file, n, scope).with(true)
                 return typeOf(file, inner, scope).with(true)
             }
             USER_TYPE -> return userType(file, n, scope)
@@ -327,9 +336,9 @@ class Module(val name: String, val library: Library) {
                 val receiver = ast.child(n, FUNCTION_TYPE_RECEIVER)
                 if (receiver >= 0) inputs.add(Arg(Variance.INV, typeOf(file, ast.child(receiver, TYPE_REFERENCE), scope)))
                 ast.each(ast.child(n, VALUE_PARAMETER_LIST)) { inputs.add(Arg(Variance.INV, typeOf(file, ast.child(it, TYPE_REFERENCE), scope), ast.name(it).ifEmpty { null })) }
-                if (inputs.size > 22) decline("large function type")
+                if (inputs.size > (if (suspends) 21 else 22)) decline("large function type")
                 val result = typeOf(file, ast.last(n), scope)
-                val symbol = library.classOrNull("kotlin/Function${inputs.size}")!!
+                val symbol = library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + inputs.size)!!
                 return ClassType(symbol, inputs + Arg(Variance.INV, result), false, receiver >= 0)
             }
             INTERSECTION_TYPE -> {
@@ -390,7 +399,7 @@ class Module(val name: String, val library: Library) {
         }
         is ClassSymbol -> {
             if (!visible(found, scope, file)) decline("invisible type")
-            if (found is FunctionClass && "Suspend" in found.name) decline("suspend")
+            if (found is FunctionClass && found.suspends) decline("suspend function class by name")
             var full = args
             if (args.size < found.params.size && found.inner) {
                 val outer = found.outer!!
@@ -501,7 +510,7 @@ class Module(val name: String, val library: Library) {
     private fun checkModifiers(ast: Ast, n: Int) {
         ast.each(ast.child(n, MODIFIER_LIST)) {
             when (ast.kind(it)) {
-                KW_SUSPEND -> decline("suspend")
+                KW_SUSPEND -> if (ast.kind(n) != FUNCTION) decline("suspend modifier")
                 KW_EXPECT, KW_ACTUAL -> decline("expect or actual")
                 KW_EXTERNAL -> decline("external")
                 CONTEXT_PARAMETER_LIST, CONTEXT_RECEIVER_LIST -> decline("context parameters")
@@ -625,6 +634,7 @@ class Module(val name: String, val library: Library) {
         f.isInfix = ast.modifier(n, KW_INFIX)
         f.isInline = ast.modifier(n, KW_INLINE)
         f.isTailrec = ast.modifier(n, KW_TAILREC)
+        f.isSuspend = ast.modifier(n, KW_SUSPEND)
         f.jvmOwner = owner?.jvmName ?: file.facade
         f.notes = notes(ast, n)
         val notes = annotations(ast, n)

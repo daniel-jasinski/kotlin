@@ -30,8 +30,8 @@ internal class Slot(val index: Int, val desc: String, val cell: Boolean, val fie
 internal class Self(val cls: ClassSymbol, val slot: Int, val desc: String = "L${cls.jvmName};")
 internal class InlineLambda(val lambda: LambdaExpr, val env: Env)
 
-/** Where a `return` goes when its function has no JVM method of its own. */
-internal class Target(val end: Label, val slot: Int, val desc: String, val held: Int, val tries: Int)
+/** Where a `return` goes when its function has no JVM method of its own. Of the [held] values, the first [saved] are in locals there and not on the stack. */
+internal class Target(val end: Label, val slot: Int, val desc: String, val held: Int, val saved: Int, val tries: Int)
 
 internal class Env(val parent: Env?, val self: Self?, val types: Subst) {
     val slots = HashMap<Local, Slot>()
@@ -53,7 +53,7 @@ internal class Env(val parent: Env?, val self: Self?, val types: Subst) {
 /** One value that waits on the operand stack, or in a local while a `try` has the stack to itself. */
 private class Held(val desc: String, val slot: Int = -1)
 
-private class LoopLabels(val next: Label, val end: Label, val held: Int, val tries: Int)
+private class LoopLabels(val next: Label, val end: Label, val held: Int, val saved: Int, val tries: Int)
 
 private class TryScope(val finally: Expr?, val env: Env) {
     val gaps = ArrayList<Pair<Mark, Mark>>()
@@ -102,7 +102,11 @@ private class Mark : Label() {
 
 /** Writes the code of one JVM method. */
 internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env, private var next: Int, val desc: String, val name: String) {
-    private val result = desc.substringAfter(')')
+    /** The name in the source code, from which the names of classes in the method are made. */
+    val plainName: String get() = name.removeSuffix(FOR_INLINE).trim('<', '>')
+
+    /** What a `return` of this method leaves on the stack. */
+    var result = desc.substringAfter(')')
     private val out = cls.module
     private val held = ArrayList<Held>()
     private val loops = HashMap<Loop, LoopLabels>()
@@ -111,6 +115,9 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     /** Set while the arguments of a super constructor run, when `this` is not an object yet. */
     var early = false
+
+    /** The slot of the continuation, in code that can suspend. */
+    var continuation = -1
 
     /** Set for the body of an inline function, which other modules copy. */
     var inline = false
@@ -565,6 +572,12 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             op(Opcodes.ARRAYLENGTH)
             return "I"
         }
+        if (p.isCoroutineContext) {
+            if (continuation < 0) decline("suspend call outside a coroutine")
+            load(OBJECT, continuation)
+            iface("kotlin/coroutines/Continuation", "getContext", "()Lkotlin/coroutines/CoroutineContext;")
+            return "Lkotlin/coroutines/CoroutineContext;"
+        }
         out.plans.getter(p)?.let { code ->
             val receiver = listOfNotNull(e.dispatch, e.receiver)
             val types = listOfNotNull(e.dispatch?.type, p.receiver)
@@ -717,10 +730,86 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val f = e.fn
         val callee = e.dispatch
         if (callee is GetLocal && f.owner is FunctionClass) env.lambda(callee.local)?.let { return expandLambda(it, e) }
+        if (f.isIntercepted) return intercepted(e)
         val plan = out.plans.plan(e)
         if (plan != null) return if (plan.code != null) expandLibrary(e, plan) else expandSource(e, plan)
         if (f.inlineOnly) decline("inline function outside a call")
         return invoke(f, e.dispatch, e.receiver, e.args, e.order, e.viaSuper, e.paramTypes, e.receiverType)
+    }
+
+    // ---- suspension points ----
+
+    /**
+     * Writes a call where the coroutine can be suspended. The operand stack is
+     * empty around it, because nothing of it would be there when it goes on.
+     */
+    private inline fun suspends(unit: Boolean, prepare: () -> Unit, call: () -> Unit): String {
+        if (continuation < 0) decline("suspend call outside a coroutine")
+        isolated(OBJECT) {
+            prepare()
+            mark(0)
+            if (unit) mark(11)
+            call()
+            mark(1)
+        }
+        return OBJECT
+    }
+
+    /** Boxes what a suspend function gave its own continuation, unless it is suspended again. */
+    fun boxFinished(d: String) {
+        val suspended = Mark()
+        op(Opcodes.DUP)
+        static("kotlin/coroutines/intrinsics/IntrinsicsKt", "getCOROUTINE_SUSPENDED", "()$OBJECT")
+        mv.visitJumpInsn(Opcodes.IF_ACMPEQ, suspended)
+        cast(OBJECT, raw(d))
+        coerce(d, OBJECT)
+        mv.visitLabel(suspended)
+    }
+
+    /** A coroutine goes on with a value in its box, even where the function itself leaves the box out. The code between the marks runs only then. */
+    private fun unboxResumed(d: String) {
+        mark(8)
+        cast(OBJECT, boxed(d))
+        unwrap(d)
+        type(Opcodes.CHECKCAST, "java/lang/Object")
+        mark(9)
+    }
+
+    /** Tells the inliner of K2 which class will keep the state of its copy of this method. */
+    fun nameState(state: String, instance: String) {
+        mark(4)
+        type(Opcodes.NEW, state)
+        op(Opcodes.DUP)
+        load(OBJECT, 0)
+        load(OBJECT, continuation)
+        special(state, "<init>", "(L$instance;$CONTINUATION)V")
+        mark(5)
+        op(Opcodes.POP)
+    }
+
+    private fun mark(kind: Int) {
+        int(kind)
+        static("kotlin/jvm/internal/InlineMarker", "mark", "(I)V")
+    }
+
+    /** `suspendCoroutineUninterceptedOrReturn` hands the continuation to its lambda, which says whether the coroutine is suspended. */
+    private fun intercepted(e: Call): String {
+        val block = e.args[0]!!.real
+        val lambda = (block as? LambdaExpr)?.let { InlineLambda(it, env) } ?: (block as? GetLocal)?.let { env.lambda(it.local) }
+        val function = "kotlin/jvm/functions/Function1"
+        var slot = -1
+        return suspends(isUnit(kotlin(e.type)), { if (lambda == null) { gen(block, "L$function;"); slot = alloc(OBJECT); store(OBJECT, slot) } }) {
+            if (lambda == null) load(OBJECT, slot)
+            load(OBJECT, continuation)
+            if (lambda != null) coerce(expandInline(lambda, listOf(CONTINUATION)), OBJECT) else iface(function, "invoke", "($OBJECT)$OBJECT")
+            val runs = Mark()
+            op(Opcodes.DUP)
+            static("kotlin/coroutines/intrinsics/IntrinsicsKt", "getCOROUTINE_SUSPENDED", "()$OBJECT")
+            mv.visitJumpInsn(Opcodes.IF_ACMPNE, runs)
+            load(OBJECT, continuation)
+            static("kotlin/coroutines/jvm/internal/DebugProbesKt", "probeCoroutineSuspended", "($CONTINUATION)V")
+            mv.visitLabel(runs)
+        }
     }
 
     /** Where a `tailrec` function starts again, and the environment that has its parameters. */
@@ -756,7 +845,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         env = here
         leave(0) {
-            unwind(0)
+            unwind(0, 0)
             for (l in listOfNotNull(frame.receiver) + params) { val s = fresh.slot(l)!!; load(s.desc, s.index); store(s.desc, outer.slot(l)!!.index) }
             mv.visitJumpInsn(Opcodes.GOTO, label)
         }
@@ -817,6 +906,29 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun invoke(
         f: FunctionSymbol, dispatch: Expr?, receiver: Expr?, args: Array<Expr?>, order: IntArray?, viaSuper: Boolean, types: List<Type>, receiverType: Type?,
     ): String {
+        if (!f.isSuspend) return invoke(f, dispatch, receiver, args, order, viaSuper, types, receiverType) { it() }
+        if (continuation < 0) decline("suspend call outside a coroutine")
+        val unboxed = f.unboxedResult()
+        isolated(OBJECT) {
+            invoke(f, dispatch, receiver, args, order, viaSuper, types, receiverType) { call ->
+                // The caller of the inline function has to replace the call, and marks it if it does not.
+                val replaced = inline && f.owner is FunctionClass && (dispatch!!.real as? GetLocal)?.local?.inlineable == true
+                if (!replaced) mark(0)
+                if (!replaced && isUnit(settled(f.result))) mark(11)
+                call()
+                if (!replaced) mark(1)
+                if (unboxed != null) unboxResumed(unboxed)
+            }
+        }
+        if (unboxed == null) return OBJECT
+        cast(OBJECT, raw(unboxed))
+        return unboxed
+    }
+
+    private inline fun invoke(
+        f: FunctionSymbol, dispatch: Expr?, receiver: Expr?, args: Array<Expr?>, order: IntArray?, viaSuper: Boolean, types: List<Type>, receiverType: Type?,
+        point: (() -> Unit) -> Unit,
+    ): String {
         val desc = f.desc()
         val name = f.binaryName()
         val descs = if (f.onValue) paramDescs(desc).drop(1) else paramDescs(desc)
@@ -835,13 +947,14 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val own = if (shift == 0) descs else descs.drop(1)
         arguments(args, order, types, if (defaults) carried(own, 0, f) else own, f.params)
         while (held.size > start) held.removeLast()
+        if (f.isSuspend) load(OBJECT, continuation)
         if (f.frame?.isLocalFunction == true) {
             val full = out.localDesc(f)
             if (defaults) {
                 masks(args, f.params)
                 op(Opcodes.ACONST_NULL)
-                static(cls.functionHome(f), cls.localName(f) + "\$default", "(" + paramDescs(full).let { carried(it, it.size - f.params.size, f) }.joinToString("") + "I".repeat((f.params.size + 31) / 32) + OBJECT + ")" + full.substringAfter(')'), out.isInterface(cls.functionHome(f)))
-            } else static(cls.functionHome(f), cls.localName(f), full, out.isInterface(cls.functionHome(f)))
+                point { static(cls.functionHome(f), cls.localName(f) + "\$default", "(" + paramDescs(full).let { carried(it, f.firstParam(it.size), f) }.joinToString("") + "I".repeat((f.params.size + 31) / 32) + OBJECT + ")" + full.substringAfter(')'), out.isInterface(cls.functionHome(f))) }
+            } else point { static(cls.functionHome(f), cls.localName(f), full, out.isInterface(cls.functionHome(f))) }
             return desc.substringAfter(')')
         }
         if (defaults) {
@@ -849,10 +962,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             masks(args, f.params)
             op(Opcodes.ACONST_NULL)
             val (holder, top) = defaultOwner(f, dispatch)
-            static(holder, "$name\$default", defaultDesc(top, top.desc()), out.isInterface(holder))
+            point { static(holder, "$name\$default", defaultDesc(top, top.desc()), out.isInterface(holder)) }
             return top.desc().substringAfter(')')
         }
-        invokeMember(f, name, desc, if (f.isStatic) null else dispatch, viaSuper)
+        point { invokeMember(f, name, desc, if (f.isStatic) null else dispatch, viaSuper) }
         return desc.substringAfter(')')
     }
 
@@ -1143,7 +1256,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             val m = mutable(c.symbol.id)
             if (m != null) return static("kotlin/jvm/internal/TypeIntrinsics", "is" + if (m == "MutableEntry") "MutableMapEntry" else m, "($OBJECT)Z")
             if (c.symbol is FunctionClass) {
-                if (c.symbol.jvmName == "kotlin/reflect/KFunction") decline("test of KFunction")
+                if (c.symbol.jvmName == "kotlin/reflect/KFunction" || c.symbol.suspends) decline("test of a function type")
                 int(c.symbol.arity)
                 return static("kotlin/jvm/internal/TypeIntrinsics", "isFunctionOfArity", "(${OBJECT}I)Z")
             }
@@ -1166,6 +1279,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (c != null && c.symbol === Builtins.nothing.symbol && !t.nullable) decline("cast to Nothing")
         val mutable = c?.let { mutable(it.symbol.id) }
         val function = c?.symbol as? FunctionClass
+        if (function?.suspends == true) decline("cast to a suspend function type")
         val own = desc(e.value.type)
         if (boxed(own) == d) gen(e.value, d) else gen(e.value, OBJECT)
         if (e.safe) {
@@ -1421,7 +1535,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     // ---- loops, jumps and try ----
 
     private fun loop(e: Loop) = scoped {
-        val labels = LoopLabels(Mark(), Mark(), held.size, tries.size)
+        val labels = LoopLabels(Mark(), Mark(), held.size, saved(), tries.size)
         val before = loops.put(e, labels)
         val saved = env
         env = Env(env, env.self, env.types)
@@ -1448,17 +1562,20 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun jump(e: Jump) {
         val labels = loops[e.loop] ?: decline("jump target")
         leave(labels.tries) {
-            unwind(labels.held)
+            unwind(labels.held, labels.saved)
             mv.visitJumpInsn(Opcodes.GOTO, if (e.next) labels.next else labels.end)
         }
     }
 
-    /** Brings the operand stack to its first [count] values before a jump. */
-    private fun unwind(count: Int) {
-        val spilled = held.indexOfFirst { it.slot < 0 }.let { if (it < 0) held.size else it }
-        if (count > spilled && spilled > 0) decline("jump over a partly saved stack")
-        for (i in held.lastIndex downTo maxOf(count, spilled)) pop(held[i].desc)
-        for (i in 0 until minOf(count, spilled)) load(held[i].desc, held[i].slot)
+    /** How many of the values below are in locals and not on the operand stack. They are always the first ones. */
+    private fun saved(): Int = held.indexOfFirst { it.slot < 0 }.let { if (it < 0) held.size else it }
+
+    /** Brings the operand stack to its first [count] values before a jump to where only the first [saved] of them are in locals. */
+    private fun unwind(count: Int, saved: Int) {
+        val here = saved()
+        if (here in saved + 1 until count) decline("jump over a partly saved stack")
+        for (i in held.lastIndex downTo maxOf(count, here)) pop(held[i].desc)
+        for (i in saved until minOf(count, here)) load(held[i].desc, held[i].slot)
     }
 
     /** Runs the `finally` blocks between here and the [depth]-th `try`, then [exit]. */
@@ -1515,7 +1632,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (target != null) {
             if (d != NONE) store(d, slot)
             leave(depth) {
-                unwind(target.held)
+                unwind(target.held, target.saved)
                 mv.visitJumpInsn(Opcodes.GOTO, target.end)
             }
         } else if (tries.isEmpty()) ret(d)
@@ -1530,7 +1647,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     /** Clears the operand stack around code that can catch, because a handler starts with an empty one. */
     private inline fun isolated(to: String, block: () -> Unit) {
-        val first = held.indexOfFirst { it.slot < 0 }.let { if (it < 0) held.size else it }
+        val first = saved()
         val saved = ArrayList(held)
         for (i in held.lastIndex downTo first) {
             val slot = alloc(held[i].desc)
@@ -1637,7 +1754,22 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         return Triple(c.jvmName, m.symbol.binaryName(), m.symbol)
     }
 
+    private fun suspendLambda(e: LambdaExpr): String {
+        if (e.sam != null) decline("suspend functional interface")
+        val body = out.closures.of(e)
+        val outer = if (body.usesThis) body.cls ?: env.self!!.cls else null
+        val name = out.suspendLambda(cls, this, e, body, outer)
+        type(Opcodes.NEW, name)
+        op(Opcodes.DUP)
+        if (outer != null) coerce(self(outer), "L${outer.jvmName};")
+        for (l in body.captures) loadRaw(l)
+        op(Opcodes.ACONST_NULL)
+        special(name, "<init>", "(" + cls.capturedFields(body, outer).joinToString("") { it.second } + CONTINUATION + ")V")
+        return "L$name;"
+    }
+
     private fun lambda(e: LambdaExpr): String {
+        if (e.frame.suspends) return suspendLambda(e)
         val target = e.sam ?: kotlin(e.type).classType!!
         val (owner, method, symbol) = shape(target)
         val erased = symbol.desc()
@@ -1753,7 +1885,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val d = if (isUnit(t)) NONE else descOf(t, inner.types)
         val end = Mark()
         val slot = if (d == NONE) -1 else alloc(d)
-        inner.targets[f] = Target(end, slot, d, held.size, tries.size)
+        inner.targets[f] = Target(end, slot, d, held.size, saved(), tries.size)
         val body = f.body!!
         gen(body, NONE)
         if (d != NONE && !body.type.isClass("kotlin/Nothing")) { coerce(NONE, d); store(d, slot) }
@@ -1763,9 +1895,23 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         return d
     }
 
+    /**
+     * K2 copies a class once more if a parameter of the inline function around
+     * it gets there. The class suspends nowhere in a call of a parameter that
+     * may be inlined, so K2 has to know the lambda of every such parameter.
+     */
+    private fun checkHanded(e: Call, plan: Plan, captured: (Int) -> Boolean) {
+        if (!travels || !e.args.any { a -> (a?.real as? GetLocal)?.local.let { it != null && it.inlineable && env.lambda(it) == null } }) return
+        for ((i, p) in e.fn.params.withIndex()) {
+            if (plan.inlined[i] || p.noinline || p.type.classType?.symbol?.isSuspendFunction != true || !captured(i)) continue
+            if ((e.args[i]?.real as? GetLocal)?.local?.inlineable != true) decline("suspend lambda beside an inline parameter")
+        }
+    }
+
     private fun expandSource(e: Call, plan: Plan): String {
         val f = e.fn
         val frame = f.frame!!
+        checkHanded(e, plan) { frame.params[it].escapes }
         val saved = env
         var self: Self? = null
         if (e.dispatch != null) {
@@ -1827,6 +1973,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun expandLibrary(e: Call, plan: Plan): String? {
         val f = e.fn
         val code = plan.code!!
+        checkHanded(e, plan) { code.nameless.isNotEmpty() }
         val arguments = ArrayList<Expr?>()
         val types = ArrayList<Type?>()
         if (e.dispatch != null) { arguments.add(e.dispatch); types.add(null) }
@@ -1835,13 +1982,21 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         for (i in f.params.indices) { arguments.add(e.args[i]); types.add(e.paramTypes.getOrNull(i) ?: f.params[i].type) }
         val inlined = BooleanArray(arguments.size) { it >= shift && plan.inlined[it - shift] }
         val defaults = f.params.indices.any { e.args[it] == null && f.params[it].default }
+        if (f.isSuspend) {
+            if (continuation < 0) decline("suspend call outside a coroutine")
+            // The code calls a function object of its caller as any other, which would hide that this can suspend.
+            for (i in f.params.indices) if (f.params[i].type.classType?.symbol?.isSuspendFunction == true && !(inlined[i + shift] && e.args[i]!!.real.let { it is LambdaExpr || it is GetLocal && env.lambda(it.local) != null })) decline("suspend function object in an inline suspend function")
+            if (f.unboxedResult() != null) decline("inline suspend function with a value class result")
+            isolated(OBJECT) { expand(code, f.desc(), arguments, types, inlined, null, f.typeParams, e.typeArgs, e.order?.map { it + shift }, f.params, suspends = true) }
+            return OBJECT
+        }
         return expand(code, if (defaults) defaultDesc(f, f.desc()) else f.desc(), arguments, types, inlined, if (defaults) e else null, f.typeParams, e.typeArgs, e.order?.map { it + shift }, f.params)
     }
 
     /** Copies the bytecode of a library function here, with [inlined] arguments expanded where it invokes them. */
     private fun expand(
         code: InlineCode, shape: String, arguments: List<Expr?>, types: List<Type?>, inlined: BooleanArray?, defaults: Call?, params: List<TypeParam>, typeArgs: List<Type>,
-        order: List<Int>? = null, symbols: List<Param> = emptyList(),
+        order: List<Int>? = null, symbols: List<Param> = emptyList(), suspends: Boolean = false,
     ): String {
         val node = code.node
         val static = node.access and Opcodes.ACC_STATIC != 0
@@ -1890,20 +2045,23 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val result = shape.substringAfter(')')
         val reified = HashMap<String, Type>()
         for ((i, p) in params.withIndex()) if (p.reified) reified[p.name] = kotlin(typeArgs[i])
-        if (code.catches) isolated(result) { copy(code, base, lambdas, handed, reified, result) } else copy(code, base, lambdas, handed, reified, result)
+        if (code.catches) isolated(result) { copy(code, base, lambdas, handed, reified, result, suspends) } else copy(code, base, lambdas, handed, reified, result, suspends)
         lastLine = -1
         return result
     }
 
     /** The parameters in [handed] are parameters of the inline function around this one. It has checked them, and K2 allows them no other use than a call. */
-    private fun copy(code: InlineCode, base: Int, lambdas: Map<Int, InlineLambda>, handed: Set<Int>, reified: Map<String, Type>, result: String) {
+    private fun copy(code: InlineCode, base: Int, lambdas: Map<Int, InlineLambda>, handed: Set<Int>, reified: Map<String, Type>, result: String, suspends: Boolean) {
         val node = code.node
+        val copies = if (code.nameless.isEmpty()) emptyMap() else out.copies(code.nameless, node.name.removeSuffix(FOR_INLINE).removeSuffix("\$default"), cls, this)
         val labels = HashMap<LabelNode, Label>()
         fun label(n: LabelNode) = labels.getOrPut(n) { Mark() }
         for (t in node.tryCatchBlocks) mv.visitTryCatchBlock(label(t.start), label(t.end), label(t.handler), t.type)
         val end = Mark()
         val slot = if (result == NONE) -1 else alloc(result)
         val outer = held.size
+        // The last parameter of a suspend function. Its code runs in the coroutine at hand.
+        val own = if (suspends) code.slots.last() else -1
         var pending: Type? = null
         var kind = -1
         var skip = 0
@@ -1926,6 +2084,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                     if (insn.opcode == Opcodes.ALOAD && gone(frame.getLocal(insn.`var`))) continue
                     if (insn.opcode == Opcodes.ALOAD && insn.`var` in handed && (insn.next?.next as? MethodInsnNode)?.name == "checkNotNullParameter") { skip = 2; continue }
                     if (insn.opcode == Opcodes.ASTORE && gone(top(0))) continue
+                    if (insn.`var` == own) { if (insn.opcode != Opcodes.ALOAD) decline("continuation of an inline function"); load(OBJECT, continuation); continue }
                     mv.visitVarInsn(insn.opcode, base + insn.`var`)
                 }
                 is IincInsnNode -> mv.visitIincInsn(base + insn.`var`, insn.incr)
@@ -1940,6 +2099,15 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 }
                 is MethodInsnNode -> {
                     if (isInlineMarker(insn)) {
+                        if (suspends) when (insn.name) {
+                            "mark" -> when (node.instructions[i - 1].constant) {
+                                0, 1, 11, 12 -> { mv.visitMethodInsn(insn.opcode, insn.owner, insn.name, insn.desc, insn.itf); continue }
+                                3 -> { op(Opcodes.POP); load(OBJECT, continuation); skip = 1; continue }
+                                else -> decline("mark in an inline suspend function")
+                            }
+                            // What waits on the stack would have to survive the suspension.
+                            "beforeInlineCall" -> for (k in 0 until frame.stackSize) if (!gone(frame.getStack(k))) decline("loaded stack in an inline suspend function")
+                        }
                         val args = AsmType.getArgumentTypes(insn.desc)
                         for (k in args.indices) op(Opcodes.POP)
                         continue
@@ -1960,12 +2128,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                         val callee = top(arity)
                         if (gone(callee)) {
                             for (k in 0 until frame.stackSize - arity - 1) if (!gone(frame.getStack(k))) held.add(Held(stackDesc(frame.getStack(k).type)))
-                            invokeExpanded(lambdas.getValue((callee as ParamValue).slot), arity)
+                            val lambda = lambdas.getValue((callee as ParamValue).slot)
+                            if (lambda.lambda.frame.suspends) { op(Opcodes.POP); invokeExpanded(lambda, arity - 1) } else invokeExpanded(lambda, arity)
                             while (held.size > outer) held.removeLast()
                             continue
                         }
                     }
-                    mv.visitMethodInsn(insn.opcode, insn.owner, insn.name, insn.desc, insn.itf)
+                    mv.visitMethodInsn(insn.opcode, copies[insn.owner] ?: insn.owner, insn.name, insn.desc, insn.itf)
                 }
                 is TypeInsnNode -> {
                     if (insn.opcode == Opcodes.CHECKCAST && gone(top(0))) continue
@@ -1973,7 +2142,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                     if (t != null && insn.opcode != Opcodes.NEW) {
                         pending = null
                         reifiedOperation(kind, t, insn.opcode)
-                    } else mv.visitTypeInsn(insn.opcode, insn.desc)
+                    } else mv.visitTypeInsn(insn.opcode, copies[insn.desc] ?: insn.desc)
                 }
                 is LdcInsnNode -> {
                     val t = pending
@@ -1984,7 +2153,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                     } else mv.visitLdcInsn(insn.cst)
                 }
                 is JumpInsnNode -> mv.visitJumpInsn(insn.opcode, label(insn.label))
-                is FieldInsnNode -> mv.visitFieldInsn(insn.opcode, insn.owner, insn.name, insn.desc)
+                is FieldInsnNode -> mv.visitFieldInsn(insn.opcode, copies[insn.owner] ?: insn.owner, insn.name, copies[insn.desc.removeSurrounding("L", ";")]?.let { "L$it;" } ?: insn.desc)
                 is IntInsnNode -> mv.visitIntInsn(insn.opcode, insn.operand)
                 is InvokeDynamicInsnNode -> mv.visitInvokeDynamicInsn(insn.name, insn.desc, insn.bsm, *insn.bsmArgs)
                 is TableSwitchInsnNode -> mv.visitTableSwitchInsn(insn.min, insn.max, label(insn.dflt), *insn.labels.map { label(it) }.toTypedArray())

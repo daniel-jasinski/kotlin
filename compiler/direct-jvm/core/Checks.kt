@@ -9,9 +9,9 @@ class Checks(private val module: Module) {
 
     // ---- modifiers ----
 
-    private val functionModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_OPERATOR, KW_INFIX, KW_INLINE, KW_TAILREC)
+    private val functionModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_OPERATOR, KW_INFIX, KW_INLINE, KW_TAILREC, KW_SUSPEND)
     private val propertyModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_CONST, KW_LATEINIT)
-    private val classModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_SEALED, KW_DATA, KW_INNER, KW_ENUM, KW_FUN, KW_COMPANION, KW_VALUE, KW_ANNOTATION)
+    private val classModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_SEALED, KW_DATA, KW_INNER, KW_ENUM, KW_FUN, KW_COMPANION, KW_VALUE, KW_INLINE, KW_ANNOTATION)
     private val visibilities = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC)
     private val inheritance = setOf(KW_FINAL, KW_OPEN, KW_ABSTRACT, KW_SEALED)
 
@@ -99,7 +99,8 @@ class Checks(private val module: Module) {
 
     private fun valueClass(c: SourceClass, m: Set<Int>) {
         val ast = c.file.ast
-        if (("JvmInline" in module.annotations(ast, c.node)) != c.value) decline("value class without JvmInline")
+        // `inline class` is the old way to write a value class. It has no annotation.
+        if (("JvmInline" in module.annotations(ast, c.node)) != (c.value && !c.isInlineClass)) decline("value class without JvmInline")
         if (!c.value) return
         if (c.kind != ClassKind.CLASS || c.inner || c.isLocal || c.modality != Modality.FINAL || KW_DATA in m) decline("value class modifiers")
         if (c.supertypes.any { !it.symbol.isInterface && it.symbol !== Builtins.any.symbol } || c.superEntries.any { ast.kind(it) == DELEGATED_SUPER_TYPE_ENTRY }) decline("supertype of a value class")
@@ -110,6 +111,9 @@ class Checks(private val module: Module) {
         if (held.classType?.symbol.let { it === Builtins.unit.symbol || it === Builtins.nothing.symbol }) decline("field of a value class")
         for (t in c.params) if (t.bounds.any { b -> b.classType?.symbol?.value == true }) decline("type parameter bounded by a value class")
         if (c.nestedList.any { it.inner }) decline("inner class of a value class")
+    }
+
+    private fun valueMembers(c: SourceClass) {
         for (q in c.allDeclaredProperties) if (q.param == null && (q.hasField || q.delegated || q.isLateinit)) decline("field of a value class")
         for (name in listOf("box", "unbox", "equals", "hashCode")) {
             if (c.allDeclaredFunctions.any { it.name == name && it.node >= 0 }) decline("reserved member of a value class")
@@ -209,6 +213,7 @@ class Checks(private val module: Module) {
 
     fun members(c: SourceClass) {
         val ast = c.file.ast
+        if (c.value) valueMembers(c)
         val inherited = LinkedHashSet<String>()
         for (t in c.supertypes) names(t.symbol, inherited)
         for (f in c.allDeclaredFunctions) functionOverrides(c, f)
@@ -431,7 +436,7 @@ class Checks(private val module: Module) {
         if (above.size > 1 || above.isNotEmpty() && c.supertypes.size == 1) defaults(c, f, Subst.NONE)
         for (m in above) {
             val g = m.symbol as FunctionSymbol
-            if (g.isSuspend) decline("suspend override")
+            if (g.isSuspend != f.isSuspend) decline("override of a suspend function")
             if (g.hidden) decline("hidden member override")
             for (i in f.params.indices) {
                 if ((f.params[i].vararg == null) != (g.params[i].vararg == null)) decline("vararg override")
@@ -530,7 +535,9 @@ class Checks(private val module: Module) {
         if (KW_OPERATOR in m) operator(f, c)
         if (KW_INFIX in m && !(f.params.size == 1 && (c != null || f.receiver != null) && f.params[0].vararg == null && !f.params[0].default)) decline("infix modifier")
         if (KW_TAILREC in m && (f.isInline || !f.closed && f.visibility != Visibility.PRIVATE)) decline("open tailrec function")
+        if (f.isSuspend) suspend(f)
         if (f.isInline) {
+            if (!f.isSuspend && f.params.any { !it.noinline && !it.crossinline && it.type.classType?.symbol?.isSuspendFunction == true }) decline("inline suspend parameter")
             if (c != null && !f.closed) decline("open inline function")
             if (ast.children(ast.child(f.node, VALUE_PARAMETER_LIST), VALUE_PARAMETER).any { ast.has(it, EQ) } && f.params.any { it.default && it.type.classType?.symbol is FunctionClass }) decline("inline default lambda")
         }
@@ -563,9 +570,16 @@ class Checks(private val module: Module) {
         if (c != null && f.receiver == null && f.typeParams.isEmpty() && hiddenAnyMember(f, c)) decline("member hides one of Any")
     }
 
+    private fun suspend(f: FunctionSymbol) {
+        if (f.owner == null && f.name == "main") decline("suspend main")
+        if (f.owner?.value == true) decline("suspend function of a value class")
+        if (f.notes.any { it.id == "kotlin/test/Test" }) decline("suspend test")
+    }
+
     /** A local function has no place among the declarations that the other checks go through. */
     fun local(f: FunctionSymbol) {
-        modifiers(f.file!!.ast, f.node, setOf(KW_OPERATOR, KW_INFIX, KW_TAILREC))
+        modifiers(f.file!!.ast, f.node, setOf(KW_OPERATOR, KW_INFIX, KW_TAILREC, KW_SUSPEND))
+        if (f.isSuspend) suspend(f)
         if (f.typeParams.any { it.reified || it.variance != Variance.INV }) decline("type parameter of a local function")
         f.typeParams.forEach { p -> checkBounds(p); p.bounds.forEach { bounds(it) } }
         f.receiver?.let { bounds(it) }
@@ -589,7 +603,6 @@ class Checks(private val module: Module) {
             if (s.isInline && KW_PRIVATE !in m) decline("open inline function")
         }
         if (KW_OPEN in m && KW_OVERRIDE in m && c.modality == Modality.FINAL && c.kind == ClassKind.OBJECT) decline("open member of an object")
-        if (KW_PROTECTED in m && c.isObject && !c.companionObject && false) decline("protected member of an object")
     }
 
     private val operators = mapOf(
@@ -600,6 +613,7 @@ class Checks(private val module: Module) {
 
     private fun operator(f: FunctionSymbol, c: SourceClass?) {
         if (c == null && f.receiver == null) decline("operator without a receiver")
+        if (f.isSuspend && (f.name == "getValue" || f.name == "setValue" || f.name == "provideDelegate")) decline("suspend operator")
         val n = f.params.size
         val fine = when (f.name) {
             "invoke" -> true

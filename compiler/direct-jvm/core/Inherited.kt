@@ -28,6 +28,7 @@ private fun copyInto(c: SourceClass, s: CallableSymbol, view: ClassType): Callab
             f.result = subst(s.result)
             f.isOperator = s.isOperator
             f.isInfix = s.isInfix
+            f.isSuspend = s.isSuspend
             f.jvmName = s.jvmName
             f.explicitName = s.explicitName
         }

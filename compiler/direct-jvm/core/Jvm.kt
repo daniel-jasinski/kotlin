@@ -150,6 +150,9 @@ internal object SpecialNames {
     fun nameOf(f: FunctionSymbol): String = if (f.origin == Origin.BUILTIN) builtinName(f) ?: f.jvmName else f.jvmName
 }
 
+/** Where the declared parameters start among the [count] that a descriptor has. The continuation is behind them. */
+internal fun FunctionSymbol.firstParam(count: Int): Int = count - params.size - if (isSuspend) 1 else 0
+
 internal fun FunctionSymbol.resultDesc(): String = desc().substringAfter(')')
 
 /** The JVM name, which an override takes from what it overrides. */
@@ -158,7 +161,7 @@ internal fun FunctionSymbol.binaryName(): String {
     mangled?.let { return it }
     val c = owner
     if (isConstructor) return if (c!!.value) "constructor-impl" else jvmName
-    val hash = hash(listOfNotNull(receiver) + params.map { it.type }, result.takeIf { c != null })
+    val hash = hash(listOfNotNull(receiver) + params.map { it.type }, result.takeIf { c != null }, isSuspend)
     val name = if (hash == null && !onValue || explicitName) jvmName else mangle(jvmName, name, hash)
     return name.also { mangled = it }
 }
@@ -192,13 +195,14 @@ internal fun accessor(p: PropertySymbol, base: String, setter: Boolean): Accesso
  * when the signature has none that count: a parameter of any value class but
  * `Result`, or the [result] of a member.
  */
-internal fun hash(params: List<Type>, result: Type?): String? {
+internal fun hash(params: List<Type>, result: Type?, suspends: Boolean = false): String? {
     fun valueOf(t: Type): ClassType? = settled(t).classType?.takeIf { it.symbol.value }
     val back = result?.let(::valueOf)
     if (back == null && params.none { p -> valueOf(p)?.let { it.symbol.id != "kotlin/Result" } == true }) return null
     val text = StringBuilder()
     fun add(t: ClassType?) { if (t == null) text.append('_') else text.append('L').append(t.symbol.id.removePrefix("/").replace('/', '.')).append(if (t.nullable) "?" else "").append(';') }
     for (p in params) add(valueOf(p))
+    if (suspends) add(null)
     if (back != null) { text.append(':'); add(back) }
     val digest = java.security.MessageDigest.getInstance("MD5").digest(text.toString().toByteArray()).copyOfRange(0, 5)
     return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
@@ -226,7 +230,7 @@ internal fun FunctionSymbol.desc(): String {
     jvmDesc?.let { d ->
         if (origin != Origin.KOTLIN) return d
         val self = if (onValue) listOf(owner!!.self) else emptyList()
-        return marked(d, self + listOfNotNull(receiver) + params.map { it.type }, result.takeIf { !isConstructor || owner!!.value }).also { typedDesc = it }
+        return marked(d, self + listOfNotNull(receiver) + params.map { it.type }, result.takeIf { (!isConstructor || owner!!.value) && !isSuspend }).also { typedDesc = it }
     }
     val text = StringBuilder("(")
     val o = owner
@@ -239,12 +243,32 @@ internal fun FunctionSymbol.desc(): String {
     // Java would take `remove(int)` for the removal by index.
     if (isOverride && name == "remove" && params.size == 1 && raw(descOf(params[0].type)) == "I" && o!!.ancestry.keys.any { it.id == "kotlin/collections/MutableCollection" }) text.append(referenceDesc(params[0].type))
     else for (p in params) text.append(descOf(p.type))
+    if (isSuspend) text.append(if (origin == Origin.BUILTIN) OBJECT else CONTINUATION)
     text.append(')')
-    if (isConstructor) text.append(if (o!!.value) selfDesc(o) else NONE) else {
+    if (isSuspend) text.append(OBJECT)
+    else if (isConstructor) text.append(if (o!!.value) selfDesc(o) else NONE) else {
         val r = returnDesc(result)
         text.append(if (isPrimitive(r) && boxedResult(this)) "L${boxOf(r)};" else r)
     }
     return text.toString().also { typedDesc = it }
+}
+
+/**
+ * How a suspend function hands over a value class without its box, or null if
+ * it boxes it as other generic code. The box is needed around a primitive, and
+ * when the function overrides one that knows nothing of the class.
+ */
+internal fun FunctionSymbol.unboxedResult(): String? {
+    if (!isSuspend || owner is FunctionClass) return null
+    val d = descOf(settled(result))
+    return d.takeIf { isMarked(d) && !isPrimitive(raw(d)) && !overridesOther(this, markOf(d)) }
+}
+
+private fun overridesOther(f: FunctionSymbol, mark: String): Boolean = f.isOverride && f.owner!!.supertypes.any { t ->
+    t.symbol.allFunctions(f.name).any { m ->
+        val g = m.symbol
+        overrides(f, Subst.NONE, g, substOf(substOf(t)(m.owner) as ClassType)) && (descOf(settled(g.result)).let { !isMarked(it) || markOf(it) != mark } || overridesOther(g, mark))
+    }
 }
 
 internal fun getterDesc(p: PropertySymbol): String {

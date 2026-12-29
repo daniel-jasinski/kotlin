@@ -41,6 +41,9 @@ internal class Closures(private val module: Module, private val inliner: InlineP
     private var early: SourceClass? = null
     private var changed = false
 
+    /** Whether the code at hand can suspend. */
+    private var suspension = Suspension(null)
+
     /** The classes, and the files for their facades, that pass a property to a delegate. */
     val delegated = HashSet<Any>()
 
@@ -153,8 +156,12 @@ internal class Closures(private val module: Module, private val inliner: InlineP
     /** Walks a function. The defaults of a constructor of [constructs] run before the instance is there. */
     private fun frame(f: Frame?, b: Body, constructs: SourceClass? = null) {
         if (f == null) return
+        val saved = suspension
+        suspension = Suspension(null)
         params(f, b, constructs)
+        suspension = Suspension(f.takeIf { it.suspends })
         f.body?.let { walk(it, b) }
+        suspension = saved
     }
 
     private fun function(f: FunctionSymbol, b: Body) {
@@ -210,11 +217,14 @@ internal class Closures(private val module: Module, private val inliner: InlineP
             is GetLocal -> use(e.local, b)
             is SetLocal -> {
                 walk(e.value, b)
-                if (e.declares) homes[e.local] = b else use(e.local, b)
+                if (e.declares) homes[e.local] = b else {
+                    use(e.local, b)
+                    if (point != null && !within(e.local.owner as Frame, point!!)) e.local.crossed = true
+                }
             }
             is ThisRef -> if (!e.owner.isObject) useThis(b, e.owner)
             is SuperRef -> if (!e.owner.isObject) useThis(b, e.owner)
-            is GetProp -> { e.dispatch?.let { walk(it, b) }; e.receiver?.let { walk(it, b) } }
+            is GetProp -> { if (e.prop.isCoroutineContext) suspension.check(emptyList()); e.dispatch?.let { walk(it, b) }; e.receiver?.let { walk(it, b) } }
             is SetProp -> { e.dispatch?.let { walk(it, b) }; e.receiver?.let { walk(it, b) }; walk(e.value, b) }
             is GetField -> e.dispatch?.let { walk(it, b) }
             is SetField -> { e.dispatch?.let { walk(it, b) }; walk(e.value, b) }
@@ -222,7 +232,7 @@ internal class Closures(private val module: Module, private val inliner: InlineP
             is New -> {
                 e.outer?.let { walk(it, b) }
                 val init = e.args.getOrNull(1)?.real
-                if (init is LambdaExpr && isArray(e.ctor.owner!!)) { walk(e.args[0]!!, b); frame(init.frame, b); return }
+                if (init is LambdaExpr && isArray(e.ctor.owner!!)) { walk(e.args[0]!!, b); inPlace(init.frame, b); return }
                 walk(e.args, b)
                 (e.ctor.owner as? SourceClass)?.let { c ->
                     if (c.home != null && !(c.inner && c.outer != null)) {
@@ -275,8 +285,31 @@ internal class Closures(private val module: Module, private val inliner: InlineP
         frame(e.frame, own)
     }
 
+    /**
+     * The lambda around this code that runs as part of a suspension point. The
+     * coroutine saved its variables before the point, so one that this code
+     * assigns has to be shared.
+     */
+    private var point: Frame? = null
+
+    private fun within(f: Frame, outer: Frame): Boolean = generateSequence(f) { it.parent }.any { it === outer }
+
+    /** Walks a lambda whose code replaces its call. It suspends where the code around it can, unless something may keep it for later. */
+    private fun inPlace(f: Frame, b: Body, kept: Boolean = false, point: Boolean = false) {
+        if (f.suspends || kept) {
+            val saved = this.point
+            if (point) this.point = f
+            frame(f, b)
+            this.point = saved
+            return
+        }
+        params(f, b, null)
+        f.body?.let { walk(it, b) }
+    }
+
     private fun call(e: Call, b: Body) {
         val plan = inliner.plan(e)
+        if (e.fn.isSuspend) suspension.call(e)
         // A call of an inlined parameter is no use of its value.
         val callee = e.dispatch
         if (callee is GetLocal && callee.local.inlineable && e.fn.owner is FunctionClass && homes[callee.local] === b) Unit
@@ -285,7 +318,7 @@ internal class Closures(private val module: Module, private val inliner: InlineP
         for ((i, a) in e.args.withIndex()) {
             val x = a?.real ?: continue
             if (plan?.inlined?.get(i) == true) {
-                if (x is LambdaExpr) { frame(x.frame, b); continue }
+                if (x is LambdaExpr) { inPlace(x.frame, b, e.fn.params[i].crossinline, e.fn.isIntercepted || e.fn.isSuspend && e.fn.params[i].crossinline); continue }
                 if (x is GetLocal && homes[x.local] === b) continue
             }
             walk(x, b)

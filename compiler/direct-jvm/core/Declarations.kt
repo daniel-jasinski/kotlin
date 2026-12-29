@@ -75,6 +75,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
 
     private fun body(f: FunctionSymbol): Type {
         val frame = Frame(null, f.owner, f.name)
+        frame.suspends = f.isSuspend
         frame.symbol = f
         frame.label = f.name
         frame.isStatic = f.owner == null

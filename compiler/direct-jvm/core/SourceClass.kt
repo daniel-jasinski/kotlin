@@ -32,6 +32,7 @@ class SourceClass(
     override val inner: Boolean = has(KW_INNER)
     override val data: Boolean = has(KW_DATA)
     override val value: Boolean = has(KW_VALUE) || has(KW_INLINE)
+    val isInlineClass: Boolean = has(KW_INLINE)
     override val companionObject: Boolean = has(KW_COMPANION)
     val isLocal: Boolean get() = home != null || kind == ClassKind.ENUM_ENTRY || (outer as SourceClass?)?.isLocal == true
     /** No other code can name the class. An enum entry shows only through its enum. */
@@ -42,7 +43,7 @@ class SourceClass(
     init {
         ast.each(modifiers) {
             when (ast.kind(it)) {
-                KW_INLINE -> decline("inline class")
+                KW_INLINE -> if (has(KW_VALUE)) decline("inline value class")
                 KW_EXPECT, KW_ACTUAL -> decline("expect or actual")
                 KW_EXTERNAL -> decline("external")
                 ANNOTATION_ENTRY -> Unit
@@ -73,6 +74,7 @@ class SourceClass(
     var localName: String? = null
 
     var notes: List<Note> = emptyList()
+    override val restrictsSuspension: Boolean get() = notes.any { it.id == "kotlin/coroutines/RestrictsSuspension" }
 
     /** What an annotation class tells Java about itself. */
     var javaNotes: List<Note> = emptyList()

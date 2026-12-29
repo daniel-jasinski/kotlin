@@ -136,6 +136,9 @@ class Frame(val parent: Frame?, val owner: ClassSymbol?, val name: String) {
     var isStatic = false
     var isLocalFunction = false
     var isAnonymousFunction = false
+
+    /** The code runs in a coroutine: it is that of a suspend function or lambda. */
+    var suspends = false
     val boundary: Boolean get() = !isLambda && !isLocalFunction
 
     /** The lambda is an argument of an inline function, so it can return from the functions around it. */

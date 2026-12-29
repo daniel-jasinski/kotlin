@@ -35,6 +35,9 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
     open val sealedInheritors: List<ClassSymbol>? get() = null
     open val entries: List<PropertySymbol> get() = emptyList()
 
+    /** Whether the class has `@RestrictsSuspension`. */
+    open val restrictsSuspension: Boolean get() = false
+
     /** Static Java members, in a separate scope because a subclass sees them without an instance. */
     open fun staticFunctions(name: String): List<FunctionSymbol> = emptyList()
     open fun staticProperties(name: String): List<PropertySymbol> = emptyList()
@@ -212,6 +215,9 @@ sealed class CallableSymbol(val name: String) {
     var isInline = false
     var hidden = false
     var lowPriority = false
+
+    /** Set for an extension that wins over a member. */
+    var hidesMembers = false
     var optIn: List<String> = emptyList()
 
     /** The class file with the bytecode of an inline member, when it is not [jvmOwner]. */

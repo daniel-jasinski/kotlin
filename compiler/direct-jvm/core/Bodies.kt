@@ -79,8 +79,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             e.actual = if (ast.kind(e.node) == CALLABLE_REFERENCE_EXPRESSION) reference(e.node, expected) ?: decline("callable reference") else {
                 val target = expected?.let { functionType(infer.zonk(it), null) }
                 if (target != null && target === expected.classType && target.symbol is FunctionClass)
-                    lambda(e.node, target.args.dropLast(1).map { if (it.variance == Variance.STAR) decline("star function") else it.type }, target.ext, target.args.last().type, false, false)
-                else lambda(e.node, null, false, null, false, false)
+                    lambda(e.node, target.args.dropLast(1).map { if (it.variance == Variance.STAR) decline("star function") else it.type }, target.ext, target.args.last().type, false, false, target.symbol.isSuspendFunction)
+                else lambda(e.node, null, false, null, false, false, false)
             }
             complete(vars, lambdas)
             return settle(e.actual!!)
@@ -178,7 +178,15 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             ANNOTATED_EXPRESSION, LABELED_EXPRESSION -> {
                 var inner = n
                 while (ast.kind(inner) == ANNOTATED_EXPRESSION || ast.kind(inner) == LABELED_EXPRESSION) inner = ast.last(inner)
-                if (ast.kind(inner).let { it == IF || it == WHEN || it == TRY }) resolve(n, Builtins.unit, false, statement = true) else full(n, null)
+                when {
+                    ast.kind(inner).let { it == IF || it == WHEN || it == TRY } -> resolve(n, Builtins.unit, false, statement = true)
+                    ast.kind(inner) != BINARY_EXPRESSION || isExpression(inner) -> full(n, null)
+                    else -> {
+                        var around = n
+                        while (around != inner) { if (ast.kind(around) == ANNOTATED_EXPRESSION) module.bodies.checkExpression(file, around, scope); around = ast.last(around) }
+                        statement(inner)
+                    }
+                }
             }
             TYPEALIAS -> decline("local alias")
             else -> full(n, null)
@@ -231,7 +239,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         PROPERTY, DESTRUCTURING_DECLARATION, CLASS, OBJECT_DECLARATION, FOR, WHILE, DO_WHILE, TYPEALIAS -> false
         FUNCTION -> false
         BINARY_EXPRESSION -> ast.kind(ast.first(ast.child(n, OPERATION_REFERENCE))) !in assignments
-        LABELED_EXPRESSION -> isExpression(ast.last(n))
+        LABELED_EXPRESSION, ANNOTATED_EXPRESSION -> isExpression(ast.last(n))
         else -> true
     }
 
@@ -422,6 +430,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val inner = Frame(frame, frame.owner, f.name)
         inner.symbol = f
         inner.isLocalFunction = true
+        inner.suspends = f.isSuspend
         inner.label = f.name
         f.frame = inner
         val list = locals().functions.getOrPut(f.name) { ArrayList(1) }
@@ -744,7 +753,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun assignment(n: Int, op: Int): Expr {
         var target = ast.first(n)
-        while (ast.kind(target) == PARENTHESIZED) target = ast.last(target)
+        while (true) {
+            when (ast.kind(target)) {
+                PARENTHESIZED, LABELED_EXPRESSION -> Unit
+                ANNOTATED_EXPRESSION -> module.bodies.checkExpression(file, target, scope)
+                else -> break
+            }
+            target = ast.last(target)
+        }
         val right = ast.last(n)
         if (op == EQ) return assign(target, right)
         return compound(target, binaryNames.getValue(op), right)
@@ -1805,6 +1821,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         flow = before
         val applied = choose(levels, args, types, expected) ?: decline("unresolved call: ${calleeText(n)}")
         flow = after
+        if (calleeText(n) == "suspend" || applied.candidate.fn.name == "suspend") suspendModifier(applied.candidate.fn, n, types)
         return finish(applied, args, expected, dependent, vars, lambdas, types)
     }
 
@@ -1824,7 +1841,6 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         onlyInput(fn, a)
         reified(fn, a, types)
         fn.owner?.let { if (fn.isConstructor && it.modality != Modality.FINAL && it.modality != Modality.OPEN && !a.candidate.viaSuper) decline("instance of an abstract class") }
-        if (fn.isSuspend) decline("suspend")
         open.addAll(a.vars)
         val extra = if (a.candidate.invoke && a.candidate.receiver != null && fn.receiver == null) 1 else 0
         val values = arrayOfNulls<Expr>(fn.params.size)
@@ -1887,6 +1903,13 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         foldLiterals(e)?.let { return it }
         applyContract(fn, e, args, a)
         return e
+    }
+
+    /** `suspend { }` is a call that has to look like a modifier. */
+    private fun suspendModifier(fn: FunctionSymbol, n: Int, types: List<Type>?) {
+        val plain = types == null && ast.kind(n) == CALL_EXPRESSION && !ast.has(n, VALUE_ARGUMENT_LIST) && ast.has(n, LAMBDA_ARGUMENT) && ast.name(ast.first(n)) == "suspend" &&
+            ast.parent(n).let { p -> ast.kind(p) != DOT_QUALIFIED_EXPRESSION && ast.kind(p) != SAFE_ACCESS_EXPRESSION || ast.first(p) == n }
+        if (!plain || fn.name != "suspend" || fn.pack != "kotlin" || fn.origin != Origin.KOTLIN) decline("suspend as a function name")
     }
 
     private fun inlineUpTo(owner: Frame): Boolean {
@@ -2236,12 +2259,13 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     // ---- lambdas and references ----
 
-    override fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, result: Type?, inlined: Boolean, inPlace: Boolean): LambdaExpr {
+    override fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, result: Type?, inlined: Boolean, inPlace: Boolean, suspends: Boolean): LambdaExpr {
         if (ast.kind(n) == FUNCTION) decline("anonymous function argument")
         val literal = ast.child(n, FUNCTION_LITERAL)
         val f = Frame(frame, frame.owner, frame.name)
         f.isLambda = true
         f.inlined = inlined
+        f.suspends = suspends
         f.exactlyOnce = postponedOnce(n)
         val outer = ast.parent(n)
         f.label = if (ast.kind(outer) == LABELED_EXPRESSION) label(outer) else calleeName(n)
@@ -2298,7 +2322,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         f.body = if (setup.isEmpty()) body else Block(setup + body, body.type)
         flow = if (inPlace) (if (f.exactlyOnce) flow else before.withAssignments(Flow(before.facts, before.assigned, before.touched + flow.touched))).let { if (f.exactlyOnce && it.dead) Flow(before.facts, before.assigned, before.touched, before.dead, before.written + it.written) else it } else before
         val arity = types.size
-        val symbol = library.classOrNull("kotlin/Function$arity") ?: decline("large function type")
+        val symbol = library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + arity) ?: decline("large function type")
         val type = ClassType(symbol, types.map { Arg(Variance.INV, it) } + Arg(Variance.INV, f.result!!), false, f.receiver != null)
         return LambdaExpr(f, type).also { it.line = ast.line(ast.start(n)) }
     }
@@ -2561,7 +2585,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun functionReference(f: FunctionSymbol, r: Named, subst: Subst, typeArgs: List<Type>, wanted: Type?): Expr? {
-        if (f.isSuspend) decline("suspend")
+        if (f.isSuspend || wanted?.let { infer.zonk(it).classType?.symbol?.isSuspendFunction } == true) decline("reference as a suspend function")
         if (f.intrinsic != null && f.origin != Origin.SOURCE && f.owner == null) decline("reference to an intrinsic")
         if (f.isConstructor && f.owner!!.modality.let { it == Modality.ABSTRACT || it == Modality.SEALED }) decline("instance of an abstract class")
         val self = listOfNotNull(r.self)

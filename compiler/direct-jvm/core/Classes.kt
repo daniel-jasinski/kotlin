@@ -85,11 +85,14 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     }
 
     /** A class the compiler adds beside the one that needs it. */
-    fun synthetic(beside: ClassGen, from: MethodGen, base: String, superName: String, interfaces: List<String>, own: String? = null, access: Int = SYNTHETIC): ClassGen {
+    fun synthetic(beside: ClassGen, from: MethodGen, base: String, superName: String, interfaces: List<String>, own: String? = null, access: Int = SYNTHETIC): ClassGen =
+        synthetic(beside, from.travels, base, superName, interfaces, own, access)
+
+    private fun synthetic(beside: ClassGen, travels: Boolean, base: String, superName: String, interfaces: List<String>, own: String?, access: Int): ClassGen {
         val name = own?.takeIf { it !in gens } ?: "$base$${module.serial("$base$$")}"
         hierarchy.add(name, superName, interfaces, false)
-        val gen = open(name, beside.file, null, FINAL or Opcodes.ACC_SUPER or access or if (from.travels) PUBLIC else 0, superName, interfaces)
-        gen.travels = from.travels
+        val gen = open(name, beside.file, null, FINAL or Opcodes.ACC_SUPER or access or if (travels) PUBLIC else 0, superName, interfaces)
+        gen.travels = travels
         join(gen, beside.host!!)
         return gen
     }
@@ -271,7 +274,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
         }
         val parent = if (sam != null) "java/lang/Object" else "kotlin/jvm/internal/" + if (e.adapted) "AdaptedFunctionReference" else "FunctionReferenceImpl"
         if (from.env.types !== Subst.NONE) decline("reference in an inline function with reified parameters")
-        val gen = synthetic(beside, from, beside.name + "$" + sanitize(from.name.trim('<', '>')), parent, listOf(iface), e.name)
+        val gen = synthetic(beside, from, beside.name + "$" + sanitize(from.plainName), parent, listOf(iface), e.name)
         val holder = (e.holder ?: f.owner)?.let { holderName(it) } ?: f.jvmOwner
         gen.referenceConstructor(parent, e.bound != null, if (sam == null) arity else -1, holder, if (f.isConstructor) "<init>" else f.name, f.binaryName() + raw(f.desc()), e.flags + if (f.owner == null) 1 else 0)
         gen.method(PUBLIC or FINAL, method, erased, null) { g ->
@@ -293,13 +296,58 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     fun lambdaClass(beside: ClassGen, from: MethodGen, iface: String, method: String, erased: String, spec: String, e: LambdaExpr, b: Body, outer: ClassSymbol?): String {
         val plain = e.sam != null
         val parent = if (plain) "java/lang/Object" else "kotlin/jvm/internal/Lambda"
-        val base = if (beside.symbol == null && !beside.isFacade) beside.name else beside.name + "$" + sanitize(from.name.trim('<', '>'))
+        val base = if (beside.symbol == null && !beside.isFacade) beside.name else beside.name + "$" + sanitize(from.plainName)
         val gen = synthetic(beside, from, base, parent, listOf(iface), access = 0)
-        val (around, desc) = beside.around[from.name + from.desc] ?: (from.name to from.desc)
-        gen.cw.visitOuterClass(beside.name, around, raw(desc))
-        for (g in listOf(beside, gen)) g.cw.visitInnerClass(gen.name, null, null, PUBLIC or STATIC or FINAL)
+        gen.inside(beside, from.name, from.desc)
         gen.lambda(parent, method, erased, spec, e, b, outer, from.env)
         return gen.name
+    }
+
+    fun suspendLambda(beside: ClassGen, from: MethodGen, e: LambdaExpr, b: Body, outer: ClassSymbol?): String {
+        val base = if (beside.symbol == null && !beside.isFacade) beside.name else beside.name + "$" + sanitize(from.plainName)
+        val gen = synthetic(beside, from, base, suspendLambdaParent(e.frame), listOf((e.type as ClassType).symbol.jvmName), access = 0)
+        gen.inside(beside, from.name, from.desc)
+        gen.suspendLambda(e, b, outer, from.env)
+        return gen.name
+    }
+
+    /** Copies the classes that the inline function [name] of the library makes, and gives the name of each copy. */
+    fun copies(classes: Set<String>, name: String, beside: ClassGen, from: MethodGen): Map<String, String> {
+        val names = LinkedHashMap<String, String>()
+        val made = ArrayList<Pair<Copied, ClassGen>>()
+        val base = beside.name + "$" + sanitize(from.plainName) + "$\$inlined$" + sanitize(name)
+        val todo = ArrayDeque(classes)
+        while (todo.isNotEmpty()) {
+            val old = todo.removeFirst()
+            if (old in names) continue
+            val copied = module.library.copied(old) ?: decline("class of an inline function is missing")
+            val gen = synthetic(beside, from, base, copied.superName, copied.interfaces, access = PUBLIC)
+            gen.copy = true
+            names[old] = gen.name
+            made.add(copied to gen)
+            todo.addAll(copied.inner)
+        }
+        for ((copied, gen) in made) {
+            if (copied.superName in names) decline("class of an inline function has another as its parent")
+            gen.inside(beside, from.name, from.desc)
+            copied.write(gen.cw, names)
+        }
+        return names
+    }
+
+    /** The class that keeps the state of the suspend function [name] of [beside], which [resume] calls to go on. */
+    fun continuation(beside: ClassGen, name: String, desc: String, instance: String?, resume: (MethodGen) -> Unit): ClassGen {
+        val gen = synthetic(beside, beside.travels, beside.name + "$" + sanitize(name.removeSuffix("\$suspendImpl")), "kotlin/coroutines/jvm/internal/ContinuationImpl", emptyList(), null, 0)
+        gen.inside(beside, name, desc)
+        gen.continuationClass(instance, resume)
+        return gen
+    }
+
+    /** Tells Java the method that a class without a name of its own is in. */
+    private fun ClassGen.inside(beside: ClassGen, method: String, desc: String) {
+        val (around, full) = beside.around[method + desc] ?: (method to desc)
+        cw.visitOuterClass(beside.name, around, raw(full))
+        for (g in listOf(beside, this)) g.cw.visitInnerClass(name, null, null, PUBLIC or STATIC or FINAL)
     }
 
     /** A class for `C::p` or `x::p` that reads and writes without reflection. Null for the argument of a delegate. */
@@ -311,7 +359,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
         val mutable = kind.startsWith("kotlin/reflect/KMutable")
         val arity = kind.last().digitToInt()
         val parent = "kotlin/jvm/internal/" + (if (mutable) "Mutable" else "") + "PropertyReference${arity}Impl"
-        val gen = synthetic(beside, from, beside.name + "$" + sanitize(from.name.trim('<', '>')), parent, emptyList(), e.name)
+        val gen = synthetic(beside, from, beside.name + "$" + sanitize(from.plainName), parent, emptyList(), e.name)
         val holder = (e.holder ?: p.owner)?.let { holderName(it) } ?: p.jvmOwner
         gen.referenceConstructor(parent, e.bound != null, -1, holder, p.name, signature(p), if (p.owner == null) 1 else 0)
         fun self(g: MethodGen): Expr? = when {
@@ -381,9 +429,12 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
     val isFacade: Boolean get() = symbol == null && name == file.facade
     fun localDelegates(): List<PropertySymbol> = delegated.keys.filter { it.node < 0 }
 
+    /** Set for a copy of a library class, which has its own metadata. */
+    var copy = false
+
     fun finish(): ByteArray {
         for (m in members) cw.visitNestMember(m)
-        MetadataWriter(module, this).write()
+        if (!copy) MetadataWriter(module, this).write()
         cw.visitEnd()
         return cw.toByteArray()
     }
@@ -394,12 +445,14 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
     }
 
     /** Writes a method and returns its code if [inline] or the whole class can be copied into another module. */
-    fun method(access: Int, name: String, desc: String, self: ClassSymbol?, extra: Int = 0, header: Header? = null, inline: Boolean = false, code: ((MethodGen) -> Unit)?): MethodNode? {
+    fun method(access: Int, name: String, desc: String, self: ClassSymbol?, extra: Int = 0, header: Header? = null, inline: Boolean = false, split: Splitting? = null, code: ((MethodGen) -> Unit)?): MethodNode? {
         if (!signatures.add(name + raw(desc))) decline("conflicting JVM signatures")
         declared[name + raw(desc)] = access
         val flags = access or (header?.access ?: 0)
         val copy = if (code != null && (inline || travels)) MethodNode(Opcodes.API_VERSION, flags, name, raw(desc), header?.signature, null).also { copied.add(it) } else null
-        val mv: MethodVisitor = copy ?: cw.visitMethod(flags, name, raw(desc), header?.signature, null)
+        var mv: MethodVisitor = copy ?: cw.visitMethod(flags, name, raw(desc), header?.signature, null)
+        var inMonitor = false
+        if (split != null) mv = Coroutines.split(mv, flags, name, raw(desc), header?.signature, this, split) { inMonitor = true }
         header?.write(mv)
         if (code != null) {
             mv.visitCode()
@@ -411,6 +464,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             mv.visitMaxs(0, 0)
         }
         mv.visitEnd()
+        if (inMonitor) decline("suspend call in a monitor")
         return copy
     }
 
@@ -479,10 +533,28 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         travels = before
     }
 
+    /** What the class of a lambda keeps of the code around it. */
+    fun capturedFields(b: Body, outer: ClassSymbol?): List<Pair<String, String>> =
+        listOfNotNull(outer?.let { "this$0" to "L${it.jvmName};" }) + b.captures.mapIndexed { i, l -> captureName(l, i) to raw(module.travel(l)) }
+
+    /** Makes the code of a lambda in a class of its own read from its fields what is not in the lambda. */
+    fun lambdaEnv(g: MethodGen, b: Body, outer: ClassSymbol?, from: Env) {
+        var self: Self? = null
+        if (outer != null) {
+            val d = "L${outer.jvmName};"
+            val slot = g.alloc(d)
+            g.load(OBJECT, 0)
+            g.mv.visitFieldInsn(Opcodes.GETFIELD, name, "this$0", d)
+            g.store(d, slot)
+            self = Self(outer, slot)
+        }
+        g.env = Env(null, self, from.types)
+        g.env.early = b.early
+        b.captures.forEachIndexed { i, l -> g.env.slots[l] = Slot(-1, slotDesc(l.type, from.types), module.closures.isCell(l), captureName(l, i)) }
+    }
+
     fun lambda(parent: String, method: String, erased: String, spec: String, e: LambdaExpr, b: Body, outer: ClassSymbol?, from: Env) {
-        val fields = ArrayList<Pair<String, String>>()
-        if (outer != null) fields.add("this$0" to "L${outer.jvmName};")
-        b.captures.forEachIndexed { i, l -> fields.add(captureName(l, i) to raw(module.travel(l))) }
+        val fields = capturedFields(b, outer)
         for ((n, d) in fields) declareField(FINAL or SYNTHETIC, n, d, null, null).visitEnd()
         method(PUBLIC, "<init>", "(" + fields.joinToString("") { it.second } + ")V", null) { g ->
             var at = 1
@@ -497,18 +569,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         }
         val back = spec.substringAfter(')')
         method(PUBLIC or FINAL, method, spec, null) { g ->
-            var self: Self? = null
-            if (outer != null) {
-                val d = "L${outer.jvmName};"
-                val slot = g.alloc(d)
-                g.load(OBJECT, 0)
-                g.mv.visitFieldInsn(Opcodes.GETFIELD, name, "this$0", d)
-                g.store(d, slot)
-                self = Self(outer, slot)
-            }
-            g.env = Env(null, self, from.types)
-            g.env.early = b.early
-            b.captures.forEachIndexed { i, l -> g.env.slots[l] = Slot(-1, slotDesc(l.type, from.types), module.closures.isCell(l), captureName(l, i)) }
+            lambdaEnv(g, b, outer, from)
             var at = 1
             for ((l, d) in (listOfNotNull(e.frame.receiver) + e.frame.params).zip(paramDescs(spec))) { g.env.slots[l] = Slot(at, d, false); at += sizeOf(d) }
             run(g, e.frame, back)
@@ -572,14 +633,17 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
     }
 
     fun header(f: FunctionSymbol, name: String, desc: String, seen: Boolean = true): Header {
-        val params = listOfNotNull(f.receiver) + f.params.map { it.type }
+        val result = if (f.isSuspend) Builtins.anyOrNull else f.result
+        val params = listOfNotNull(f.receiver) + f.params.map { it.type } + listOfNotNull(if (f.isSuspend) continuation(f.result) else null)
         val back = desc.substringAfter(')')
         val hidden = f.isInline && f.typeParams.any { it.reified }
-        val signature = SignatureWriter().method(f.typeParams, params, f.result.takeIf { back != NONE }, isBoxed(back), seen && wildcards(f))
-        return Header(if (seen) collectionSignature(f, name, desc, signature) else signature, hints(if (hidden) Visibility.PRIVATE else f.visibility, listOf(f.result), listOf(back))[0], hints(if (hidden) Visibility.PRIVATE else f.visibility, if (f.receiver == null && asked(f, paramDescs(desc))) params.toMutableList().also { it[0] = it[0].with(true) } else params, paramDescs(desc)), f.notes, hidden = hidden, paramNotes = notes(f))
+        val signature = SignatureWriter().method(f.typeParams, params, result.takeIf { back != NONE }, isBoxed(back), seen && wildcards(f))
+        return Header(if (seen) collectionSignature(f, name, desc, signature) else signature, hints(if (hidden) Visibility.PRIVATE else f.visibility, listOf(result), listOf(back))[0], hints(if (hidden) Visibility.PRIVATE else f.visibility, if (f.receiver == null && asked(f, paramDescs(desc))) params.toMutableList().also { it[0] = it[0].with(true) } else params, paramDescs(desc)), f.notes, hidden = hidden, paramNotes = notes(f))
     }
 
-    private fun notes(f: FunctionSymbol): List<List<Note>> = if (f.params.all { it.notes.isEmpty() }) emptyList() else (if (f.receiver != null) listOf(emptyList<Note>()) else emptyList()) + f.params.map { it.notes }
+    private fun notes(f: FunctionSymbol): List<List<Note>> = if (f.params.all { it.notes.isEmpty() }) emptyList() else (if (f.receiver != null) listOf(emptyList<Note>()) else emptyList()) + f.params.map { it.notes } + if (f.isSuspend) listOf(emptyList()) else emptyList()
+
+    private fun continuation(t: Type) = ClassType(module.module.library.classOrNull("kotlin/coroutines/Continuation")!!, listOf(Arg(Variance.INV, t)), false)
 
     /** Java declares these with wildcards that Kotlin would leave out. */
     private fun wildcards(f: FunctionSymbol): Boolean = f.isOverride && (f.name == "addAll" || f.name == "putAll") && f.owner!!.ancestry.keys.any {
@@ -626,7 +690,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
     }
 
     fun checks(g: MethodGen, f: FunctionSymbol, first: Int, descs: List<String>) {
-        if (f.visibility == Visibility.PRIVATE || f.visibility == Visibility.LOCAL) return
+        if (f.visibility == Visibility.PRIVATE || f.visibility == Visibility.LOCAL || f.isSuspend) return
         var at = first
         for ((i, t) in (listOfNotNull(f.receiver) + f.params.map { it.type }).withIndex()) {
             if (refusesNull(descs[i], t)) check(g, at, if (i == 0 && f.receiver != null) "<this>" else f.params[i - if (f.receiver != null) 1 else 0].name)
@@ -644,7 +708,8 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
     }
 
     /** Runs a body to its end. Falling off it returns from a function that returns Unit. */
-    private fun run(g: MethodGen, frame: Frame, result: String) {
+    fun run(g: MethodGen, frame: Frame, result: String) {
+        g.result = result
         if (frame.symbol?.isTailrec == true) g.repeatable(frame)
         g.gen(frame.body!!, NONE)
         if (!frame.body!!.type.isClass("kotlin/Nothing") || frame.result?.let { isUnit(settled(it)) } != false) { g.coerce(NONE, result); g.ret(result) }
@@ -666,6 +731,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         val header = if (self != null) header(f, name, own, seen = false).onValue(f.owner as SourceClass, own) else header(f, name, own)
         var copy: MethodNode? = null
         if (f.modality == Modality.ABSTRACT) method(a or Opcodes.ACC_ABSTRACT, name, desc, null, header = header, code = null)
+        else if (f.isSuspend) copy = suspendFunction(f, a, name, desc, header)
         else copy = method(a, name, desc, f.owner.takeIf { self != null }, header = header, inline = f.isInline && f.visibility != Visibility.PRIVATE) { g ->
             val descs = paramDescs(boxDesc(f, desc))
             bind(g, frame, first, descs)
@@ -675,6 +741,72 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         }
         if (self != null && f.isOverride) onBox(f, a, boxName(f), name, desc, header(f, boxName(f), own))
         if (f.params.any { it.default }) defaults(f, frame, name, desc, copy.takeIf { f.isInline })
+    }
+
+    /**
+     * Going on after a suspension calls the function again. The call must reach
+     * this very body, so one that can be overridden has it in a static method.
+     * Another module that inlines the function needs its code before the split,
+     * which is the result.
+     */
+    private fun suspendFunction(f: FunctionSymbol, access: Int, name: String, desc: String, header: Header): MethodNode? {
+        val frame = f.frame!!
+        val captures = travels && symbol is SourceClass && module.closures.of(symbol)?.captures.orEmpty().any { it.inlineable }
+        val inline = f.isInline && f.visibility != Visibility.PRIVATE
+        val open = f.owner != null && f.visibility != Visibility.PRIVATE && f.modality != Modality.FINAL && f.owner!!.modality != Modality.FINAL
+        val instance = f.owner?.jvmName
+        val body = if (open) "$name\$suspendImpl" else name
+        val full = if (open) "(L$instance;" + desc.substring(1) else desc
+        val splitting = splitting(f, body, full, instance, open || instance == null)
+        around[name + FOR_INLINE + desc] = name to desc
+        fun whole(access: Int, name: String) = method(access, name, desc, null, header = header, inline = inline || captures) { g ->
+            val first = if (f.owner == null) 0 else 1
+            val descs = paramDescs(desc)
+            bind(g, frame, first, descs)
+            g.continuation = first + descs.sumOf { sizeOf(it) } - 1
+            if (captures) g.nameState(splitting.state().name, instance!!)
+            run(g, frame, f.unboxedResult() ?: OBJECT)
+        }
+        // Nothing can call a function with reified parameters, so it has no state either.
+        if (f.isInline && f.typeParams.any { it.reified }) return whole(access, name)
+        fun write(access: Int, header: Header?) = method(access, body, full, f.owner.takeIf { open }, header = header, split = splitting) { g ->
+            if (open) captureFields(g.env)
+            val first = if (instance == null) 0 else 1
+            val descs = paramDescs(desc)
+            bind(g, frame, first, descs)
+            g.continuation = first + descs.sumOf { sizeOf(it) } - 1
+            run(g, frame, f.unboxedResult() ?: OBJECT)
+        }
+        if (!open) {
+            // This comes first, because it decides that the classes in the body have to be fit for another module.
+            val copy = if (captures) whole(access, name + FOR_INLINE) else if (inline) whole(Opcodes.ACC_PRIVATE or FINAL or (access and STATIC), name + FOR_INLINE) else null
+            write(access, header)
+            return copy
+        }
+        if (captures) decline("inline parameter in an open suspend function")
+        method(access, name, desc, null, header = header) { g ->
+            g.load(OBJECT, 0)
+            var at = 1
+            for (d in paramDescs(desc)) { g.load(d, at); at += sizeOf(d) }
+            g.static(this.name, body, full, isInterface)
+            g.ret(OBJECT)
+        }
+        write((if (isInterface) PUBLIC else 0) or STATIC or SYNTHETIC, null)
+        return null
+    }
+
+    /** [static] functions take the instance, if there is one, as their first parameter. */
+    private fun splitting(f: FunctionSymbol, name: String, desc: String, instance: String?, static: Boolean): Splitting {
+        val ast = f.file!!.ast
+        return Splitting(ast.line(ast.start(f.node)), true, instance != null) {
+            module.continuation(this, name, desc, instance) { g ->
+                if (instance != null) { g.load(OBJECT, 0); g.mv.visitFieldInsn(Opcodes.GETFIELD, g.cls.name, "this$0", "L$instance;") }
+                for (d in paramDescs(desc).drop(if (instance != null && static) 1 else 0).dropLast(1)) g.default(raw(d))
+                g.load(OBJECT, 0)
+                if (static) g.static(this.name, name, desc, isInterface) else if (isInterface) g.iface(this.name, name, desc) else g.virtual(this.name, name, desc)
+                f.unboxedResult()?.let { g.boxFinished(it) }
+            }
+        }
     }
 
     /** An override in a value class needs a method on the box too, for calls that see only the supertype. */
@@ -697,8 +829,9 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         method(access or STATIC or SYNTHETIC or if (isInterface && access == 0) PUBLIC else 0, "$name\$default", full, f.owner, inline = copy != null) { g ->
             val first = if (f.owner == null) 0 else if (f.onValue) sizeOf(selfDesc(f.owner!!)) else 1
             val own = paramDescs(boxDesc(f, desc))
-            val descs = carried(own, own.size - f.params.size, f)
+            val descs = carried(own, f.firstParam(own.size), f)
             bind(g, frame, first, descs)
+            if (f.isSuspend) g.continuation = first + descs.sumOf { sizeOf(it) } - 1
             fill(g, f, frame, first, descs)
             if (copy != null) return@method splice(g, copy, first, descs, own)
             if (first > 0) g.load(if (f.onValue) selfDesc(f.owner!!) else OBJECT, 0)
@@ -736,7 +869,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
     }
 
     private fun fill(g: MethodGen, f: FunctionSymbol, frame: Frame, first: Int, descs: List<String>) {
-        val shift = descs.size - f.params.size
+        val shift = f.firstParam(descs.size)
         val masks = first + descs.sumOf { sizeOf(it) }
         for ((i, p) in f.params.withIndex()) {
             if (!p.default) continue
@@ -880,7 +1013,7 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         if (from.env.types !== Subst.NONE) decline("local function in an inline function with reified parameters")
         val b = module.closures.of(f)
         val full = module.localDesc(f)
-        val own = sanitize(from.name.trim('<', '>')) + "$" + f.name + if (serial == 0) "" else "$${serial}"
+        val own = sanitize(from.plainName) + "$" + f.name + if (serial == 0) "" else "$${serial}"
         serial++
         locals[f] = own
         around[own + full] = own to f.desc()
@@ -894,13 +1027,15 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
             bind(g, frame, at, paramDescs(f.desc()))
             return at
         }
-        method(Opcodes.ACC_PRIVATE or STATIC or FINAL, own, full, null) { g ->
+        val split = if (f.isSuspend) splitting(f, own, full, null, true) else null
+        method(Opcodes.ACC_PRIVATE or STATIC or FINAL, own, full, null, split = split) { g ->
             start(g)
-            run(g, frame, full.substringAfter(')'))
+            if (split != null) g.continuation = paramDescs(full).sumOf { sizeOf(it) } - 1
+            run(g, frame, f.unboxedResult() ?: full.substringAfter(')'))
         }
         if (f.params.any { it.default }) {
             val descs = paramDescs(full)
-            val wide = carried(descs, descs.size - f.params.size, f)
+            val wide = carried(descs, f.firstParam(descs.size), f)
             val mine = wide.takeLast(paramDescs(f.desc()).size)
             method((if (isInterface) PUBLIC else 0) or STATIC or SYNTHETIC, "$own\$default", "(" + wide.joinToString("") + "I".repeat((f.params.size + 31) / 32) + OBJECT + ")" + full.substringAfter(')'), null) { g ->
                 val first = start(g)
@@ -933,6 +1068,9 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         g.static(name, "$\$properties", "()[Lkotlin/reflect/KProperty;", isInterface)
         g.mv.visitFieldInsn(Opcodes.PUTSTATIC, name, "$\$delegatedProperties", "[Lkotlin/reflect/KProperty;")
     }
+
+    /** The initializer of a class that needs one only for its delegated properties. */
+    fun delegatedClinit() { if (delegated.isNotEmpty()) clinit { delegatedInit(it) } }
 
     private fun delegatedMethod() = method(Opcodes.ACC_PRIVATE or STATIC or SYNTHETIC, "$\$properties", "()[Lkotlin/reflect/KProperty;", null) { g ->
         g.int(delegated.size)

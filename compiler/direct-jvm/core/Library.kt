@@ -76,6 +76,11 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
 
     fun packageScope(name: String): PackageScope = packages.getOrPut(name) { PackageScope(name) }
 
+    private val copies = java.util.concurrent.ConcurrentHashMap<String, Copied>()
+
+    /** The class [name] of an expression in an inline function. */
+    internal fun copied(name: String): Copied? = copies[name] ?: path.read("$name.class")?.let { bytes -> Copied(name, bytes).also { copies[name] = it } }
+
     fun classOrNull(id: String): ClassSymbol? = when (val known = classes[id]) {
         // Two threads can load a class at once. Only one of the symbols may survive.
         null -> (parent?.classOrNull(id) ?: load(id) ?: Missing).let { classes.putIfAbsent(id, it) ?: it } as? ClassSymbol
@@ -125,7 +130,7 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
             else -> return null
         }
         val arity = id.removePrefix(prefix).toIntOrNull() ?: return null
-        if (arity > 22) decline("large function type")
+        if (arity > (if (kind == 2) 21 else 22)) decline("large function type")
         return FunctionClass(id, arity, kind, this)
     }
 

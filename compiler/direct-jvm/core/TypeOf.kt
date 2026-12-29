@@ -51,6 +51,7 @@ internal class TypeOf(private val g: MethodGen) {
                 return reflection("platformType", "($KTYPE$KTYPE)$KTYPE")
             }
             is ClassType -> {
+                if (t.symbol.isSuspendFunction) decline("typeOf of a suspend function type")
                 g.javaClass(t)
                 JAVA_CLASS + several(t.args.size, 3, PROJECTION) { projection(t.args[it], inBound) }
             }

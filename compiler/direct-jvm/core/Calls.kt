@@ -47,7 +47,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     protected fun later(check: () -> Unit) { afterwards.add(check) }
     protected val open = ArrayList<InferVar>()
 
-    protected abstract fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, result: Type?, inlined: Boolean, inPlace: Boolean): LambdaExpr
+    protected abstract fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, result: Type?, inlined: Boolean, inPlace: Boolean, suspends: Boolean): LambdaExpr
     protected abstract fun reference(n: Int, wanted: Type?): Expr?
     protected abstract fun convert(e: Expr, to: Type): Expr?
     protected abstract fun implicitThis(s: Scope): Expr?
@@ -193,6 +193,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             }
             is SelfStep -> {
                 val self = valueOf(step)
+                yieldAll(hidingLevels(name, self))
                 yield(ownFunctions(self, name))
                 yield(invokes(memberProperties(self, name)))
                 memberProperties(self, name).filterTo(values) { takesReceiver(it) }
@@ -224,10 +225,17 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     }
 
     private fun explicitLevels(name: String, receiver: Expr): Sequence<List<Candidate>> = sequence {
+        yieldAll(hidingLevels(name, receiver))
         yield(ownFunctions(receiver, name))
         yield(invokes(memberProperties(receiver, name)))
         yieldAll(extensionLevels(name, receiver))
     }
+
+    /** The library has extensions that win over the members Java gave its collections later. The language knows them by these names alone. */
+    private fun hidingLevels(name: String, receiver: Expr): Sequence<List<Candidate>> =
+        if (name != "forEach" && name != "addSuppressed") emptySequence()
+        else tower().asSequence().filterIsInstance<FileStep>().flatMap { it.scope.functionLevels(name) }
+            .map { level -> level.filter { it.hidesMembers && it.receiver != null }.map { extension(it, receiver) } }
 
     /** What can follow a dot after [receiver] without being its member. */
     private fun extensionLevels(name: String, receiver: Expr): Sequence<List<Candidate>> = sequence {
@@ -435,8 +443,10 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     protected fun constructorParams(c: Candidate): List<TypeParam> = c.fn.owner!!.let { o -> if (o.inner) o.params.dropLast(o.outer!!.params.size) else o.params }
 
     private fun accepts(e: Expr, wanted: Type, fn: FunctionSymbol): Boolean {
-        if (e !is Deferred) return infer.takes(wanted, e.type) || samArgument(e, wanted, fn)
         val t = infer.zonk(wanted)
+        // K2 converts a plain function to a suspend function, which counts against the candidate.
+        if (t.classType?.symbol?.isSuspendFunction == true && (if (e is Deferred) ast.kind(e.node) != LAMBDA_EXPRESSION else memberTypesOrEmpty(e.type).any { it.symbol is FunctionClass && !it.symbol.suspends })) decline("suspend conversion")
+        if (e !is Deferred) return infer.takes(wanted, e.type) || samArgument(e, wanted, fn)
         if (t is VarType) return ast.kind(e.node) != FUNCTION || t.v.uppers.none { it is ClassType && it.symbol is FunctionClass } || decline("anonymous function for a bounded parameter")
         if (ast.kind(e.node) == CALLABLE_REFERENCE_EXPRESSION || ast.kind(e.node) == FUNCTION) {
             val target = functionType(t, fn) ?: return t.isClass("kotlin/Any") || t.symbol?.id?.startsWith("kotlin/reflect/K") == true
@@ -556,6 +566,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             // A Kotlin function type is more specific than a functional interface.
             val a = p.classType ?: return false
             val b = q.classType ?: return false
+            if (a.symbol.isSuspendFunction != b.symbol.isSuspendFunction) decline("overload on a suspend function")
             if (a.symbol is FunctionClass && b.symbol !is FunctionClass && b.symbol.functional) {
                 val sam = samType(b)
                 if (sam != null && !(sam.args.size == a.args.size && infer.check { (0 until sam.args.size - 1).all { infer.sub(a.args[it].type, sam.args[it].type) && infer.sub(sam.args[it].type, a.args[it].type) } })) decline("overload on a functional interface")
@@ -740,8 +751,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             p.expr.actual = e
         } else {
             val target = functionType(wanted, null)
-            val lambda = if (target == null) lambda(n, null, false, null, p.inlined, p.inPlace)
-            else lambda(n, target.args.dropLast(1).map { input(it) }, target.ext, output(target.args.last()), p.inlined, p.inPlace)
+            val lambda = if (target == null) lambda(n, null, false, null, p.inlined, p.inPlace, false)
+            else lambda(n, target.args.dropLast(1).map { input(it) }, target.ext, output(target.args.last()), p.inlined, p.inPlace, target.symbol.isSuspendFunction)
             if (target == null) {
                 if (!infer.sub(lambda.type, wanted)) decline("type mismatch")
             } else {

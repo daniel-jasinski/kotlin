@@ -78,6 +78,7 @@ internal class SignatureWriter {
 
     private fun classType(t: ClassType, mode: Mode, boxed: Boolean) {
         val c = t.symbol
+        if (c is FunctionClass && c.suspends) return classType(c.plain(t), mode, boxed)
         if (c.value && !boxed && isMarked(descOf(t))) {
             val u = c.underlying!!
             val held = bound(u)

@@ -108,6 +108,8 @@ class ProtoSource(
         return scope
     }
 
+    val restrictsSuspension: Boolean = file?.annotations?.any { it.desc == "Lkotlin/coroutines/RestrictsSuspension;" } == true
+
     fun visibility(flags: Int): Visibility = when (Flags.VISIBILITY.get(flags)) {
         ProtoBuf.Visibility.INTERNAL -> Visibility.INTERNAL
         ProtoBuf.Visibility.PRIVATE, ProtoBuf.Visibility.PRIVATE_TO_THIS -> Visibility.PRIVATE
@@ -157,6 +159,7 @@ class ProtoSource(
             "Lkotlin/DeprecatedSinceKotlin;" ->
                 if (reached(a.values["hiddenSince"])) symbol.hidden = true else if (reached(a.values["errorSince"])) symbol.optIn = symbol.optIn + "deprecated"
             "Lkotlin/internal/LowPriorityInOverloadResolution;" -> symbol.lowPriority = true
+            "Lkotlin/internal/HidesMembers;" -> symbol.hidesMembers = true
             "Lkotlin/OverloadResolutionByLambdaReturnType;" -> (symbol as? FunctionSymbol)?.lambdaOverload = true
             else -> if (library.isOptInMarker(a.desc)) symbol.optIn = symbol.optIn + a.desc
         }
@@ -331,6 +334,7 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     override val data = Flags.IS_DATA.get(proto.flags)
     override val value = Flags.IS_VALUE_CLASS.get(proto.flags)
     override val functional = Flags.IS_FUN_INTERFACE.get(proto.flags)
+    override val restrictsSuspension: Boolean get() = source.restrictsSuspension
     override val jvmName: String = if (origin == Origin.BUILTIN) {
         val mapped = JavaToKotlinClassMap.mapKotlinToJava(FqNameUnsafe(id.replace('/', '.')))
         mapped?.let { library.idOf(it).replace('.', '$') } ?: id.replace('.', '$')
@@ -399,6 +403,10 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
 
 /** `FunctionN`, `KFunctionN` and `SuspendFunctionN`, which have no declaration. */
 class FunctionClass(id: String, val arity: Int, private val family: Int, private val library: Library) : ClassSymbol(id, Origin.BUILTIN) {
+    val suspends get() = family == 2
+
+    /** How many parameters the JVM method has. */
+    val inputs get() = if (suspends) arity + 1 else arity
     override val kind get() = ClassKind.INTERFACE
     override val modality get() = Modality.ABSTRACT
     override val visibility get() = Visibility.PUBLIC
@@ -429,7 +437,13 @@ class FunctionClass(id: String, val arity: Int, private val family: Int, private
 
     init {
         for (p in params) p.bounds = listOf(Builtins.anyOrNull)
-        invoke.jvmOwner = "kotlin/jvm/functions/Function" + if (arity > 22) "N" else "$arity"
+        invoke.jvmOwner = "kotlin/jvm/functions/Function$inputs"
+    }
+
+    /** The function type behind a suspend function type: one more parameter for the continuation, and a result that can say that the call has suspended. */
+    fun plain(t: ClassType): ClassType {
+        val continuation = ClassType(library.classOrNull("kotlin/coroutines/Continuation")!!, listOf(t.args.last()), false)
+        return ClassType(library.classOrNull("kotlin/Function$inputs")!!, t.args.dropLast(1) + Arg(Variance.INV, continuation) + Arg(Variance.INV, Builtins.anyOrNull), t.nullable, t.ext)
     }
 
     override fun functions(name: String): List<FunctionSymbol> = if (name == "invoke" && family != 1) listOf(invoke) else emptyList()
@@ -437,5 +451,5 @@ class FunctionClass(id: String, val arity: Int, private val family: Int, private
     override fun nested(name: String): ClassSymbol? = null
     override val companion: ClassSymbol? get() = null
     override val memberNames: Set<String> get() = setOf("invoke")
-    override val jvmName: String get() = if (family == 1) "kotlin/reflect/KFunction" else "kotlin/jvm/functions/Function" + if (arity > 22) "N" else "$arity"
+    override val jvmName: String get() = if (family == 1) "kotlin/reflect/KFunction" else "kotlin/jvm/functions/Function$inputs"
 }

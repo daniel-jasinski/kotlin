@@ -45,7 +45,10 @@ module. The steps are:
 5. `Closures.kt` finds what local code captures.
 6. `Classes.kt`, `Inherited.kt`, `Emit.kt` and `Inline.kt` write the
    classes, and `Metadata.kt` and `Signatures.kt` describe them to Kotlin
-   and Java.
+   and Java. `Copies.kt` copies the classes in the body of a library's
+   inline function. `Suspend.kt` marks the suspension points of a
+   coroutine as K2 does and gives the method to the transformer of K2,
+   which makes the state machine.
 
 A new construct needs a rule for each way K2 can reject it. Without the
 rule, decline. A type that depends on inference can be open until the
@@ -54,6 +57,7 @@ class is written, so read it through `settled`.
 Class files have the declarations, metadata and generic signatures of K2,
 but not its exact bytes. The known differences are:
 
+* A coroutine has no names of variables for a debugger.
 * There is no SMAP, so a debugger sees inlined code at its call site.
 * `InnerClasses` leaves out classes that the code only refers to.
 * `val x by ::y` and `val x by SomeObject` keep a delegate field, where K2
@@ -204,6 +208,10 @@ follows these rules of the K2 inliner:
 * Markers stand around each copy of a `finally` block, and no dead code
   separates the block from the range it belongs to.
 * Private members are used through public `access$` methods.
+* `f$$forInline` holds the body of a suspend function `f` before it
+  became a state machine. The suspend members of a class or lambda have
+  such a copy too if the class captures an inline parameter. The copy in
+  a class first names the class that keeps its state.
 
 ## Upstream soundness check
 

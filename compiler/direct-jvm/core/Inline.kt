@@ -7,7 +7,9 @@ import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type as AsmType
 import org.jetbrains.org.objectweb.asm.tree.AbstractInsnNode
+import org.jetbrains.org.objectweb.asm.tree.FieldInsnNode
 import org.jetbrains.org.objectweb.asm.tree.InsnNode
+import org.jetbrains.org.objectweb.asm.tree.IntInsnNode
 import org.jetbrains.org.objectweb.asm.tree.InvokeDynamicInsnNode
 import org.jetbrains.org.objectweb.asm.tree.JumpInsnNode
 import org.jetbrains.org.objectweb.asm.tree.LabelNode
@@ -47,6 +49,9 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
     val direct = HashSet<Int>()
     val catches: Boolean get() = node.tryCatchBlocks.isNotEmpty()
 
+    /** The classes of expressions in the code. */
+    val nameless = LinkedHashSet<String>()
+
     /** Why the code cannot run in another class, or null. */
     var problem: String? = null
 
@@ -63,6 +68,10 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
             val frame = frames[i] ?: continue
             check(node.instructions[i], frame)
         }
+    }
+
+    private fun use(owner: String) {
+        if (isNameless(owner)) nameless.add(owner) else if (isHelper(owner)) problem = "helper class in an inline function"
     }
 
     private fun escape(v: BasicValue?) { if (v is ParamValue) direct.remove(v.slot) }
@@ -84,16 +93,20 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
                     if (invoked && i == count || checked && i == 1) continue
                     escape(v)
                 }
-                if (insn.owner.startsWith(owner.substringBefore("__") + "$") && insn.name == "<init>") problem = "anonymous class in an inline function"
+                use(insn.owner)
                 if (insn.owner == "kotlin/jvm/internal/Intrinsics" && insn.name == "needClassReification") problem = "class reification"
             }
             is InvokeDynamicInsnNode -> {
                 for (i in 0 until AsmType.getArgumentCount(insn.desc)) escape(top(i))
                 if (insn.bsm.owner != "java/lang/invoke/StringConcatFactory") problem = "lambda in an inline function"
             }
+            is FieldInsnNode -> {
+                use(insn.owner)
+                if (insn.opcode == Opcodes.PUTSTATIC || insn.opcode == Opcodes.PUTFIELD) escape(top(0))
+            }
             is TypeInsnNode -> if (insn.opcode != Opcodes.NEW && insn.opcode != Opcodes.CHECKCAST) escape(top(0))
             else -> when (insn.opcode) {
-                Opcodes.ARETURN, Opcodes.ATHROW, Opcodes.IFNULL, Opcodes.IFNONNULL, Opcodes.PUTSTATIC, Opcodes.PUTFIELD, Opcodes.MONITORENTER, Opcodes.MONITOREXIT -> escape(top(0))
+                Opcodes.ARETURN, Opcodes.ATHROW, Opcodes.IFNULL, Opcodes.IFNONNULL, Opcodes.MONITORENTER, Opcodes.MONITOREXIT -> escape(top(0))
                 Opcodes.IF_ACMPEQ, Opcodes.IF_ACMPNE -> { escape(top(0)); escape(top(1)) }
                 Opcodes.AASTORE -> escape(top(0))
                 Opcodes.DUP, Opcodes.DUP_X1, Opcodes.DUP_X2, Opcodes.DUP2, Opcodes.DUP2_X1, Opcodes.DUP2_X2, Opcodes.SWAP -> for (i in 0 until minOf(4, frame.stackSize)) escape(top(i))
@@ -131,7 +144,7 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
 }
 
 /** The library functions whose bodies only say that the compiler replaces them. */
-private val replaced = setOf("isInitialized", "typeOf", "enumEntries", "suspendCoroutineUninterceptedOrReturn", "startCoroutineUninterceptedOrReturn", "suspendCoroutine", "contract")
+private val replaced = setOf("isInitialized", "typeOf", "enumEntries", "startCoroutineUninterceptedOrReturn", "contract")
 
 internal class InlinePlans(private val module: Module) {
     private val analyzed = HashMap<FunctionSymbol, Boolean>()
@@ -142,6 +155,7 @@ internal class InlinePlans(private val module: Module) {
         if (f.origin == Origin.SOURCE) return source(e, f)
         if (f.origin != Origin.KOTLIN) return null
         if (f.isTypeOf) return null
+        if (f.isIntercepted) return if (e.args[0]?.real is LambdaExpr) Plan(BooleanArray(1) { true }, null) else null
         if (f.name in replaced) decline("intrinsic ${f.name}")
         val lambdas = BooleanArray(f.params.size) { i -> candidate(f.params[i], e.args[i]) }
         val out = f.params.indices.any { (e.args[it]?.real as? LambdaExpr)?.frame?.returnsOut == true }
@@ -151,8 +165,14 @@ internal class InlinePlans(private val module: Module) {
         checkReified(f, e.typeArgs)
         val defaults = f.params.indices.any { e.args[it] == null && f.params[it].vararg == null }
         val desc = f.desc()
-        val code = if (!defaults) InlineCode.load(module.library, f.body!!, f.jvmName, raw(desc)) else defaultCode(f, desc)
+        // A suspend function has a copy without a state machine for other functions to take in.
+        val code = when {
+            f.isSuspend -> if (defaults) null else InlineCode.load(module.library, f.body!!, f.jvmName + if (f.inlineOnly) "" else FOR_INLINE, raw(desc))
+            defaults -> defaultCode(f, desc)
+            else -> InlineCode.load(module.library, f.body!!, f.jvmName, raw(desc))
+        }
         val problem = when {
+            code == null && f.isSuspend -> "inline suspend function"
             code == null -> "inline body is missing"
             code.problem != null -> code.problem
             out && code.catches -> "return through an inline function that catches"
@@ -292,7 +312,7 @@ internal fun carried(descs: List<String>, at: Int, f: FunctionSymbol): List<Stri
 /** `f$default` takes the instance, every parameter, one mask for each 32 of them and a marker. */
 internal fun defaultDesc(f: FunctionSymbol, desc: String): String {
     val masks = "I".repeat((f.params.size + 31) / 32)
-    val params = paramDescs(desc).let { carried(it, it.size - f.params.size, f) }.joinToString("")
+    val params = paramDescs(desc).let { carried(it, f.firstParam(it.size), f) }.joinToString("")
     if (f.isConstructor) return "($params${masks}Lkotlin/jvm/internal/DefaultConstructorMarker;)" + desc.substringAfter(')')
     val self = if (f.owner != null && !f.onValue) "L${f.owner!!.jvmName};" else ""
     return "($self$params$masks$OBJECT)" + desc.substringAfter(')')
@@ -336,6 +356,7 @@ internal fun isFinallyMarker(insn: AbstractInsnNode?): Boolean = insn is MethodI
 internal fun isInlineMarker(insn: AbstractInsnNode): Boolean = insn is MethodInsnNode && insn.owner == "kotlin/jvm/internal/InlineMarker"
 internal val AbstractInsnNode.constant: Any? get() = when (this) {
     is LdcInsnNode -> cst
+    is IntInsnNode -> if (opcode == Opcodes.NEWARRAY) null else operand
     is InsnNode -> if (opcode in Opcodes.ICONST_M1..Opcodes.ICONST_5) opcode - Opcodes.ICONST_0 else null
     else -> null
 }
