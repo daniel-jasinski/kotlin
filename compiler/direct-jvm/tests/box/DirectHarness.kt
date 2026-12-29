@@ -6,6 +6,8 @@ import java.util.concurrent.Executors
 import org.jetbrains.kotlin.cli.jvm.config.jvmClasspathRoots
 import org.jetbrains.kotlin.cli.jvm.config.jvmModularRoots
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.config.LanguageFeature
+import org.jetbrains.kotlin.config.LanguageVersionSettingsImpl
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.ASSERTIONS_MODE
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.JDK_KIND
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.LAMBDAS
@@ -67,9 +69,15 @@ internal class DirectInput(
     val configuration: CompilerConfiguration,
 )
 
+/** Whether every flag in [flags], such as `+A -B`, is what the language version has anyway. */
+private fun isDefault(flags: String): Boolean = flags.split(' ', ',').filter { it.isNotEmpty() }.all { flag ->
+    val feature = LanguageFeature.fromString(flag.substring(1))
+    feature != null && LanguageVersionSettingsImpl.DEFAULT.supportsFeature(feature) == (flag[0] == '+')
+}
+
 /**
- * The direct compiler has no language flags, reads no Java sources and always
- * compiles against the running JDK. A module that needs any of those is
+ * The direct compiler compiles the default language only, reads no Java
+ * sources and always compiles against the running JDK. A module that needs any of those is
  * declined here, before the compiler sees it.
  */
 internal fun directInput(testServices: TestServices, module: TestModule): DirectInput {
@@ -78,7 +86,7 @@ internal fun directInput(testServices: TestServices, module: TestModule): Direct
     if (module.files.any { it.isKtsFile }) throw DirectDeclined("setup", "script")
     if (module.dependsOnDependencies.isNotEmpty()) throw DirectDeclined("setup", "multiplatform module")
     if (directives[JDK_KIND].isNotEmpty()) throw DirectDeclined("setup", "specific JDK")
-    val flags = directives[LanguageSettingsDirectives.LANGUAGE].isNotEmpty() ||
+    val flags = directives[LanguageSettingsDirectives.LANGUAGE].any { !isDefault(it) } ||
         directives[LanguageSettingsDirectives.API_VERSION].isNotEmpty() ||
         directives[LanguageSettingsDirectives.LANGUAGE_VERSION].isNotEmpty()
     if (flags) throw DirectDeclined("setup", "language flags")

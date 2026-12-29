@@ -376,7 +376,7 @@ class Module(val name: String, val library: Library) {
         // Own arguments come first, then those of the outer classes.
         val args = ArrayList<Arg>()
         for (i in names.lastIndex downTo 0) for (p in ast.children(ast.child(names[i], TYPE_ARGUMENT_LIST), TYPE_PROJECTION)) args.add(projection(file, p, scope))
-        return instantiate(found, args, scope, file)
+        return instantiate(found, args, scope, file).also { if (it.hasEmptyArray()) decline("array of Nothing") }
     }
 
     private fun projection(file: SourceFile, p: Int, scope: Scope): Arg {

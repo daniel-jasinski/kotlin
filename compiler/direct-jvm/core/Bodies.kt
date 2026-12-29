@@ -1557,7 +1557,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (!exhaustive) out = out?.join(flow) ?: flow
         flow = out ?: flow
         val type = if (!asValue) (if (flow.dead) Builtins.nothing else Builtins.unit) else joined(bodies, expected)
-        var result: Expr? = if (hasElse) null else if (exhaustive) NoMatch() else null
+        var result: Expr? = if (hasElse) null else if (exhaustive) NoMatch(subject?.let { if (it is GetLocal) GetLocal(it.local, it.type) else it }) else null
         for (i in entries.indices.reversed()) {
             val c = conditions[i]
             result = if (c == null) bodies[i] else If(c, bodies[i], result, type).also { it.line = ast.line(ast.start(entries[i])) }
@@ -2268,7 +2268,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         f.suspends = suspends
         f.exactlyOnce = postponedOnce(n)
         val outer = ast.parent(n)
-        f.label = if (ast.kind(outer) == LABELED_EXPRESSION) label(outer) else calleeName(n)
+        // `suspend { }` looks like a modifier, so K2 gives it no label.
+        f.label = if (ast.kind(outer) == LABELED_EXPRESSION) label(outer) else calleeName(n).takeIf { it != "suspend" }
         f.beforeSuper = frame.beforeSuper
         f.result = result
         val explicit = ast.children(ast.child(literal, VALUE_PARAMETER_LIST), VALUE_PARAMETER)

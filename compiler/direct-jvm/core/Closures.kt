@@ -212,8 +212,10 @@ internal class Closures(private val module: Module, private val inliner: InlineP
     private fun walk(all: Array<Expr?>, b: Body) { for (e in all) if (e != null) walk(e, b) }
 
     private fun walk(expr: Expr, b: Body) {
+        if (expr !is ArrayOf && settled(expr.type).hasEmptyArray()) decline("array of Nothing")
         when (val e = expr.real) {
-            is Const, is ObjectRef, is Jump, is NoMatch -> Unit
+            is Const, is ObjectRef, is Jump -> Unit
+            is NoMatch -> e.subject?.let { walk(it, b) }
             is GetLocal -> use(e.local, b)
             is SetLocal -> {
                 walk(e.value, b)

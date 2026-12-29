@@ -320,8 +320,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
             return ClassValue(of)
         }
         if (c.id in unsignedIntegers) {
-            val v = (e as? Const)?.value as? Number ?: decline("annotation argument")
-            return UnsignedValue(when (c.name) { "UByte" -> v.toByte(); "UShort" -> v.toShort(); "UInt" -> v.toInt(); else -> v.toLong() })
+            return UnsignedValue(Constants.of(e, type) as? Number ?: decline("annotation argument"))
         }
         return Constants.of(e, type) ?: decline("annotation argument")
     }
@@ -348,8 +347,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
 
     private val functions: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
         val names = HashSet<String>()
-        for (f in module.files) for (g in f.functions) names.add(g.name)
-        for (f in module.files) for (p in f.properties) names.add(p.name)
+        for (f in module.files) for (n in 0 until f.ast.size) if (f.ast.kind(n) == FUNCTION || f.ast.kind(n) == PROPERTY) names.add(f.ast.name(n))
         for (c in module.allClasses()) names.addAll(c.memberNames)
         names
     }

@@ -1,9 +1,5 @@
 package org.jetbrains.kotlin.direct
 
-import org.jetbrains.kotlin.resolve.constants.evaluate.CompileTimeType
-import org.jetbrains.kotlin.resolve.constants.evaluate.evalBinaryOp
-import org.jetbrains.kotlin.resolve.constants.evaluate.evalUnaryOp
-
 /** Resolves every body of a module, on demand where a declaration takes its type from one. */
 class ModuleBodies(private val module: Module) : BodyInference {
     private val running = HashSet<Any>()
@@ -511,91 +507,4 @@ internal fun isDefault(p: PropertySymbol, e: Expr): Boolean {
         is Number -> v.toLong() == 0L
         else -> false
     }
-}
-
-/** Compile-time values, with the arithmetic of the language on literals and constants. */
-internal object Constants {
-    fun of(e: Expr, type: Type): Any? {
-        val v = value(e) ?: return null
-        return coerce(v, type)
-    }
-
-    fun valueOrNull(e: Expr): Any? = value(e)
-
-    fun coerce(v: Any, type: Type): Any? = when (type.classType?.takeIf { !it.nullable }?.symbol?.id) {
-        "kotlin/Int" -> (v as? Number)?.toInt()
-        "kotlin/Long" -> (v as? Number)?.toLong()
-        "kotlin/Short" -> (v as? Number)?.toInt()?.toShort()
-        "kotlin/Byte" -> (v as? Number)?.toInt()?.toByte()
-        "kotlin/Float" -> v as? Float
-        "kotlin/Double" -> v as? Double
-        "kotlin/Char" -> v as? Char
-        "kotlin/Boolean" -> v as? Boolean
-        "kotlin/String" -> v as? String
-        else -> null
-    }
-
-    /** Arithmetic on unsigned numbers is left to run time. */
-    private fun isUnsigned(t: Type) = (if (t is LitType) t.default() else t).classType?.symbol?.id in unsignedIntegers
-
-    private fun kind(t: Type): CompileTimeType? = when (t.classType?.takeIf { !it.nullable }?.symbol?.id) {
-        "kotlin/Int" -> CompileTimeType.INT
-        "kotlin/Long" -> CompileTimeType.LONG
-        "kotlin/Short" -> CompileTimeType.SHORT
-        "kotlin/Byte" -> CompileTimeType.BYTE
-        "kotlin/Float" -> CompileTimeType.FLOAT
-        "kotlin/Double" -> CompileTimeType.DOUBLE
-        "kotlin/Char" -> CompileTimeType.CHAR
-        "kotlin/Boolean" -> CompileTimeType.BOOLEAN
-        "kotlin/String" -> CompileTimeType.STRING
-        else -> null
-    }
-
-    private fun binary(name: String, s: Type, a: Any, t: Type, b: Any): Any? {
-        // Comparisons of floating point numbers follow the static types, which the operation does not know.
-        if (a is Float || a is Double || b is Float || b is Double) if (name == "equals" || name == "compareTo") return null
-        val p = kind(if (s is LitType) s.default() else s) ?: return null
-        val q = kind(if (t is LitType) t.default() else t) ?: return null
-        if (name == "get" && a is String && b is Number && b.toInt() !in a.indices) decline("constant index out of range")
-        if ((name == "div" || name == "rem") && b !is Float && b !is Double && (a !is Float && a !is Double) && (b as? Number)?.toLong() == 0L) return null
-        return evalBinaryOp(name, p, coerce(a, if (s is LitType) s.default() else s) ?: return null, q, coerce(b, if (t is LitType) t.default() else t) ?: return null)
-    }
-
-    private fun call(e: Call): Any? {
-        val f = e.fn
-        if (f.origin != Origin.BUILTIN) return null
-        val self = e.dispatch ?: e.receiver ?: return null
-        val a = value(self) ?: return null
-        val t = if (self.type is LitType) (self.type as LitType).default() else self.type
-        if (e.args.isEmpty()) return evalUnaryOp(f.name, kind(t) ?: return null, coerce(a, t) ?: return null)
-        val other = e.args.singleOrNull() ?: return null
-        // The operand has the type of the parameter where a literal could have several.
-        return binary(f.name, t, a, if (other.type is LitType) f.params[0].type else other.type, value(other) ?: return null)
-    }
-
-    fun value(e: Expr): Any? = when (e) {
-        is Const -> e.value?.takeIf { !isUnsigned(e.type) }?.let { v -> if (e.type is LitType) v else coerce(v, e.type) ?: v }
-        is GetProp -> if (e.prop.isConst && e.dispatch.let { it == null || it is ObjectRef || it is ThisRef }) e.prop.constantValue() else null
-        is Concat -> {
-            val parts = e.parts.map { value(it) }
-            if (parts.any { it == null }) null else parts.joinToString("")
-        }
-        is Not -> (value(e.value) as? Boolean)?.not()
-        is Logic -> (value(e.left) as? Boolean)?.let { a -> (value(e.right) as? Boolean)?.let { b -> if (e.and) a && b else a || b } }
-        is Equals -> if (e.identity) null else value(e.left)?.let { a -> value(e.right)?.let { b -> binary("equals", e.left.type, a, e.right.type, b) as? Boolean } }?.let { it != e.negated }
-        is Compare -> {
-            val a = value(e.left)
-            val b = value(e.right)
-            val order = if (a == null || b == null) null else if (e.byCall) a as? Int else binary("compareTo", e.left.type, a, e.right.type, b) as? Int
-            order?.let { when (e.op) { LT -> it < 0; GT -> it > 0; LTEQ -> it <= 0; else -> it >= 0 } }
-        }
-        is Call -> call(e)
-        else -> null
-    }
-}
-
-/** The value of a constant, resolving its initializer if nothing has yet. */
-internal fun PropertySymbol.constantValue(): Any? {
-    if (constant == null && isConst && origin == Origin.SOURCE) file!!.module.bodies.constant(this)
-    return constant
 }

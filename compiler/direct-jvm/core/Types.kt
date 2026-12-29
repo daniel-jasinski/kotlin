@@ -201,6 +201,15 @@ internal fun Type.mentionsVar(): Boolean = when (this) {
     is CapturedType -> arg.variance != Variance.STAR && arg.type.mentionsVar()
     is ParamType, is LitType -> false
 }
+
+/** Whether an array of `Nothing` occurs in the type. K2 allows no declaration and no expression to have it. */
+internal fun Type.hasEmptyArray(): Boolean = when (this) {
+    is ClassType -> args.any { it.variance != Variance.STAR && (symbol.id == "kotlin/Array" && it.type.isClass("kotlin/Nothing") || it.type.hasEmptyArray()) }
+    is FlexType -> lower.hasEmptyArray()
+    is InterType -> parts.any { it.hasEmptyArray() }
+    is CapturedType -> arg.variance != Variance.STAR && arg.type.hasEmptyArray()
+    is ParamType, is LitType, is VarType -> false
+}
 internal fun Type.mentions(p: TypeParam): Boolean = when (this) {
     is ClassType -> args.any { it.variance != Variance.STAR && it.type.mentions(p) }
     is ParamType -> param === p

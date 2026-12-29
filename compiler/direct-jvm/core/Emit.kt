@@ -296,9 +296,15 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             is Return -> ret(e)
             is Throw -> { gen(e.value, "Ljava/lang/Throwable;"); op(Opcodes.ATHROW) }
             is NoMatch -> {
-                type(Opcodes.NEW, "kotlin/NoWhenBranchMatchedException")
+                val exception = if (e.subject == null) "kotlin/NoWhenBranchMatchedException" else "kotlin/KotlinNothingValueException"
+                e.subject?.let {
+                    gen(it, OBJECT)
+                    static("kotlin/internal/ThrowNoWhenBranchMatchedExceptionKt", "throwNoWhenBranchMatchedException", "($OBJECT)Ljava/lang/Void;")
+                    op(Opcodes.POP)
+                }
+                type(Opcodes.NEW, exception)
                 op(Opcodes.DUP)
-                special("kotlin/NoWhenBranchMatchedException", "<init>", "()V")
+                special(exception, "<init>", "()V")
                 op(Opcodes.ATHROW)
             }
             is DeclareClass -> { out.localClass(e.symbol, this); coerce(NONE, to) }
@@ -556,6 +562,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     private fun getProp(e: GetProp): String {
         val p = e.prop
+        Constants.entryName(e)?.let { mv.visitLdcInsn(it); return "Ljava/lang/String;" }
         p.constantValue()?.let { v ->
             if (p.isConst || p.origin == Origin.JAVA) {
                 e.dispatch?.let { if (it !is ObjectRef) gen(it, NONE) }
@@ -1344,7 +1351,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val constants = ArrayList<Any>()
         val start = held.size
         for (p in e.parts) {
-            val x = Constants.valueOrNull(p.real)?.let { Const(it.toString(), Builtins.string) } ?: p.real
+            // The recipe is a constant of the class file, which has a limit. Halves of a pair can be in two parts.
+            val x = Constants.value(p.real)?.toString()?.takeIf { recipe.length + it.length <= 16000 }?.let { Const(it, Builtins.string) } ?: p.real
             if (x is Const && x.value is String && x.value.none { it == '\u0001' || it == '\u0002' }) { recipe.append(x.value); continue }
             if (x is Const && x.value is String) { recipe.append('\u0002'); constants.add(x.value); continue }
             val t = kotlin(x.type)

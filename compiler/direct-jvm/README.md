@@ -41,7 +41,8 @@ module. The steps are:
 3. `Source.kt` and `SourceClass.kt` declare the symbols of the module.
 4. `Bodies.kt`, `Calls.kt`, `Inference.kt` and `Flow.kt` resolve bodies
    into the typed tree of `Tree.kt`. `Checks.kt` looks for programs that
-   K2 rejects.
+   K2 rejects. `Constants.kt` evaluates constants with the operations
+   of K2.
 5. `Closures.kt` finds what local code captures.
 6. `Classes.kt`, `Inherited.kt`, `Emit.kt` and `Inline.kt` write the
    classes, and `Metadata.kt` and `Signatures.kt` describe them to Kotlin
@@ -159,9 +160,9 @@ Each test ends in one of four states.
 
 * `PASS`: the compiler accepted every module and `box()` returned `OK`.
 * `DECLINED`: the compiler or the facade refused a module. The facade
-  refuses Java sources, scripts, multiplatform modules, language and code
-  generation flags and a specific JDK, because the compiler supports none
-  of them.
+  refuses Java sources, scripts, multiplatform modules, code generation
+  flags and a specific JDK, because the compiler supports none of them.
+  It refuses a language flag too, unless Kotlin 2.5 has that default.
 * `SKIPPED`: the test is not for the JVM, or upstream mutes it there.
 * `FAIL`: the compiler accepted the test and it then failed verification
   or returned another result, or the compiler threw another exception.

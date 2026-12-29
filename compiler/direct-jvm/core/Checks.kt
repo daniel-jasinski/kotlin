@@ -31,6 +31,8 @@ class Checks(private val module: Module) {
     fun header(c: SourceClass) {
         val ast = c.file.ast
         val m = if (c.kind == ClassKind.ENUM_ENTRY) emptySet() else modifiers(ast, c.node, classModifiers)
+        // Descriptors with such a name could not be taken apart.
+        if ('(' in c.jvmName || ')' in c.jvmName) decline("parenthesis in a class name")
         cycle(c)
         c.ancestry
         val outer = c.outer as SourceClass?
@@ -103,6 +105,7 @@ class Checks(private val module: Module) {
         if (("JvmInline" in module.annotations(ast, c.node)) != (c.value && !c.isInlineClass)) decline("value class without JvmInline")
         if (!c.value) return
         if (c.kind != ClassKind.CLASS || c.inner || c.isLocal || c.modality != Modality.FINAL || KW_DATA in m) decline("value class modifiers")
+        if (c.superEntries.any { ast.kind(it) == SUPER_TYPE_CALL_ENTRY }) decline("supertype of a value class")
         if (c.supertypes.any { !it.symbol.isInterface && it.symbol !== Builtins.any.symbol } || c.superEntries.any { ast.kind(it) == DELEGATED_SUPER_TYPE_ENTRY }) decline("supertype of a value class")
         if (c.ancestry.keys.any { it.id == "kotlin/Cloneable" || it.id == "java/lang/Cloneable" }) decline("value class that is Cloneable")
         val p = c.primaryParams.singleOrNull() ?: decline("value class with several fields")
@@ -658,7 +661,7 @@ class Checks(private val module: Module) {
         if (p.delegated && (p.customGetter || p.setterNode >= 0 && ast.has(p.setterNode, BLOCK))) decline("delegated property with accessors")
         if (p.isConst) {
             if (p.isVar || p.customGetter || p.getterNode >= 0 || !initialized || p.delegated || c != null && !c.isObject || p.isOverride) decline("const property")
-            if (p.type !is ClassType || p.type.nullable || (p.type as ClassType).symbol.id.let { it !in primitives && it != "kotlin/String" }) decline("const type")
+            if (p.type !is ClassType || p.type.nullable || (p.type as ClassType).symbol.id.let { it !in primitives && it !in unsignedIntegers && it != "kotlin/String" }) decline("const type")
         }
         if (p.isLateinit) {
             if (!p.isVar || initialized || p.customGetter || p.setterNode >= 0 && p.setterFrame != null || p.delegated || p.receiver != null || admitsNull(p.type) || p.type.classType?.symbol.let { it != null && (it.id in primitives || it.value) }) decline("lateinit property")

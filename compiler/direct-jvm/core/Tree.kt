@@ -168,7 +168,8 @@ class SuperRef(val owner: ClassSymbol, val parent: ClassType) : Expr() { overrid
 class Step(val value: Expr, val by: Int) : Expr() { override var type: Type = value.type }
 
 /** The end of an exhaustive `when` that no value reaches. */
-class NoMatch : Expr() { override var type: Type = Builtins.nothing }
+/** What a `when` does if a class or entry that is newer than the code matches none of its branches. */
+class NoMatch(val subject: Expr?) : Expr() { override var type: Type = Builtins.nothing }
 
 /** A constructor call of a functional interface. */
 class SamOrLambda(val value: Expr, override var type: Type) : Expr()
@@ -203,6 +204,7 @@ internal inline fun Expr.children(visit: (Expr) -> Unit) {
         is If -> { visit(condition); visit(then); otherwise?.let(visit) }
         is Loop -> { test?.let(visit); visit(body); step?.let(visit) }
         is Return -> value?.let(visit)
+        is NoMatch -> subject?.let(visit)
         is Throw -> visit(value)
         is Try -> { visit(body); for (c in catches) visit(c.body); finally?.let(visit) }
         is Is -> visit(value)
@@ -220,7 +222,7 @@ internal inline fun Expr.children(visit: (Expr) -> Unit) {
         is SamWrap -> visit(value)
         is SamOrLambda -> visit(value)
         is ClassLit -> value?.let(visit)
-        is Const, is GetLocal, is ThisRef, is SuperRef, is ObjectRef, is Jump, is NoMatch, is LambdaExpr, is DeclareClass, is DeclareFunction, is Qualifier, is Deferred -> Unit
+        is Const, is GetLocal, is ThisRef, is SuperRef, is ObjectRef, is Jump, is LambdaExpr, is DeclareClass, is DeclareFunction, is Qualifier, is Deferred -> Unit
     }
 }
 

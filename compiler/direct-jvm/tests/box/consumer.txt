@@ -28,6 +28,7 @@ compiler/testData/codegen/box/bridges/internalMethodOverrideMultipleInheritance.
 compiler/testData/codegen/box/bridges/multipleModules1.kt
 compiler/testData/codegen/box/bridges/multipleModules2.kt
 compiler/testData/codegen/box/bridges/varargBridge1.kt
+compiler/testData/codegen/box/callableReference/adaptedReferences/contextFunctionAdaptedReferences.kt
 compiler/testData/codegen/box/callableReference/adaptedReferences/extensionFunctionAdaptedReferences.kt
 compiler/testData/codegen/box/callableReference/adaptedReferences/extensionPropertyToFun.kt
 compiler/testData/codegen/box/callableReference/adaptedReferences/inlineBound.kt
@@ -81,6 +82,7 @@ compiler/testData/codegen/box/closures/kt47894_inlineFunWithObjectWithNothing.kt
 compiler/testData/codegen/box/closures/subclosuresWithinInitializers.kt
 compiler/testData/codegen/box/companion/delegatedPropertyOnCompanion.kt
 compiler/testData/codegen/box/companion/inlineFunctionCompanionPropertyAccess.kt
+compiler/testData/codegen/box/companion/protectedConstValFromSuperCompanion.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/clashingFakeOverrideSignatures.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/classInObject.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/companionObjectInEnum.kt
@@ -132,6 +134,16 @@ compiler/testData/codegen/box/compileKotlinAgainstKotlin/typeAliasesKt13181.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/useDeserializedFunInterface.kt
 compiler/testData/codegen/box/constants/constValFromAnotherModuleInConsVal.kt
 compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/inlineWithStack.kt
+compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/inlinedBreakContinue/continueInTryBlock.kt
+compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/inlinedBreakContinue/inlineFunctionWithMultipleParameters.kt
+compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/inlinedBreakContinue/lambdaPassedToInlineFunction.kt
+compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/inlinedBreakContinue/loopWithinInlineFunction.kt
+compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/inlinedBreakContinue/simple.kt
+compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/inlinedBreakContinue/simpleDoWhile.kt
+compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/inlinedBreakContinue/stdlibFunctions.kt
+compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/inlinedBreakContinue/withReturnValue.kt
+compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/inlinedBreakContinue/withReturnValueDoWhileContinue.kt
+compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/inlinedBreakContinue/withReturnValueNested.kt
 compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/kt14581.kt
 compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/kt17384.kt
 compiler/testData/codegen/box/controlStructures/breakContinueInExpressions/kt45704_elvisInInlineFun.kt
@@ -215,6 +227,7 @@ compiler/testData/codegen/box/coroutines/suspendFunctionAsCoroutine/inline.kt
 compiler/testData/codegen/box/coroutines/suspendInTheMiddleOfObjectConstructionEvaluationOrder.kt
 compiler/testData/codegen/box/coroutines/suspendInlineReference.kt
 compiler/testData/codegen/box/coroutines/suspendLambdaWithArgumentRearrangement.kt
+compiler/testData/codegen/box/coroutines/tailCallOptimizations/crossinline.kt
 compiler/testData/codegen/box/coroutines/tryFinallyInsideInlineLambda.kt
 compiler/testData/codegen/box/coroutines/varSpilling/refinedIntTypesAnalysis.kt
 compiler/testData/codegen/box/dataClasses/fromOtherModule.kt
@@ -261,10 +274,15 @@ compiler/testData/codegen/box/enum/multipleModules.kt
 compiler/testData/codegen/box/enum/openMethodNoOverrides.kt
 compiler/testData/codegen/box/equivalentCalls/localEquivalentWins.kt
 compiler/testData/codegen/box/evaluate/enumWithDifferentFileOrder.kt
+compiler/testData/codegen/box/evaluate/intrinsicConst/kt53272.kt
+compiler/testData/codegen/box/evaluate/serialization/annotationInArguments.kt
 compiler/testData/codegen/box/evaluate/serialization/annotationOnFakeOverride.kt
 compiler/testData/codegen/box/evaluate/serialization/annotationOnFakeOverrideProperty.kt
 compiler/testData/codegen/box/evaluate/serialization/annotationOnParameterOnFakeOverride.kt
 compiler/testData/codegen/box/evaluate/serialization/annotationOnSecondParameterOnFakeOverride.kt
+compiler/testData/codegen/box/evaluate/serialization/annotationWithArray.kt
+compiler/testData/codegen/box/evaluate/serialization/annotationWithDefaultValueOnFakeOverride.kt
+compiler/testData/codegen/box/evaluate/serialization/annotationWithDefaults.kt
 compiler/testData/codegen/box/expression/evaluationOrder/dangerousInline.kt
 compiler/testData/codegen/box/extensionFunctions/extensionFunctionWithInlineModifier.kt
 compiler/testData/codegen/box/extensionFunctions/shared.kt
@@ -303,6 +321,7 @@ compiler/testData/codegen/box/inference/overrideDefaultProperty.kt
 compiler/testData/codegen/box/inference/overrideGenericDefaultMethod.kt
 compiler/testData/codegen/box/inference/pcla/issues/kt47052.kt
 compiler/testData/codegen/box/inference/pcla/issues/kt47744.kt
+compiler/testData/codegen/box/inference/pcla/issues/kt76058.kt
 compiler/testData/codegen/box/inference/plusAssignInsideLambda.kt
 compiler/testData/codegen/box/initializers/files/globalInitedAfterAccessingFile.kt
 compiler/testData/codegen/box/initializers/files/globalNotInitedAfterAccessingClassInternals.kt
@@ -322,6 +341,7 @@ compiler/testData/codegen/box/inline/callInlineFunctionOnTopLevel.kt
 compiler/testData/codegen/box/inline/callInlineFunctionOnTopLevelSimple.kt
 compiler/testData/codegen/box/inline/callableReference.kt
 compiler/testData/codegen/box/inline/callableReferenceOfLocalFun.kt
+compiler/testData/codegen/box/inline/callableReferenceOfLocalKT77102.kt
 compiler/testData/codegen/box/inline/changingCapturedLocal.kt
 compiler/testData/codegen/box/inline/classObject.kt
 compiler/testData/codegen/box/inline/continueInLoopWithInlinableCondition.kt
@@ -392,10 +412,12 @@ compiler/testData/codegen/box/inline/inlineSimpleAssignment.kt
 compiler/testData/codegen/box/inline/inlinedLambdaWithErasedParamType.kt
 compiler/testData/codegen/box/inline/innerInlineFunCapturesOuter.kt
 compiler/testData/codegen/box/inline/innerOuterThis.kt
+compiler/testData/codegen/box/inline/intrinsicConstFromLibrary.kt
 compiler/testData/codegen/box/inline/iteratorOnInlineFunctionResult.kt
 compiler/testData/codegen/box/inline/kt26466.kt
 compiler/testData/codegen/box/inline/kt66017_inlineFromTheSameModule.kt
 compiler/testData/codegen/box/inline/kt69041.kt
+compiler/testData/codegen/box/inline/kt82065.kt
 compiler/testData/codegen/box/inline/kt85104.kt
 compiler/testData/codegen/box/inline/lambdaAsAny.kt
 compiler/testData/codegen/box/inline/lambdaInLambda.kt
@@ -679,6 +701,7 @@ compiler/testData/codegen/box/reflection/typeOf/arrayOfNullableReified.kt
 compiler/testData/codegen/box/reflection/typeOf/inNestedInline.kt
 compiler/testData/codegen/box/reflection/typeOf/multiModuleNullCheck.kt
 compiler/testData/codegen/box/reflection/typeOf/noReflect/typeReferenceEqualsHashCode.kt
+compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/recursiveBoundWithInline.kt
 compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/typeParameterFlags.kt
 compiler/testData/codegen/box/regressions/internalTopLevelOtherPackage.kt
 compiler/testData/codegen/box/regressions/kt10143.kt
@@ -715,6 +738,8 @@ compiler/testData/codegen/box/reified/noValueParameters.kt
 compiler/testData/codegen/box/reified/parameterSwap.kt
 compiler/testData/codegen/box/reified/recursiveNewArray.kt
 compiler/testData/codegen/box/reified/reifiedChain.kt
+compiler/testData/codegen/box/reified/reifiedNullableNothing1.kt
+compiler/testData/codegen/box/reified/reifiedNullableNothing2.kt
 compiler/testData/codegen/box/reified/reifiedTypeArgumentWithRecursion.kt
 compiler/testData/codegen/box/reified/sameIndexRecursive.kt
 compiler/testData/codegen/box/reified/spreads.kt
@@ -738,6 +763,7 @@ compiler/testData/codegen/box/sealed/multipleFiles_enabled.kt
 compiler/testData/codegen/box/secondaryConstructors/inlineIntoTwoConstructors.kt
 compiler/testData/codegen/box/secondaryConstructors/withNonLocalReturn.kt
 compiler/testData/codegen/box/serialization/deserializedMembers.kt
+compiler/testData/codegen/box/serialization/intrinsicConstFromLibrary.kt
 compiler/testData/codegen/box/serialization/serializedCatch.kt
 compiler/testData/codegen/box/serialization/serializedCharConstant.kt
 compiler/testData/codegen/box/serialization/serializedDoWhile.kt
@@ -839,6 +865,9 @@ compiler/testData/codegen/box/underscoredTypeArguments/lambdaInputType.kt
 compiler/testData/codegen/box/underscoredTypeArguments/react.kt
 compiler/testData/codegen/box/unsignedTypes/varargsOfUnsignedTypes.kt
 compiler/testData/codegen/box/vararg/spreadCopiesArray.kt
+compiler/testData/codegen/box/when/NoWhenBranchMatchedExceptionAfter.kt
+compiler/testData/codegen/box/when/NoWhenBranchMatchedExceptionAfterNullable.kt
+compiler/testData/codegen/box/when/NoWhenBranchMatchedExceptionAfterQualified.kt
 compiler/testData/codegen/box/when/kt83740.kt
 compiler/testData/codegen/boxInline/anonymousObject/anonymousObjectInCallChildren.kt
 compiler/testData/codegen/boxInline/anonymousObject/anonymousObjectInDefault.kt
@@ -1388,6 +1417,7 @@ compiler/testData/codegen/boxInline/suspend/debugMetadataCrossinline.kt
 compiler/testData/codegen/boxInline/suspend/defaultParameter/defaultValueCrossinline.kt
 compiler/testData/codegen/boxInline/suspend/defaultParameter/defaultValueInClass.kt
 compiler/testData/codegen/boxInline/suspend/defaultParameter/defaultValueInline.kt
+compiler/testData/codegen/boxInline/suspend/delegatedPropertiesWithForbidExposingLessVisibleTypesInInline.kt
 compiler/testData/codegen/boxInline/suspend/fileNameInMetadata.kt
 compiler/testData/codegen/boxInline/suspend/inlineClass/kt92303.kt
 compiler/testData/codegen/boxInline/suspend/inlineClass/returnBoxedFromLambda.kt
