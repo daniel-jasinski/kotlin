@@ -59,7 +59,7 @@ internal class JavaConstants(private val file: JavaFile, private val owner: Java
     }
 
     private fun value(name: String): Any? {
-        if (peek() == '@') decline("nested Java annotation")
+        if (peek() == '@') return nested()
         if (peek() == '{') {
             at++
             val list = ArrayList<Any?>()
@@ -79,6 +79,19 @@ internal class JavaConstants(private val file: JavaFile, private val owner: Java
         if (v !is Entry) return v
         enums!![name] = v.desc
         return v.name
+    }
+
+    private fun nested(): AnnotationData {
+        at++
+        val name = arrayListOf(word())
+        while (peek() == '.') { at++; name.add(word()) }
+        val data = AnnotationData("L${scope.resolve(name) ?: decline("missing Java annotation")};")
+        if (peek() != '(') return data
+        val around = enums
+        data.read.putAll(arguments(at + 1, data.enums))
+        at++
+        enums = around
+        return data
     }
 
     // ---- expressions ----

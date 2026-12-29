@@ -48,7 +48,8 @@ them with `javac`. The steps are:
    `JavaConstants.kt` computes constants and annotation arguments.
 3. `Source.kt` and `SourceClass.kt` declare the symbols of the module.
 4. `Bodies.kt`, `Calls.kt`, `Inference.kt` and `Flow.kt` resolve bodies
-   into the typed tree of `Tree.kt`. `Checks.kt` looks for programs that
+   into the typed tree of `Tree.kt`. `Contracts.kt` reads what a function
+   promises its callers. `Checks.kt` looks for programs that
    K2 rejects. `Constants.kt` evaluates constants with the operations
    of K2.
 5. `Closures.kt` finds what local code captures.
@@ -63,6 +64,18 @@ them with `javac`. The steps are:
 A new construct needs a rule for each way K2 can reject it. Without the
 rule, decline. A type that depends on inference can be open until the
 class is written, so read it through `settled`.
+
+New code keeps to rules that resolving bodies in parallel will need. The
+code from before the rules still breaks some of them, such as the one on
+lazy parts:
+
+* The order in which declarations are resolved does not change a result.
+* A body learns about others only through their symbols and through
+  `inferResult`, `inferType`, `constant`, `explicitField` and `contract`.
+* A lazy part of a symbol uses `LazyThreadSafetyMode.PUBLICATION`. A
+  flag for cycles belongs to the resolver that asks, not to the symbol.
+* Options are one immutable object for each compilation.
+* The emitter reads the typed tree and does not write to it.
 
 Class files have the declarations, metadata and generic signatures of K2,
 but not its exact bytes. The known differences are:
@@ -268,7 +281,7 @@ each upstream diagnostics test to the compiler, and each file in
 `testData/soundness`. Those are small programs K2 rejects, with its error
 in the first line. Add one for every new rule. When the compiler accepts
 a module, the stock K2 compiler gets the same sources and classpath
-under the flags of the local check. Its answer is kept in
+with its default settings. Its answer is kept in
 `build/k2-verdicts` under a hash of everything it depends on. The script
 needs the same libraries as `box.sh`, and the scripts share `harness.sh`.
 
@@ -299,6 +312,28 @@ out. A module that depends on another test module is declined, because
 the upstream diagnostics tests resolve such a dependency from source.
 The check says nothing about a module the compiler declines, so its
 weight grows with the number of `ACCEPTED` tests.
+
+## Mutation check
+
+The upstream tests say little about programs that are almost valid. Run
+`bash mutate.sh` from this directory to change one place in each program
+that the compiler accepts, such as a modifier, a type, a name or a line.
+K2 judges every changed program that the compiler still accepts, and the
+JVM verifies the classes of those that K2 accepts too.
+
+```bash
+bash mutate.sh 12 5 compiler/testData/codegen/box/when
+```
+
+The arguments are the number of changes for each program, a seed and test
+data paths. The same arguments give the same changes, so take a new seed
+to look for more. Without a path the script takes the passing box tests
+and the diagnostics tests. `WORKERS` sets the number of threads, 4 by
+default. The run fails when it finds a program that K2 rejects, that
+crashes the compiler or that has a class the JVM refuses. The report
+names the error, the test and the line before and after the change.
+Reduce each find to a small program in `testData/soundness`, or in
+`testData/box` if the program is valid.
 
 ## Upstream comparison
 

@@ -141,6 +141,7 @@ interface ClassInfo {
     val methods: List<ClassFileMethod>
     val fields: List<ClassFileField>
     val annotations: List<AnnotationData>
+    val typeNotes: List<TypeNote>
     val nested: List<String>
 
     /** The names of the components, for a record. */
@@ -149,10 +150,16 @@ interface ClassInfo {
 
 internal fun ClassInfo.method(name: String, desc: String): ClassFileMethod? = methods.find { it.name == name && it.desc == desc }
 
-/** The [TypeNote.index] of what stands on a type parameter. */
+/** The [TypeNote.index] of what stands on a type parameter or a supertype. */
 internal const val BOUNDS = -2
 
+/** The [TypeNote.index] of a bound. The first interface has the number 1, even if there is no class before it. */
+internal fun boundIndex(param: Int, number: Int): Int = BOUNDS - 1 - param * 256 - number
+
+private const val ON_CLASS_PARAMETER = 0x00
 private const val ON_TYPE_PARAMETER = 0x01
+private const val ON_SUPERTYPE = 0x10
+private const val ON_CLASS_BOUND = 0x11
 private const val ON_BOUND = 0x12
 private const val ON_RESULT = 0x14
 private const val ON_PARAMETER = 0x16
@@ -170,6 +177,7 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION), ClassInfo
     override val methods = ArrayList<ClassFileMethod>()
     override val fields = ArrayList<ClassFileField>()
     override val annotations = ArrayList<AnnotationData>()
+    override val typeNotes = ArrayList<TypeNote>(0)
     override val nested = ArrayList<String>()
     override var components: ArrayList<String>? = null
 
@@ -202,6 +210,16 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION), ClassInfo
 
     override fun visitAnnotation(descriptor: String, visible: Boolean): AnnotationVisitor = AnnotationData(descriptor).let { annotations.add(it); Values(it) }
 
+    override fun visitTypeAnnotation(typeRef: Int, typePath: TypePath?, descriptor: String, visible: Boolean): AnnotationVisitor? {
+        val at = TypeReference(typeRef)
+        val index = when (at.sort) {
+            ON_CLASS_PARAMETER, ON_SUPERTYPE -> BOUNDS
+            ON_CLASS_BOUND -> boundIndex(at.typeParameterIndex, at.typeParameterBoundIndex)
+            else -> return null
+        }
+        return AnnotationData(descriptor).let { typeNotes.add(TypeNote(index, typePath?.toString().orEmpty(), it)); Values(it) }
+    }
+
     override fun visitField(access: Int, name: String, descriptor: String, signature: String?, value: Any?): FieldVisitor? {
         val field = ClassFileField(access, name, descriptor, signature, value)
         fields.add(field)
@@ -230,7 +248,8 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION), ClassInfo
                 val index = when (at.sort) {
                     ON_RESULT -> -1
                     ON_PARAMETER -> at.formalParameterIndex
-                    ON_TYPE_PARAMETER, ON_BOUND -> BOUNDS
+                    ON_TYPE_PARAMETER -> BOUNDS
+                    ON_BOUND -> boundIndex(at.typeParameterIndex, at.typeParameterBoundIndex)
                     else -> return null
                 }
                 val data = AnnotationData(descriptor)

@@ -9,6 +9,9 @@ import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.commons.ClassRemapper
 import org.jetbrains.org.objectweb.asm.commons.Remapper
+import org.jetbrains.org.objectweb.asm.commons.SignatureRemapper
+import org.jetbrains.org.objectweb.asm.signature.SignatureReader
+import org.jetbrains.org.objectweb.asm.signature.SignatureVisitor
 
 private const val API = Opcodes.API_VERSION
 
@@ -59,17 +62,20 @@ internal class Copied(val name: String, private val bytes: ByteArray) {
         inner.add(owner)
     }
 
-    /** Writes the class to [to] with every class in [names] under its new name. [tested] gives the class for `is` with a type parameter. */
-    fun write(to: ClassVisitor, names: Map<String, String>, tested: (String) -> String) {
+    /**
+     * Writes the class to [to] with every class in [names] under its new name.
+     * [types] has the signatures for the type parameters around it, and [tested] gives the class for `is` with one of them.
+     */
+    fun write(to: ClassVisitor, target: Int, access: Int, names: Map<String, String>, types: Map<String, String>, tested: (String) -> String) {
         val own = object : ClassVisitor(API, to) {
-            override fun visit(version: Int, access: Int, name: String, signature: String?, superName: String?, interfaces: Array<out String>?) {}
+            override fun visit(version: Int, a: Int, name: String, signature: String?, superName: String?, interfaces: Array<out String>?) = super.visit(target, access, name, signature, superName, interfaces)
             override fun visitOuterClass(owner: String, name: String?, descriptor: String?) {}
             override fun visitInnerClass(name: String, outerName: String?, innerName: String?, access: Int) { if (!isHelper(name) && name !in names.values) super.visitInnerClass(name, outerName, innerName, access) }
             override fun visitAnnotation(descriptor: String, visible: Boolean): AnnotationVisitor = Renamed(super.visitAnnotation(descriptor, visible), names)
             override fun visitMethod(access: Int, name: String, descriptor: String, signature: String?, exceptions: Array<out String>?): MethodVisitor? =
                 if (name.endsWith(FOR_INLINE)) null else super.visitMethod(access, name, descriptor, signature, exceptions)?.let { Reified(it, tested) }
         }
-        ClassReader(bytes).accept(ClassRemapper(own, Names(names)), ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
+        ClassReader(bytes).accept(ClassRemapper(own, Names(names, types)), ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
     }
 
     /** Drops the markers of `is` with a type parameter and tests for the type that the caller gives. */
@@ -116,8 +122,29 @@ internal class Copied(val name: String, private val bytes: ByteArray) {
         override fun visitMultiANewArrayInsn(descriptor: String, dimensions: Int) { flush(); super.visitMultiANewArrayInsn(descriptor, dimensions) }
     }
 
-    private class Names(private val names: Map<String, String>) : Remapper() {
+    private class Names(private val names: Map<String, String>, private val types: Map<String, String>) : Remapper() {
+        /** The type parameters of the class itself, whose signature comes first. */
+        private var own: Set<String>? = null
+
         override fun map(internalName: String): String = names[internalName] ?: internalName
+
+        override fun mapSignature(signature: String?, typeSignature: Boolean): String? = super.mapSignature(signature, typeSignature).also { if (own == null) own = emptySet() }
+
+        override fun createSignatureRemapper(to: SignatureVisitor): SignatureVisitor {
+            val hidden = HashSet(own.orEmpty())
+            if (own == null) own = hidden
+            return object : SignatureRemapper(API, to, this) {
+                override fun visitFormalTypeParameter(name: String) {
+                    hidden.add(name)
+                    super.visitFormalTypeParameter(name)
+                }
+
+                override fun visitTypeVariable(name: String) {
+                    val t = if (name in hidden) null else types[name]
+                    if (t == null) super.visitTypeVariable(name) else SignatureReader(t).acceptType(to)
+                }
+            }
+        }
     }
 
     /** The annotations of K2 give class names as text. */

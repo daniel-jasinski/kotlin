@@ -16,4 +16,7 @@ compiler/testData/codegen/boxJvm/coroutines/varSpilling/cleanup/when.kt
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/copySamOnInline.kt
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/copySamOnInline2.kt
 compiler/testData/codegen/boxJvm/coroutines/tailCallOptimizations/unit/override4.kt
+compiler/testData/codegen/boxInline/signature/typeParametersSubstitution.kt
+compiler/testData/codegen/boxInline/signature/typeParametersSubstitution2.kt
+compiler/testData/codegen/boxInline/suspend/enclodingMethod.kt
 compiler/testData/codegen/boxJvm/when/kt47475.kt

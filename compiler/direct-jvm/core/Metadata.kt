@@ -12,6 +12,7 @@ import org.jetbrains.kotlin.metadata.jvm.deserialization.PackageParts
 import org.jetbrains.kotlin.metadata.jvm.deserialization.serializeToByteArray
 import org.jetbrains.kotlin.metadata.jvm.serialization.JvmStringTable
 import org.jetbrains.kotlin.metadata.serialization.Interner
+import org.jetbrains.kotlin.metadata.serialization.MutableTypeTable
 import org.jetbrains.kotlin.metadata.serialization.MutableVersionRequirementTable
 import org.jetbrains.kotlin.serialization.VersionRequirementUtils
 import org.jetbrains.org.objectweb.asm.ClassVisitor
@@ -36,6 +37,7 @@ private const val PUBLIC_ABI = 0x80
 internal class MetadataWriter(private val emitter: ModuleEmitter, private val gen: ClassGen) {
     private val strings = JvmStringTable()
     private val requirements = MutableVersionRequirementTable()
+    private val types = MutableTypeTable()
 
     /** The type parameters in reach of one declaration. Its own are written by name, the others by number. */
     private inner class Level(val own: List<TypeParam>, val ids: Interner<TypeParam>) {
@@ -58,7 +60,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         when (val t = settled(type)) {
             is ClassType -> {
                 val written = t.written
-                if (!expand && written != null) return alias(written)
+                if (!expand && written?.alias != null) return alias(written)
                 val result = ProtoBuf.Type.newBuilder()
                 val suspends = (t.symbol as? FunctionClass)?.takeIf { it.suspends && !it.reflective }
                 val plain = suspends?.plain(t) ?: t
@@ -66,10 +68,11 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
                 result.className = classId(plain.symbol)
                 fill(result, plain.symbol, plain.args, expand)
                 if (t.nullable) result.nullable = true
+                noted(result, t.notes)
                 if (name != null) result.addAnnotation(parameterName(name))
                 if (t.ext) result.addAnnotation(ProtoBuf.Annotation.newBuilder().setId(strings.getQualifiedClassNameIndex("kotlin/ExtensionFunctionType", false)))
                 if (t.contexts > 0) result.addAnnotation(contextual(t.contexts))
-                if (expand && written != null) result.setAbbreviatedType(alias(written))
+                if (expand && written?.alias != null) result.setAbbreviatedType(alias(written))
                 return result
             }
             is ParamType -> {
@@ -77,6 +80,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
                 if (t.param in own) result.typeParameterName = id(t.param.name) else result.typeParameter = ids.intern(t.param)
                 if (t.definite) result.flags = Flags.getTypeFlags(false, true)
                 if (t.nullable) result.nullable = true
+                noted(result, t.notes)
                 if (name != null) result.addAnnotation(parameterName(name))
                 return result
             }
@@ -93,6 +97,10 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
             is InterType -> decline("intersection type in a signature")
             is VarType -> decline("type is not inferred")
         }
+    }
+
+    private fun noted(result: ProtoBuf.Type.Builder, notes: List<TypeAnnotation>) {
+        for (n in notes) n.note?.let { result.addAnnotation(annotation(it)) }
     }
 
     private fun contextual(count: Int): ProtoBuf.Annotation.Builder {
@@ -125,7 +133,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
 
     private fun Level.alias(w: Written): ProtoBuf.Type.Builder {
         val result = ProtoBuf.Type.newBuilder()
-        result.typeAliasName = strings.getQualifiedClassNameIndex(w.alias.id.removePrefix("/"), false)
+        result.typeAliasName = strings.getQualifiedClassNameIndex(w.alias!!.id.removePrefix("/"), false)
         for (a in w.args) result.addArgument(argument(a, true))
         if (w.nullable) result.nullable = true
         return result
@@ -240,6 +248,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         for (p in f.params.take(f.contexts)) result.addContextReceiverType(local.type(p.type))
         for (p in local.contexts(f.params.take(f.contexts))) result.addContextParameter(p)
         for (p in f.params.drop(f.contexts)) result.addValueParameter(local.valueParam(p, p.default && kind != ProtoBuf.MemberKind.DELEGATION))
+        f.contract?.let { result.setContract(local.contract(it, f.contexts, f.params.size - f.contexts)) }
         val plain = buildString {
             append('(')
             for (t in placed(0, f.receiver, f.params.drop(f.contexts).map { it.type })) append(plainDesc(t) ?: "?")
@@ -256,6 +265,58 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         is ClassType -> t.args.filter { it.variance != Variance.STAR }.flatMap { mentioned(settled(it.type)) }
         is FlexType -> mentioned(t.lower)
         else -> emptyList()
+    }
+
+    /** A function has [contexts] context parameters, which K2 counts after its other [values]. */
+    private fun Level.contract(c: Contract, contexts: Int, values: Int): ProtoBuf.Contract.Builder {
+        fun param(i: Int) = ProtoBuf.Expression.newBuilder().also { it.valueParameterReference = if (i == 0) 0 else if (i <= contexts) values + i else i - contexts }
+        fun flags(e: ProtoBuf.Expression.Builder, flags: Int) { if (e.flags != flags) e.flags = flags }
+        fun condition(x: Condition): ProtoBuf.Expression.Builder = when (x) {
+            is IsTrue -> param(x.param)
+            is IsNull -> param(x.param).also { flags(it, Flags.getContractExpressionFlags(x.negated, true)) }
+            is IsType -> param(x.param).also {
+                it.isInstanceTypeId = types[type(x.type)]
+                flags(it, Flags.getContractExpressionFlags(x.negated, false))
+            }
+            is Opposite -> condition(x.condition).also { flags(it, Flags.IS_NEGATED.invert(it.flags)) }
+            is Combined -> {
+                val left = condition(x.left)
+                // An operand that is a chain of the other operator cannot start this one.
+                val chain = if ((if (x.and) left.orArgumentCount else left.andArgumentCount) == 0) left
+                else ProtoBuf.Expression.newBuilder().also { if (x.and) it.addAndArgument(left) else it.addOrArgument(left) }
+                if (x.and) chain.addAndArgument(condition(x.right)) else chain.addOrArgument(condition(x.right))
+                chain
+            }
+        }
+        val result = ProtoBuf.Contract.newBuilder()
+        for (effect in c.effects) {
+            val e = ProtoBuf.Effect.newBuilder()
+            when (effect) {
+                is CallsInPlace -> {
+                    e.effectType = ProtoBuf.Effect.EffectType.CALLS
+                    e.addEffectConstructorArgument(param(effect.param))
+                    effect.kind?.let { e.kind = it }
+                }
+                is HoldsIn -> {
+                    e.conditionKind = ProtoBuf.Effect.EffectConditionKind.HOLDSIN_CONDITION
+                    e.setConclusionOfConditionalEffect(condition(effect.condition))
+                    e.addEffectConstructorArgument(param(effect.param))
+                }
+                is Returns -> {
+                    e.setConclusionOfConditionalEffect(condition(effect.condition))
+                    e.effectType = if (effect.value == Returned.NOT_NULL) ProtoBuf.Effect.EffectType.RETURNS_NOT_NULL else ProtoBuf.Effect.EffectType.RETURNS_CONSTANT
+                    val value = when (effect.value) {
+                        Returned.TRUE -> ProtoBuf.Expression.ConstantValue.TRUE
+                        Returned.FALSE -> ProtoBuf.Expression.ConstantValue.FALSE
+                        Returned.NULL -> ProtoBuf.Expression.ConstantValue.NULL
+                        else -> null
+                    }
+                    if (value != null) e.addEffectConstructorArgument(ProtoBuf.Expression.newBuilder().also { it.constantValue = value })
+                }
+            }
+            result.addEffect(e)
+        }
+        return result
     }
 
     private fun Level.constructor(f: FunctionSymbol, desc: String): ProtoBuf.Constructor.Builder {
@@ -285,6 +346,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         val isLocal = p.visibility == Visibility.LOCAL
         val getter = if (localDelegate) plain else accessor(!isLocal && (p.customGetter || p.delegated) && p !in gen.fromDelegates, p.visibility, p.getterNotes, p.isInline)
         if (getter != plain) result.getterFlags = getter
+        p.contract?.let { result.setGetterContract(local.contract(it, p.contexts, 0)) }
         if (p.isVar) {
             val body = p.setterFrame?.takeIf { p.setterNode >= 0 }
             val setter = if (localDelegate) plain else accessor(!isLocal && (body != null || p.delegated || p.setterParamNotes.isNotEmpty()), p.setterVisibility, p.setterNotes, p.setterInline)
@@ -413,6 +475,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
             is PropertySymbol -> if (m.enumEntry != null) result.addEnumEntry(ProtoBuf.EnumEntry.newBuilder().setName(id(m.name)).also { e -> for (n in m.notes) e.addAnnotation(annotation(n)) }) else result.addProperty(level.property(m))
         }
         for (n in c.nestedList) result.addNestedClassName(id(n.name))
+        for (a in c.aliases.values) result.addTypeAlias(level.aliasProto(a))
         if (c.modality == Modality.SEALED) for (s in c.sealedInheritors.orEmpty()) result.addSealedSubclassFqName(classId(s))
         c.companion?.let { result.companionObjectName = id(it.name) }
         if (emitter.module.name != JvmProtoBufUtil.DEFAULT_MODULE_NAME) result.setExtension(JvmProtoBuf.classModuleName, id(emitter.module.name))
@@ -424,6 +487,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         }
         for (n in c.notes) result.addAnnotation(annotation(n))
         if (c.kind == ClassKind.INTERFACE) result.setExtension(JvmProtoBuf.jvmClassFlags, JvmFlags.getClassFlags(true, true))
+        types.serialize()?.let { result.typeTable = it }
         requirements.serialize()?.let { result.versionRequirementTable = it }
         return result.build()
     }
@@ -439,6 +503,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         }
         if (emitter.module.name != JvmProtoBufUtil.DEFAULT_MODULE_NAME) result.setExtension(JvmProtoBuf.packageModuleName, id(emitter.module.name))
         for (p in gen.localDelegates) result.addExtension(JvmProtoBuf.packageLocalVariable, level.property(p).build())
+        types.serialize()?.let { result.typeTable = it }
         requirements.serialize()?.let { result.versionRequirementTable = it }
         return result.build()
     }
@@ -448,7 +513,7 @@ internal class MetadataWriter(private val emitter: ModuleEmitter, private val ge
         val local = inner(a.params)
         val flags = Flags.getTypeAliasFlags(false, visibility(a.visibility))
         if (flags != result.flags) result.flags = flags
-        result.name = id(a.id.substringAfterLast('/'))
+        result.name = id(a.id.substringAfterLast('/').substringAfterLast('.'))
         for (p in a.params) result.addTypeParameter(local.param(p))
         result.setUnderlyingType(local.type(a.target, expand = false))
         result.setExpandedType(local.type(a.target))

@@ -1,0 +1,3 @@
+// K2: type inference failed. The value of the type parameter 'K' must be mentioned in input types (argument types, receiver type, or expected t...
+class T(m: MutableMap<String, String>) : MutableMap<String, String> by m
+fun f(m: T) = m.getOrDefault('c', "OK")

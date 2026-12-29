@@ -1,0 +1,3 @@
+// K2: this declaration needs opt-in. Its usage must be marked with '@kotlin.contracts.ExperimentalContracts' or '@OptIn(kotlin.contracts.Experi...
+import kotlin.contracts.*
+fun isStr(x: Any?): Boolean { contract { returns(true) implies (x is String) }; return x is String }

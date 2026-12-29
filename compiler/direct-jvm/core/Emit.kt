@@ -214,7 +214,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (isPrimitive(from)) {
             if (isPrimitive(to)) decline("primitive conversion")
             box(from)
-            return
+            return cast(boxed(from), to)
         }
         if (isPrimitive(to)) return unbox(from, to)
         cast(from, to)
@@ -426,7 +426,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     /** Whether a Java method gives an object for what the program takes for a primitive. It stays one until the code needs the primitive, and can be null. */
     private fun boxedByJava(e: Expr): Boolean = isPrimitive(desc(e.type)) && when (e) {
         is Call -> e.fn.origin == Origin.JAVA && !isBare(e.fn.desc().substringAfter(')'))
-        is GetProp -> e.prop.origin == Origin.JAVA && !isBare(e.prop.javaGetter?.desc()?.substringAfter(')') ?: fieldDesc(e.prop))
+        is GetProp -> e.prop.javaGetter.let { g -> if (g == null) e.prop.origin == Origin.JAVA && !isBare(fieldDesc(e.prop)) else g.origin == Origin.JAVA && !isBare(g.desc().substringAfter(')')) }
         else -> false
     }
 
@@ -659,6 +659,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         if (p.jvmOwner == "kotlin/jvm/JvmClassMappingKt") mappedClass(e)?.let { return it }
         p.javaGetter?.let { return invoke(it, e.dispatch, null, emptyArray(), null, e.viaSuper, emptyList(), null) }
+        if (p.isEntryList) {
+            val (holder, field) = out.entryList(p.owner!!, cls)
+            mv.visitFieldInsn(Opcodes.GETSTATIC, holder, field, ENTRY_LIST)
+            return ENTRY_LIST
+        }
         val owner = p.owner
         if (owner != null && (owner.id == "kotlin/Array" || owner.id in primitiveArrays) && p.name == "size") {
             gen(e.dispatch!!, desc(e.dispatch.type))
@@ -725,7 +730,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val owner = s.owner!!
         if (s.onValue) return gen(e, selfDesc(owner))
         val c = if (e is SuperRef) e.owner else holder(s, visibility, e) ?: receiverClass(e, owner)
-        gen(e, if (owner.id == "kotlin/Array") desc(e.type) else "L${c.jvmName};")
+        gen(e, if (isArray(owner)) desc(e.type) else "L${c.jvmName};")
     }
 
     /** What [dispatch] leaves on the stack. */
@@ -756,8 +761,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             val cloneable = parent.id == "kotlin/Cloneable"
             call(Opcodes.INVOKESPECIAL, if (cloneable) "java/lang/Object" else parent.jvmName, parent.isInterface && !cloneable, dispatch.owner)
         } else if (owner.id == "kotlin/Cloneable") call(Opcodes.INVOKEVIRTUAL, "java/lang/Object", false, caller)
-        else if (owner.isInterface) call(Opcodes.INVOKEINTERFACE, owner.jvmName, true, caller)
-        else call(Opcodes.INVOKEVIRTUAL, if (owner.id == "kotlin/Array" || owner.id in primitiveArrays) "java/lang/Object" else receiverClass(dispatch, owner).jvmName, false, caller)
+        else if (owner.id == "kotlin/Array" || owner.id in primitiveArrays) call(Opcodes.INVOKEVIRTUAL, "java/lang/Object", false, caller)
+        else (if (caller != null) owner else receiverClass(dispatch, owner)).let { c -> call(if (c.isInterface) Opcodes.INVOKEINTERFACE else Opcodes.INVOKEVIRTUAL, c.jvmName, c.isInterface, caller) }
     }
 
     /** Changes the arguments on the stack from the types of one method to those of another. */
@@ -768,10 +773,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         for (i in from until have.size) { load(have[i], slots[i]); coerce(have[i], want[i]) }
     }
 
-    /** The class to name in a call: a public subclass at hand when Java keeps the declaring class to its package. */
+    /** The class to name in a call, which is that of the receiver. The class that declares the member can be out of reach here. */
     private fun receiverClass(e: Expr, owner: ClassSymbol): ClassSymbol {
-        if (owner.origin != Origin.JAVA || owner.isInterface || owner.visibility == Visibility.PUBLIC) return owner
-        return kotlin(e.type).classType?.symbol?.takeIf { !it.isInterface && it.ancestry.containsKey(owner) } ?: owner
+        if (owner.origin == Origin.BUILTIN || owner.origin == Origin.JAVA && owner.visibility == Visibility.PUBLIC) return owner
+        val type = kotlin(e.type)
+        return (type as? ClassType ?: (type as? FlexType)?.lower as? ClassType)?.symbol?.takeIf { it.origin != Origin.BUILTIN && it.ancestry.containsKey(owner) } ?: owner
     }
 
     /**
@@ -1501,9 +1507,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         mv.visitJumpInsn(Opcodes.GOTO, start)
         mv.visitLabel(end)
         load(OBJECT, array)
+        // A reified element type can turn out to be one that is not the bound of the parameter.
+        if (isReified((kotlin(e.type)).classType?.args?.singleOrNull()?.type)) return OBJECT
         cast(OBJECT, d)
         return d
     }
+
+    private fun isReified(t: Type?): Boolean = t is ParamType && t.param.reified
 
     // ---- type tests ----
 
@@ -2271,10 +2281,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (body != null && e.bound != null && e.bound.real !is GetLocal && e.bound.real !is Const) decline("receiver beside captured variables")
         if (outer != null) coerce(self(outer), "L${outer.jvmName};")
         if (body != null) for (l in body.captures) loadRaw(l)
-        if (e.bound != null) hold(OBJECT) { hold(OBJECT) { gen(e.bound, OBJECT) } }
+        if (e.bound != null) hold(OBJECT) { hold(OBJECT) { bound(e.bound, e.receiver!!.type) } }
         special(name, "<init>", "(" + (if (body == null) "" else cls.capturedFields(body, outer).joinToString("") { it.second }) + (if (e.bound == null) "" else OBJECT) + ")V")
         return result
     }
+
+    /** A value from Java must not be null when the function does not take null. */
+    private fun bound(e: Expr, taken: Type) = if (taken === e.type) gen(e, OBJECT) else arg(e, taken, OBJECT)
 
     private fun propertyRef(e: PropertyRef): String {
         val name = out.propertyReference(e, cls, this)
@@ -2283,7 +2296,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (e.bound == null) { mv.visitFieldInsn(Opcodes.GETSTATIC, name, "INSTANCE", "L$name;"); return "L$name;" }
         type(Opcodes.NEW, name)
         op(Opcodes.DUP)
-        hold(OBJECT) { hold(OBJECT) { gen(e.bound, OBJECT) } }
+        hold(OBJECT) { hold(OBJECT) { bound(e.bound, e.taken ?: e.bound.type) } }
         special(name, "<init>", "($OBJECT)V")
         return "L$name;"
     }
@@ -2476,15 +2489,18 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val result = shape.substringAfter(')')
         val reified = HashMap<String, Type>()
         for ((i, p) in params.withIndex()) if (p.reified) reified[p.name] = kotlin(typeArgs[i])
-        if (code.catches) isolated(result) { copy(code, base, lambdas, handed, reified, result, suspends) } else copy(code, base, lambdas, handed, reified, result, suspends)
+        val copies = if (code.nameless.isEmpty()) emptyMap() else {
+            val given = params.indices.associate { params[it].name to kotlin(typeArgs[it]) }
+            out.copies(code.nameless, node.name.removeSuffix(FOR_INLINE).removeSuffix("\$default"), cls, this, given, reified)
+        }
+        if (code.catches) isolated(result) { copy(code, base, lambdas, handed, reified, copies, result, suspends) } else copy(code, base, lambdas, handed, reified, copies, result, suspends)
         lastLine = -1
         return result
     }
 
     /** The parameters in [handed] are parameters of the inline function around this one. It has checked them, and K2 allows them no other use than a call. */
-    private fun copy(code: InlineCode, base: Int, lambdas: Map<Int, InlineLambda>, handed: Set<Int>, reified: Map<String, Type>, result: String, suspends: Boolean) {
+    private fun copy(code: InlineCode, base: Int, lambdas: Map<Int, InlineLambda>, handed: Set<Int>, reified: Map<String, Type>, copies: Map<String, String>, result: String, suspends: Boolean) {
         val node = code.node
-        val copies = if (code.nameless.isEmpty()) emptyMap() else out.copies(code.nameless, node.name.removeSuffix(FOR_INLINE).removeSuffix("\$default"), cls, this, reified)
         val labels = HashMap<LabelNode, Label>()
         fun label(n: LabelNode) = labels.getOrPut(n) { Mark() }
         for (t in node.tryCatchBlocks) mv.visitTryCatchBlock(label(t.start), label(t.end), label(t.handler), t.type)

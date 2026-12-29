@@ -13,6 +13,9 @@ sealed class Expr {
     /** For a condition, what is known when it holds and when it does not. */
     var yes: Flow? = null
     var no: Flow? = null
+
+    /** For a value that can be null, what is known when it is not. */
+    var present: Facts = emptyList()
 }
 
 class Const(val value: Any?, override var type: Type) : Expr()
@@ -26,6 +29,9 @@ class GetProp(val prop: PropertySymbol, val dispatch: Expr?, val receiver: Expr?
     var declared: Type? = null
     var owner: ClassType? = null
     var contexts: List<Expr> = emptyList()
+
+    /** Whether the constructor has not given the property a value here. */
+    var unset = false
 }
 class SetProp(val prop: PropertySymbol, val dispatch: Expr?, val receiver: Expr?, val value: Expr, val viaSuper: Boolean = false) : Expr() {
     override var type: Type = Builtins.unit
@@ -60,9 +66,6 @@ class ArrayOf(val element: Type, val items: List<Expr>, val spread: BooleanArray
     var taken = element
 }
 class Block(val body: List<Expr>, override var type: Type) : Expr() {
-    /** For a safe call, what a non-null result says is not null. */
-    var safeFacts: Facts = emptyList()
-
     /** For a safe call, the test of its receiver, which the block ends with. */
     var safeCall: If? = null
 }
@@ -139,6 +142,9 @@ class PropertyRef(val prop: PropertySymbol, val bound: Expr?, override var type:
     var owner: ClassType? = null
     var holder: ClassSymbol? = null
     var name = ""
+
+    /** The type that the [bound] value has to have. */
+    var taken: Type? = null
 }
 class SamWrap(val value: Expr, override var type: Type) : Expr()
 

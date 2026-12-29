@@ -64,7 +64,7 @@ class JavaSources(private val module: Module, private val library: Library, file
         else -> library.isScopeMarker(desc)
     }
 
-    override fun marksTypes(name: String): Boolean = if (name in kotlin) decline("Kotlin annotation in a Java source") else super.marksTypes(name)
+    override fun marksTypes(name: String): Boolean = if (name !in kotlin) super.marksTypes(name) else if (saysNullness(name)) decline("Kotlin annotation in a Java source") else false
 
     /** The class [name] that [owner] declares or inherits. */
     fun member(owner: String, name: String): String? {
@@ -220,7 +220,6 @@ internal class JavaScope(private val sources: JavaSources, private val file: Jav
         for (p in list) {
             sb.append(p.name).append(':')
             for ((i, b) in p.bounds.withIndex()) {
-                if (hasNotes(b)) decline("annotated bound of a Java type parameter")
                 val at = sb.length
                 signature(b, sb)
                 val isClass = sb[at] == 'T' || !isInterface(sb.substring(at + 1).substringBefore('<').substringBefore(';'))
@@ -230,6 +229,15 @@ internal class JavaScope(private val sources: JavaSources, private val file: Jav
             if (p.bounds.isEmpty()) sb.append("Ljava/lang/Object;")
         }
         sb.append('>')
+    }
+
+    /** What stands on the bounds of the type parameters. */
+    fun boundNotes(list: List<JavaTypeParam>, into: ArrayList<TypeNote>) {
+        for ((at, p) in list.withIndex()) if (p.bounds.any(::hasNotes)) {
+            val first = p.bounds[0]
+            val shift = if (first is JavaNamed && !(first.parts.size == 1 && param(first.parts[0].name) != null) && isInterface(StringBuilder().also { desc(first, it) }.let { it.substring(1, it.length - 1) })) 1 else 0
+            for ((i, b) in p.bounds.withIndex()) typeNotes(b, boundIndex(at, i + shift), "", into)
+        }
     }
 
     private fun isInterface(name: String): Boolean = sources.classByJavaName(name)?.isInterface ?: decline("unresolved Java type $name")
@@ -335,6 +343,13 @@ class JavaShape(private val d: JavaDeclaration, private val sources: JavaSources
 
     override val annotations: List<AnnotationData> by lazy(LazyThreadSafetyMode.PUBLICATION) { d.notes.mapNotNull(header::annotation) }
 
+    override val typeNotes: List<TypeNote> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val result = ArrayList<TypeNote>(0)
+        header.boundNotes(d.typeParams, result)
+        for (t in d.interfaces + listOfNotNull(d.superclass)) header.typeNotes(t, BOUNDS, "", result)
+        result
+    }
+
     override val methods: List<ClassFileMethod> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val result = ArrayList<ClassFileMethod>(d.methods.size + 2)
         for (m in d.methods) if (m.result != null) result.add(method(m.name, m.access, m.notes, m.typeParams, m.params, m.result, m.hasDefault))
@@ -381,6 +396,7 @@ class JavaShape(private val d: JavaDeclaration, private val sources: JavaSources
         for ((i, p) in params.withIndex()) if (p.notes.isNotEmpty()) m.paramAnnotations[i] = p.notes.mapNotNullTo(ArrayList(), scope::annotation)
         val inner = ArrayList<TypeNote>(0)
         onType(result, notes, -1, scope, inner)
+        scope.boundNotes(typeParams, inner)
         for ((i, p) in params.withIndex()) onType(p.type, p.notes, i, scope, inner)
         m.typeNotes = inner
         return m

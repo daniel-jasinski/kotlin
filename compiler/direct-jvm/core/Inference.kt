@@ -1,16 +1,57 @@
 package org.jetbrains.kotlin.direct
 
-class InferVar(val param: TypeParam) {
+class InferVar(val param: TypeParam, private val callee: CallableSymbol? = null) {
     val lowers = ArrayList<Type>(2)
     val uppers = ArrayList<Type>(2)
     val equals = ArrayList<Type>(1)
     var fixed: Type? = null
+
+    /** Values that Java takes for the variable or for null. They leave null out if something else says what the variable is. */
+    val loose = ArrayList<Type>(0)
+
+    /**
+     * Type parameters whose values are passed for the variable or for null. The
+     * variable is then the parameter itself rather than its part without null,
+     * if that agrees with everything else.
+     */
+    val preferred = ArrayList<Type>(0)
+
+    /** Whether the result of the call says more than "something like this" of the variable, so that its exact type matters. */
+    val exact: Boolean get() = callee != null && callee.fixes(param)
 
     /** How many of the [uppers] are the bounds of the type parameter. They come first. */
     var bounds = 0
     val type = VarType(this, false)
     override fun toString() = "_${param.name}"
 }
+
+/** Whether the type parameter is, in what a call gives, an argument that has to be met exactly. */
+private fun CallableSymbol.fixes(p: TypeParam): Boolean {
+    if (this is FunctionSymbol && isConstructor) return p.variance != Variance.OUT
+    val result = if (this is FunctionSymbol) result else (this as PropertySymbol).type
+    if (result.meets(p) || p.bounds.any { it is ParamType && result.meets(it.param) }) return true
+    val dependent = LinkedHashMap<TypeParam, Type?>()
+    fun collect(q: TypeParam) {
+        for (r in typeParams) if (r !== p && r !in dependent) {
+            val bound = r.bounds.firstOrNull { b -> mentionsParam(b) { it === q } } ?: continue
+            dependent[r] = bound.takeIf { it !is ParamType }
+            collect(r)
+        }
+    }
+    collect(p)
+    if (dependent.keys.any { result.meets(it) }) return true
+    var last = p
+    return dependent.any { (q, bound) -> (bound == null || bound.meets(last)).also { last = q } } && dependent.keys.any { q -> result.holds(q) }
+}
+
+private fun Type.meets(p: TypeParam, out: Boolean = true): Boolean = this is ClassType && args.indices.any { i ->
+    val a = args[i]
+    if (a.variance == Variance.STAR || a.type.nullable) return@any false
+    val covariant = out && (symbol.params[i].variance == Variance.OUT || a.variance == Variance.OUT)
+    a.type.let { it is ParamType && it.param === p } && !covariant || a.type.meets(p, covariant)
+}
+
+private fun Type.holds(p: TypeParam): Boolean = this is ParamType && param === p && !nullable || this is ClassType && args.any { it.variance != Variance.STAR && it.type.holds(p) }
 
 /**
  * Subtyping with inference variables. A question about a variable adds a
@@ -21,6 +62,9 @@ class Infer {
     private val undo = ArrayList<ArrayList<Type>>()
     private val fixes = ArrayList<InferVar>()
     private var depth = 0
+
+    /** Variables that the body of a lambda still has to determine. */
+    val builders = HashSet<InferVar>()
 
     class Mark(val constraints: Int, val fixes: Int)
 
@@ -66,8 +110,11 @@ class Infer {
 
     private fun upper(v: InferVar, t: Type): Boolean {
         if (t is VarType && t.v === v) return true
-        if (t in v.uppers) return true
+        // What a use asks for counts, also when it is no more than the declared bound.
+        val at = v.uppers.lastIndexOf(t)
+        if (at >= 0 && at >= v.bounds) return true
         push(v.uppers, t)
+        if (at >= 0) return true
         return v.lowers.indices.all { sub(v.lowers[it], t) } && v.equals.indices.all { sub(v.equals[it], t) }
     }
 
@@ -75,7 +122,7 @@ class Infer {
         if (t is VarType && t.v === v) return true
         if (t in v.equals) return true
         push(v.equals, t)
-        if (t is VarType && v.type !in t.v.equals) push(t.v.equals, v.type)
+        if (t is VarType && !t.nullable && !t.definite && v.type !in t.v.equals) push(t.v.equals, v.type)
         return v.lowers.indices.all { sub(v.lowers[it], t) } && v.uppers.indices.all { sub(t, v.uppers[it]) } &&
             v.equals.indices.all { v.equals[it] === t || equal(v.equals[it], t) }
     }
@@ -97,7 +144,13 @@ class Infer {
                 p.variance == q.variance && (p.variance == Variance.STAR || equal(p.type, q.type))
             }
         }
-        if (a is FlexType || b is FlexType) return sub(a, b) && sub(b, a)
+        if (a is FlexType || b is FlexType) {
+            // A variable of Java that has to be a type is that type.
+            val v = ((a as? FlexType)?.lower as? VarType ?: (b as? FlexType)?.lower as? VarType)
+            val t = if (a is FlexType) b else a
+            if (v != null && t !is FlexType && !admitsNull(t)) mark().let { m -> if (exact(v.v, t)) return true; rollback(m) }
+            return sub(a, b) && sub(b, a)
+        }
         if (a is LitType || b is LitType) return fits(a, b)
         return false
     }
@@ -120,15 +173,20 @@ class Infer {
 
     private fun subtype(a: Type, b: Type): Boolean {
         if (a == b) return true
-        if (b is FlexType && b.lower is VarType && a !is FlexType && (a.nullable || a is VarType && !a.definite)) return lower(b.lower.v, a)
+        if (b is FlexType && b.lower is VarType && a !is FlexType && a !is InterType) return if (a is VarType && a.definite) sub(a, b.upper)
+            else if (a is LitType || a is CapturedType || a.mentionsVar()) lower(b.lower.v, a)
+            else { if (a.nullable) push(b.lower.v.loose, a); lower(b.lower.v, flexible(definite(a), a.with(true))) }
         if (b is FlexType) return if (a is FlexType) sub(a.lower, b.upper) else sub(a, b.upper)
         if (a is FlexType) return if (b is VarType && !b.nullable && !b.definite) lower(b.v, a) else sub(a.lower, b)
         if (b is VarType) {
             if (a is VarType && a.v === b.v) return !a.nullable || b.nullable
             // Null can be a value of the variable itself, which says nothing about [b].
             if (a is VarType && b.nullable) return lower(b.v, definite(a)) && (a.nullable || a.definite || upper(a.v, b))
-            if (b.nullable) return lower(b.v, notNullPart(a))
-            if (b.definite) return !(a.nullable || a is ParamType && admitsNull(a)) && lower(b.v, a)
+            if (b.nullable) {
+                if (a is ParamType && !a.definite && admitsNull(a) && b.v.exact) push(b.v.preferred, a.with(false))
+                return lower(b.v, definite(a))
+            }
+            if (b.definite) return !(a.nullable || a is ParamType && admitsNull(a)) && lower(b.v, a) && (a !is VarType || a.definite || upper(a.v, b))
             val both = lower(b.v, a)
             return both && (a !is VarType || a.nullable || a.definite || upper(a.v, b))
         }
@@ -144,7 +202,11 @@ class Infer {
         if (a is CapturedType) {
             if (b is CapturedType && b.arg === a.arg) return !a.nullable || b.nullable
             if (b is CapturedType && b.lower != null) return sub(a, b.lower!!)
-            return (!a.nullable || takesNull(b)) && sub(a.upper, b)
+            if (a.nullable && !takesNull(b)) return false
+            val m = mark()
+            if (sub(a.upper, b)) return true
+            rollback(m)
+            return a.exact?.let { sub(it, b) } == true
         }
         if (b is CapturedType) return b.lower?.let { sub(a, if (b.nullable) it.with(true) else it) } ?: false
         if (a is ParamType) {
@@ -190,9 +252,6 @@ class Infer {
         else -> admitsNull(t)
     }
 
-    /** The type without its null, keeping a type parameter that has none written. */
-    private fun notNullPart(t: Type): Type = if (t is ParamType && !t.nullable) t else t.with(false)
-
     /** [t] seen as an instance of its supertype [target]. */
     fun view(t: ClassType, target: ClassSymbol): ClassType? {
         if (t.symbol === target) return t
@@ -226,16 +285,22 @@ class Infer {
         val lowers = v.lowers.map { zonk(it) }.filter { !it.mentionsVar() }
         val uppers = v.uppers.map { zonk(it) }.filter { !it.mentionsVar() }
         if (lowers.isNotEmpty()) {
-            val joined = join(lowers)
+            if (v.preferred.isNotEmpty()) approximate(join(lowers + v.preferred), true).let { if (check { agrees(v, it) }) return it }
+            // `x ?: emptySet()` is a Set of what x has, whatever the call could have returned.
+            val open = v.lowers.map { zonk(it) }.filter { t -> (t is ClassType || t is FlexType) && t.mentionsVar() && undetermined(t, v) }
+            // What a generic function reference is cannot follow from values beside it that take other inputs.
+            if (open.any { t -> (t.classType?.symbol as? FunctionClass)?.reflective == true && lowers.none { it.classType?.symbol is FunctionClass && it.classType!!.args.size == t.classType!!.args.size } }) decline("not enough information to infer a type")
+            val joined = (if (open.isEmpty()) join(lowers) else join(lowers + open).also { if (it.mentionsVar()) return null }).let { if (v.loose.isEmpty() && v.lowers.none { t -> zonk(t).let { it is VarType && it.nullable } }) it else it.with(true) }
             if (joined is LitType) {
                 uppers.firstOrNull { it is ClassType && (it.symbol.id in primitives || it.symbol.id in unsignedIntegers) && joined.fits(it) }?.let { return it.with(joined.nullable) }
                 return joined.default()
             }
             // Null alone does not say what the variable is, if a use of the result does.
-            if (joined == Builtins.nothingOrNull) v.uppers.drop(v.bounds).map { zonk(it) }.filter { !it.mentionsVar() && it != Builtins.anyOrNull }.let { asked ->
+            if (joined == Builtins.nothingOrNull && v.loose.isEmpty()) v.uppers.drop(v.bounds).map { zonk(it) }.filter { !it.mentionsVar() && it != Builtins.anyOrNull }.let { asked ->
                 asked.firstOrNull { u -> asked.all { it === u || check { sub(u, it) } } }?.let { return it }
             }
-            return approximate(joined, true)
+            // Other variables can depend on what the captured type stands for.
+            return approximate(joined, true).let { t -> if (t === joined || check { agrees(v, t) }) t else joined }
         }
         // The declared bound of a parameter says what it can be, not what it is.
         if (v.uppers.drop(v.bounds).none { u -> zonk(u).let { !it.mentionsVar() } }) return null
@@ -246,9 +311,21 @@ class Infer {
         return real.firstOrNull { u -> real.all { it === u || check { sub(u, it) } } } ?: if (real.count { it is ClassType && !it.symbol.isInterface } > 1) null else InterType(real)
     }
 
+    /** Whether nothing says anything about any of the variables in the type but the choice for [asking]. */
+    private fun undetermined(t: Type, asking: InferVar): Boolean = when (t) {
+        is VarType -> t.v !== asking && t.v !in builders && t.v.equals.isEmpty() && t.v.lowers.isEmpty() && t.v.uppers.size <= t.v.bounds
+        is ClassType -> t.args.all { undetermined(it.type, asking) }
+        is FlexType -> undetermined(t.lower, asking) && undetermined(t.upper, asking)
+        else -> true
+    }
+
     fun fix(v: InferVar, t: Type): Boolean {
         v.fixed = t
         fixes.add(v)
+        return agrees(v, t)
+    }
+
+    private fun agrees(v: InferVar, t: Type): Boolean {
         return v.lowers.indices.all { sub(v.lowers[it], t) } && v.uppers.indices.all { sub(t, v.uppers[it]) } && v.equals.indices.all { equal(v.equals[it], t) }
     }
 
@@ -277,9 +354,9 @@ class Infer {
         var plain = rest.filter { it !is LitType }.map { it.with(false) }.distinct()
         if (lits.isNotEmpty()) {
             val number = plain.filterIsInstance<ClassType>().singleOrNull { it.symbol.id in integers || it.symbol.id in unsignedIntegers }
-            if (number == null || lits.any { !it.fits(number) }) plain = (plain + lits.map { it.default().with(false) }).distinct()
+            if (number == null || lits.any { it.unsigned != (number.symbol.id in unsignedIntegers) || !it.fits(number) }) plain = (plain + lits.map { it.default().with(false) }).distinct()
         }
-        val best = plain.firstOrNull { u -> plain.all { it === u || check { sub(it, u) } } }
+        val best = plain.firstOrNull { u -> !u.mentionsVar() && plain.all { it === u || check { sub(it, u) } } }
         val result = best ?: joinClasses(plain.map { if (it is FlexType) it.lower else it })
         val full = if (nullable) result.with(true) else result
         return if (flexible && full !is FlexType && !nullable) FlexType(full, full.with(true)) else if (promised) promised(full) else if (full is FlexType && !flexible) flexible(definite(full), full.upper) else full
@@ -319,7 +396,8 @@ class Infer {
     private fun joinArgs(symbol: ClassSymbol, views: List<ClassType>): ClassType {
         if (symbol.params.isEmpty()) return symbol.plain(false)
         val args = symbol.params.indices.map { i ->
-            val column = views.map { it.args[i] }
+            // What is not known yet can be anything, so it does not take part.
+            val column = views.map { it.args[i] }.let { all -> all.filter { it.type !is VarType }.ifEmpty { all } }
             if (column.all { it == column[0] }) return@map column[0]
             if (checked && column.all { a -> a.type.let { it is CapturedType && it.arg.variance == Variance.STAR } }) return@map Arg(Variance.STAR, Builtins.anyOrNull)
             if (joining > 3) return@map Arg(Variance.STAR, Builtins.anyOrNull)
@@ -337,6 +415,9 @@ class Infer {
         return ClassType(symbol, args, false)
     }
 
+    private fun starSays(p: TypeParam, upper: Type): Boolean =
+        if (upper == Builtins.anyOrNull) p.bounds.all { it == upper } else p.bounds.any { it == upper || mentionsParam(it) { true } }
+
     /** Replaces captured types by the nearest type that can be written. */
     fun approximate(t: Type, up: Boolean): Type {
         if (!t.mentionsCaptured()) return t
@@ -350,11 +431,11 @@ class Infer {
                 val inner = a.type
                 val declared = t.symbol.params[i].variance
                 when {
-                    // A star says no more than the bound of the parameter, which can be narrower than that of the captured one.
+                    // A star says no more than the bound of the parameter, which can differ from that of the captured one.
                     inner is CapturedType && a.variance == Variance.INV && declared == Variance.INV && !inner.nullable ->
-                        if (inner.arg.variance == Variance.STAR && inner.upper == Builtins.anyOrNull && t.symbol.params[i].bounds.any { it != Builtins.anyOrNull }) Arg(Variance.OUT, inner.upper) else inner.arg
+                        if (inner.arg.variance == Variance.STAR && !starSays(t.symbol.params[i], inner.upper)) Arg(Variance.OUT, approximate(inner.upper, true)) else inner.arg
                     declared == Variance.OUT || a.variance == Variance.OUT -> Arg(a.variance, approximate(inner, up))
-                    declared == Variance.IN || a.variance == Variance.IN -> Arg(a.variance, approximate(inner, !up))
+                    declared == Variance.IN || a.variance == Variance.IN -> approximate(inner, !up).let { if (it == Builtins.nothing || it is FlexType && it.lower == Builtins.nothing) Arg(Variance.STAR, Builtins.anyOrNull) else Arg(a.variance, it) }
                     else -> Arg(Variance.OUT, approximate(inner, true))
                 }
             }, t.nullable, t.ext, contexts = t.contexts)

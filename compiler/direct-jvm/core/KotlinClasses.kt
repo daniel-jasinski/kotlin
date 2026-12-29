@@ -11,6 +11,7 @@ import org.jetbrains.kotlin.metadata.deserialization.abbreviatedType
 import org.jetbrains.kotlin.metadata.deserialization.flexibleUpperBound
 import org.jetbrains.kotlin.metadata.deserialization.outerType
 import org.jetbrains.kotlin.metadata.deserialization.receiverType
+import org.jetbrains.kotlin.metadata.deserialization.expandedType
 import org.jetbrains.kotlin.metadata.deserialization.returnType
 import org.jetbrains.kotlin.metadata.deserialization.supertypes
 import org.jetbrains.kotlin.metadata.deserialization.type
@@ -90,6 +91,17 @@ class ProtoSource(
             else -> Arg(Variance.INV, type(a.type(table)!!))
         }
     }
+
+    /** The type that an alias stands for. Its annotations go wherever the alias does. */
+    fun aliased(p: ProtoBuf.Type, scope: Scope): Type {
+        if (noted(p)) decline("annotated type in an alias of a library")
+        return scope.type(p)
+    }
+
+    private fun noted(p: ProtoBuf.Type): Boolean = annotated(p) { names.getQualifiedClassName(it.id) !in structural } || p.argumentList.any { a -> a.type(table)?.let { noted(it) } == true }
+
+    /** Annotations that say what a type is. */
+    private val structural = setOf("kotlin/ExtensionFunctionType", CONTEXTUAL, "kotlin/ParameterName", "kotlin/UnsafeVariance")
 
     /** Compilers before annotations became part of the core format write them as an extension. */
     private fun annotated(p: ProtoBuf.Type, test: (ProtoBuf.Annotation) -> Boolean): Boolean =
@@ -207,7 +219,7 @@ class ProtoSource(
         symbol.isStatic = Flags.IS_STATIC_FUNCTION.get(f.flags)
         symbol.stableNames = !Flags.IS_FUNCTION_WITH_NON_STABLE_PARAMETER_NAMES.get(f.flags)
         symbol.jvmOwner = owner?.jvmName ?: facade
-        if (f.hasContract()) symbol.contract = f.contract to this
+        if (f.hasContract()) symbol.contracted = lazy(LazyThreadSafetyMode.PUBLICATION) { ContractLoader(table, symbol.contexts, symbol.params.map { it.type }, symbol.receiver) { scope.type(it) }.load(f.contract) }
         if (file != null) {
             val signature = JvmProtoBufUtil.getJvmMethodSignature(f, names, table)
             if (signature != null) {
@@ -250,6 +262,7 @@ class ProtoSource(
         symbol.delegated = Flags.IS_DELEGATED.get(p.flags)
         symbol.setterVisibility = if (p.hasSetterFlags()) visibility(p.setterFlags) else symbol.visibility
         symbol.customGetter = p.hasGetterFlags() && Flags.IS_NOT_DEFAULT.get(p.getterFlags)
+        if (p.hasGetterContract()) symbol.contracted = lazy(LazyThreadSafetyMode.PUBLICATION) { ContractLoader(table, symbol.contexts, symbol.contextParams.map { it.type }, symbol.receiver) { scope.type(it) }.load(p.getterContract) }
         symbol.jvmOwner = owner?.jvmName ?: facade
         if (file == null) {
             annotate(symbol, p.getExtension(BuiltInSerializerProtocol.propertyAnnotation).map(::data))
@@ -361,8 +374,7 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     override val ownScopeMarkers: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { source.scopeMarkers(source.classAnnotations(proto)) }
     override val optIn: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { source.optIn(source.classAnnotations(proto)) + outer?.optIn.orEmpty() }
     override val subclassOptIn: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        val markers = source.classAnnotations(proto).find { it.desc == "Lkotlin/SubclassOptInRequired;" }?.values?.get("markerClass") as List<*>?
-        markers.orEmpty().map { it.toString() }.filter { library.isOptInMarker(it) }.map { it.removeSurrounding("L", ";") }
+        library.subclassMarkers(source.classAnnotations(proto))
     }
     override val jvmName: String = if (origin == Origin.BUILTIN) {
         val mapped = JavaToKotlinClassMap.mapKotlinToJava(FqNameUnsafe(id.replace('/', '.')))
@@ -377,14 +389,25 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
         val list = proto.supertypes(source.table).mapTo(ArrayList()) { scope.type(it) as ClassType }
         // Java makes some builtin classes serializable, which their Kotlin declaration does not say.
         if (origin == Origin.BUILTIN && JvmBuiltInsSignatures.isSerializableInJava(FqNameUnsafe(id.replace('/', '.')))) library.classOrNull("java/io/Serializable")?.let { list.add(it.plain(false)) }
+        if (isArray(this)) library.classOrNull("kotlin/Cloneable")?.let { list.add(it.plain(false)) }
         list.ifEmpty { if (id == "kotlin/Any" || id == "kotlin/Nothing") emptyList() else listOf(Builtins.any) }
     }
     override val constructors: List<FunctionSymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) { proto.constructorList.map { source.constructor(it, this) } }
     private val functions: Map<String, List<FunctionSymbol>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        proto.functionList.map { source.function(it, this) }.groupBy { it.name }
+        val declared = proto.functionList.map { source.function(it, this) }
+        (if (isArray(this)) declared + copying() else declared).groupBy { it.name }
     }
     private val properties: Map<String, List<PropertySymbol>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         proto.propertyList.map { source.property(it, this) }.groupBy { it.name }
+    }
+
+    /** The `clone` of an array, which its declaration leaves out. */
+    private fun copying() = FunctionSymbol("clone").also {
+        it.owner = this
+        it.origin = origin
+        it.isOverride = true
+        it.result = self
+        it.jvmDesc = "()Ljava/lang/Object;"
     }
 
     /** JDK methods a mapped class has beyond its Kotlin declaration, such as `List.stream`. */
@@ -399,6 +422,15 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     private val nestedNames = proto.nestedClassNameList.mapTo(HashSet()) { source.names.getString(it) }
     private val entryNames = proto.enumEntryList.map { source.names.getString(it.name) }
     override fun nested(name: String): ClassSymbol? = if (name in nestedNames) library.classOrNull("$id.$name") else null
+    private val aliases: Map<String, AliasSymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        proto.typeAliasList.associate { a ->
+            val name = source.names.getString(a.name)
+            val inner = source.scope(a.typeParameterList, scope)
+            name to AliasSymbol("$id.$name", inner.own) { source.aliased(a.expandedType(source.table), inner) }
+                .also { it.owner = this; it.optIn = source.optIn(a); it.scopeMarkers = source.scopeMarkers(a); it.visibility = source.visibility(a.flags) }
+        }
+    }
+    override fun alias(name: String): AliasSymbol? = if (proto.typeAliasCount == 0) null else aliases[name]
     override val companion: ClassSymbol? get() = if (proto.hasCompanionObjectName()) nested(source.names.getString(proto.companionObjectName)) else null
     override val memberNames: Set<String> get() = functions.keys + properties.keys
     override val entries: List<PropertySymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -418,18 +450,33 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
             }
         }
     }
+    override fun staticFunctions(name: String): List<FunctionSymbol> = if (kind != ClassKind.ENUM) emptyList() else enumFunctions.filter { it.name == name }
+
+    /** `values` and `valueOf`, which the metadata leaves out. */
+    private val enumFunctions: List<FunctionSymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        listOf(enumFunction("values", Builtins.array(self), emptyList(), "()[L$jvmName;"), enumFunction("valueOf", self, listOf(Param("value", Builtins.string)), "(Ljava/lang/String;)L$jvmName;"))
+    }
+
+    private fun enumFunction(name: String, result: Type, params: List<Param>, desc: String) = FunctionSymbol(name).also {
+        it.owner = this
+        it.origin = origin
+        it.result = result
+        it.params = params
+        it.isStatic = true
+        it.jvmOwner = jvmName
+        it.jvmDesc = desc
+    }
+
     override fun staticProperties(name: String): List<PropertySymbol> =
         if (name in entryNames) entries.filter { it.name == name } else if (name == "entries") listOfNotNull(allEntries) else emptyList()
 
-    /** The list of an enum class whose compiler already wrote one. */
+    /** The list of the constants of an enum class. */
     private val allEntries: PropertySymbol? by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        if (!Flags.HAS_ENUM_ENTRIES.get(proto.flags) || source.file?.method("getEntries", "()Lkotlin/enums/EnumEntries;") == null) null
-        else PropertySymbol("entries").also {
-            it.owner = this
-            it.origin = origin
-            it.type = ClassType(library.classOrNull("kotlin/enums/EnumEntries")!!, listOf(Arg(Variance.INV, self)), false)
-            it.isStatic = true
-            it.jvmOwner = jvmName
+        if (kind != ClassKind.ENUM) null
+        else if (!Flags.HAS_ENUM_ENTRIES.get(proto.flags)) entryList(this, library)
+        else if (source.file?.method("getEntries", "()Lkotlin/enums/EnumEntries;") == null) null
+        else entryList(this, library).also {
+            it.isEntryList = false
             it.getter = Accessor("getEntries", "()Lkotlin/enums/EnumEntries;")
         }
     }
@@ -501,4 +548,14 @@ class FunctionClass(id: String, val arity: Int, private val family: Int, private
     override val companion: ClassSymbol? get() = null
     override val memberNames: Set<String> get() = setOf("invoke")
     override val jvmName: String get() = if (reflective) "kotlin/reflect/KFunction" else "kotlin/jvm/functions/Function$inputs"
+}
+
+/** The property `entries` of the enum class [c]. */
+internal fun entryList(c: ClassSymbol, library: Library): PropertySymbol = PropertySymbol("entries").also {
+    it.owner = c
+    it.origin = c.origin
+    it.type = ClassType(library.classOrNull("kotlin/enums/EnumEntries") ?: decline("missing class kotlin/enums/EnumEntries"), listOf(Arg(Variance.INV, c.self)), false)
+    it.isStatic = true
+    it.isEntryList = true
+    it.jvmOwner = c.jvmName
 }

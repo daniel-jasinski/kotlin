@@ -74,6 +74,9 @@ class Flow(
     /** The same facts with another record of assignments. */
     fun withAssignments(from: Flow) = Flow(facts, from.assigned, from.touched, dead, from.written, implied)
 
+    /** What this path has assigned, with all that [other] could have written. */
+    fun reassigned(other: Flow) = Flow(facts, assigned, touched + other.touched, dead, written + other.written, implied)
+
     companion object {
         /** Whether the key names one value for as long as it is in sight. */
         fun fixed(key: Any): Boolean = root(key).let { !(it is Local && it.isVar) }

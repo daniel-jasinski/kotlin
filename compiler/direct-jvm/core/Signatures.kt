@@ -21,8 +21,16 @@ private class Mode(val skip: Boolean = false, val skipIfPossible: Boolean = fals
         else -> argument
     }
 
+    /** The mode for a type with [notes], which can ask for wildcards or against them. */
+    fun noted(notes: List<TypeAnnotation>): Mode {
+        if (notes.isEmpty()) return this
+        notes.firstNotNullOfOrNull { n -> n.note?.takeIf { it.id == SUPPRESS_WILDCARDS } }?.let { return if (suppresses(it)) SUPPRESSED else ARGUMENT }
+        return if (notes.any { it.note?.id == JVM_WILDCARD }) Mode(argument = this) else this
+    }
+
     companion object {
         val ARGUMENT = Mode()
+        val SUPPRESSED = Mode(skip = true)
         val SUPERTYPE = Mode(skip = true, argument = ARGUMENT)
         val RETURN = Mode(skip = true, skipIfPossible = true, contravariant = Mode(skipIfPossible = true))
         val PARAMETER = Mode(skipIfPossible = true, invariant = RETURN)
@@ -35,8 +43,19 @@ private fun effective(declared: Variance, used: Variance): Variance = when {
     else -> Variance.OUT
 }
 
-/** Writes the signatures of Java generics. Null means that the descriptor says it all. */
-internal class SignatureWriter {
+private fun suppresses(n: Note): Boolean = n.args.isEmpty() || n.args[0].second == true
+
+/** What the annotations of a declaration or the nearest one around it say about wildcards. */
+internal fun suppresses(notes: List<Note>, owner: ClassSymbol?): Boolean? {
+    notes.find { it.id == SUPPRESS_WILDCARDS }?.let { return suppresses(it) }
+    return (owner as? SourceClass)?.let { suppresses(it.notes, it.outer) }
+}
+
+/** Writes the signatures of Java generics. Null means that the descriptor says it all. A declaration can suppress the wildcards of its types or ask for all of them. */
+internal class SignatureWriter(private val suppress: Boolean? = null) {
+    /** The mode for the type of a parameter or result. */
+    private fun outer(t: Type, usual: Mode): Mode = (when (suppress) { null -> usual; true -> Mode.SUPPRESSED; false -> Mode.ARGUMENT }).noted(settled(t).notes)
+
     private val out = StringBuilder()
     private var generic = false
 
@@ -129,8 +148,9 @@ internal class SignatureWriter {
             val a = args[i]
             val declared = c.params[i].variance
             if (a.variance == Variance.STAR || declared == Variance.IN && settled(a.type).isNothing() == false) { out.append('*'); continue }
-            when (wildcard(declared, a, mode)) { Variance.IN -> out.append('-'); Variance.OUT -> out.append('+'); else -> Unit }
-            type(a.type, mode.inside(effective(declared, a.variance)), boxed = true)
+            val inner = mode.noted(settled(a.type).notes)
+            when (wildcard(declared, a, inner)) { Variance.IN -> out.append('-'); Variance.OUT -> out.append('+'); else -> Unit }
+            type(a.type, inner.inside(effective(declared, a.variance)), boxed = true)
         }
         out.append('>')
     }
@@ -180,18 +200,23 @@ internal class SignatureWriter {
         return out.toString()
     }
 
+    fun argument(t: Type): String {
+        type(t, Mode.ARGUMENT, boxed = true)
+        return out.toString()
+    }
+
     fun method(typeParams: List<TypeParam>, params: List<Type>, back: Type?, boxed: Boolean = false, wildcards: Boolean = false, hidden: Boolean = false): String? {
         formal(typeParams)
         out.append('(')
-        for (p in params) type(p, if (wildcards && p.classType?.args?.isNotEmpty() == true) Mode.ARGUMENT else Mode.PARAMETER)
+        for (p in params) type(p, outer(p, if (wildcards && p.classType?.args?.isNotEmpty() == true) Mode.ARGUMENT else Mode.PARAMETER))
         out.append(')')
-        if (back == null) out.append(NONE) else type(back, Mode.RETURN, boxed)
+        if (back == null) out.append(NONE) else type(back, outer(back, Mode.RETURN), boxed)
         if (hidden) generic = true
         return result()
     }
 
     fun field(t: Type, isVar: Boolean): String? {
-        type(t, if (isVar) Mode.PARAMETER else Mode.RETURN)
+        type(t, outer(t, if (isVar) Mode.PARAMETER else Mode.RETURN))
         return result()
     }
 }

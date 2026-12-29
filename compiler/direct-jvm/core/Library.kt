@@ -31,6 +31,9 @@ class AliasSymbol(val id: String, val params: List<TypeParam>, expand: () -> Typ
     var visibility = Visibility.PUBLIC
     var file: SourceFile? = null
     var node = -1
+
+    /** The class that declares the alias. */
+    var owner: ClassSymbol? = null
     var optIn: List<String> = emptyList()
     var scopeMarkers: List<String> = emptyList()
     private var expanding = false
@@ -193,6 +196,12 @@ open class Library(val path: ClassPath, private val parent: Library? = null) {
         if (marker == null) "" else marker.values["level"] as String? ?: "ERROR"
     }.ifEmpty { null }
 
+    /** The markers that a subclass of the class with these annotations needs. */
+    internal fun subclassMarkers(annotations: List<AnnotationData>): List<String> {
+        val markers = annotations.find { it.name == SUBCLASS_OPT_IN }?.values?.get("markerClass") as List<*>?
+        return markers.orEmpty().map { it.toString() }.filter { isOptInMarker(it) }.map { it.removeSurrounding("L", ";") }
+    }
+
     private val typeMarks = ConcurrentHashMap<String, Boolean>()
 
     /** Whether an annotation can stand on a type. */
@@ -246,7 +255,7 @@ open class Library(val path: ClassPath, private val parent: Library? = null) {
             for (s in sources) for (a in s.proto!!.typeAliasList) {
                 val alias = s.names.getString(a.name)
                 val scope = s.scope(a.typeParameterList, null)
-                index[alias] = AliasSymbol("$name/$alias", scope.own) { scope.type(a.expandedType(s.table)) }.also { it.optIn = s.optIn(a); it.scopeMarkers = s.scopeMarkers(a) }
+                index[alias] = AliasSymbol("$name/$alias", scope.own) { s.aliased(a.expandedType(s.table), scope) }.also { it.optIn = s.optIn(a); it.scopeMarkers = s.scopeMarkers(a); it.visibility = s.visibility(a.flags) }
             }
             index
         }

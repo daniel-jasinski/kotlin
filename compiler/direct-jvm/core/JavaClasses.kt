@@ -8,6 +8,7 @@ import org.jetbrains.kotlin.load.java.NULLABLE_ANNOTATIONS
 import org.jetbrains.kotlin.load.java.NullabilityAnnotationStates
 import org.jetbrains.kotlin.load.java.READ_ONLY_ANNOTATIONS
 import org.jetbrains.kotlin.load.java.ReportLevel
+import org.jetbrains.kotlin.load.java.getPropertyNamesCandidatesByAccessorName
 import org.jetbrains.kotlin.load.java.getReportLevelForAnnotation
 import org.jetbrains.kotlin.load.java.typeEnhancement.JavaTypeQualifiers
 import org.jetbrains.kotlin.load.java.typeEnhancement.MutabilityQualifier
@@ -16,6 +17,7 @@ import org.jetbrains.kotlin.load.java.typeEnhancement.PREDEFINED_FUNCTION_ENHANC
 import org.jetbrains.kotlin.builtins.jvm.JvmBuiltInsSignatures
 import org.jetbrains.kotlin.load.java.SpecialGenericSignatures
 import org.jetbrains.kotlin.name.FqName
+import org.jetbrains.kotlin.name.Name
 import org.jetbrains.org.objectweb.asm.Opcodes
 
 private val javaPrimitives = mapOf(
@@ -42,7 +44,9 @@ private val renamed = mapOf(
 internal fun hasJavaBody(c: ClassSymbol?, s: CallableSymbol): Boolean = javaMethod(c, s).let { it != null && it and Opcodes.ACC_ABSTRACT == 0 }
 
 /** The access flags of the Java method that stands for a member of a builtin class in [c] or above it. */
-internal fun javaMethod(c: ClassSymbol?, s: CallableSymbol): Int? =
+internal fun javaMethod(c: ClassSymbol?, s: CallableSymbol): Int? = javaMethodFor(c, s)?.access
+
+internal fun javaMethodFor(c: ClassSymbol?, s: CallableSymbol): ClassFileMethod? =
     if (s.origin != Origin.BUILTIN) null else generateSequence(c) { it.superclass }.firstNotNullOfOrNull { (it as? JavaClass)?.stands(s) }
 
 /** Whether a Java method has the name that Kotlin gives to a member of the builtin class [owner]. */
@@ -82,12 +86,11 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     /** The components of a record, which Kotlin reads as properties. */
     val components: List<String> get() = file.components.orEmpty()
 
-    private val own: List<TypeParam> by lazy(LazyThreadSafetyMode.PUBLICATION) { file.signature?.let { Reader(it, enclosing).params() }.orEmpty() }
+    private val own: List<TypeParam> by lazy(LazyThreadSafetyMode.PUBLICATION) { check(file.typeNotes, emptyList()); file.signature?.let { Reader(it, enclosing).params(file.typeNotes) }.orEmpty() }
     private val enclosing: List<TypeParam> get() = if (inner) outer!!.params else emptyList()
     override val params: List<TypeParam> by lazy(LazyThreadSafetyMode.PUBLICATION) { own + enclosing }
     override val supertypes: List<ClassType> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val signature = file.signature
-        if (file.annotations.any { it.name == "kotlin/jvm/PurelyImplements" } && id !in pure) decline("purely implemented collection")
         val parents = if (signature == null) (listOfNotNull(file.superName) + file.interfaces).map { Reader("L$it;", emptyList()).supertype() } else {
             val reader = Reader(signature, params)
             reader.skipParams()
@@ -95,7 +98,12 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         }
         // K2 refuses some uses of a class that inherits from a private one of Kotlin.
         if (parents.any { it.symbol is SourceClass && it.symbol.visibility == Visibility.PRIVATE }) decline("Java class with a private Kotlin supertype")
-        if (signature == null || id !in pure) parents else {
+        val purely = file.annotations.find { it.name == "kotlin/jvm/PurelyImplements" }
+        if (purely != null && id !in pure) {
+            val collection = library.classOrNull((purely.values["value"] as String).replace('.', '/'))
+            if (collection == null || collection.params.size != params.size) decline("purely implemented collection")
+            listOf(ClassTypeOf(collection, params.map { Arg(Variance.INV, it.type) })) + parents.filter { it.symbol !== collection }
+        } else if (signature == null || id !in pure) parents else {
             fun plain(p: ClassType) = ClassTypeOf(p.symbol, p.args.map { Arg(it.variance, if (it.type is FlexType) it.type.lower else it.type) })
             // The language sees these as direct implementations of a Kotlin collection.
             val collection = parents.firstNotNullOfOrNull { p -> p.symbol.ancestry.entries.firstOrNull { it.key.id in collections }?.let { substOf(p)(it.value) as ClassType } }
@@ -119,7 +127,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         val done: Boolean get() = at >= text.length
 
         /** Reads the declared type parameters. Their bounds can mention any of them, and the class itself. */
-        fun params(): List<TypeParam> {
+        fun params(notes: List<TypeNote> = emptyList()): List<TypeParam> {
             if (text[at] != '<') return emptyList()
             at++
             val result = ArrayList<TypeParam>()
@@ -127,8 +135,9 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
             while (text[at] != '>') {
                 val colon = text.indexOf(':', at)
                 val p = TypeParam(text.substring(at, colon), Variance.INV)
+                val index = result.size
                 result.add(p)
-                p.boundsBy { Reader(text, scope, colon).also { it.local = result }.bounds() }
+                p.boundsBy { Reader(text, scope, colon).also { it.local = result }.bounds(notes, index) }
                 at = colon
                 while (text[at] == ':') {
                     at++
@@ -139,11 +148,13 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
             return result
         }
 
-        private fun bounds(): List<Type> {
+        private fun bounds(notes: List<TypeNote>, param: Int): List<Type> {
             val result = ArrayList<Type>()
+            var number = 0
             while (text[at] == ':') {
                 at++
-                if (text[at] != ':') result.add(type())
+                if (text[at] != ':') result.add(boundIndex(param, number).let { i -> declared(type(notes, i), null, notes, i) })
+                number++
             }
             return result.ifEmpty { listOf(flexible(Builtins.any, Builtins.anyOrNull)) }
         }
@@ -345,13 +356,23 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         return flexible(inner, ClassType(upper.symbol, args, inner.nullable))
     }
 
+    /** What annotations of Kotlin at a Java declaration ask of its uses. */
+    private fun markers(annotations: List<AnnotationData>): List<String> {
+        if (annotations.isEmpty()) return emptyList()
+        return annotations.mapNotNull { a ->
+            if (a.name != "kotlin/Deprecated") a.name.takeIf { library.isOptInMarker(a.desc) }
+            else if (a.values["level"] == "HIDDEN") decline("hidden Java declaration") else FORBIDDEN.takeIf { a.values["level"] == "ERROR" }
+        }
+    }
+
+    override val optIn: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { markers(file.annotations) + outer?.optIn.orEmpty() }
+
     private fun method(m: ClassFileMethod): FunctionSymbol {
         val symbol = FunctionSymbol(m.name)
         val inside = m.typeNotes
-        if (m.annotations.any { it.name == "kotlin/Deprecated" }) decline("Kotlin deprecation in Java")
         check(inside, m.annotations)
         val reader = Reader(m.signature ?: m.desc, this.params)
-        val params = reader.params()
+        val params = reader.params(inside)
         // Without a generic signature, the constructor of an inner class shows the instance around it.
         val types = reader.methodParams(inside).drop(if (inner && m.signature == null && m.name == "<init>") 1 else 0)
         symbol.owner = this
@@ -371,7 +392,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
             m.access and (Opcodes.ACC_FINAL or Opcodes.ACC_STATIC) != 0 -> Modality.FINAL
             else -> Modality.OPEN
         }
-        for (a in m.annotations) if (library.isOptInMarker(a.desc)) symbol.optIn = symbol.optIn + a.name
+        symbol.optIn = markers(m.annotations)
         symbol.isStatic = m.access and Opcodes.ACC_STATIC != 0
         symbol.isPolymorphic = m.access and Opcodes.ACC_NATIVE != 0 && (jvmName == "java/lang/invoke/MethodHandle" || jvmName == "java/lang/invoke/VarHandle") && varargs && types.size == 1
         symbol.jvmOwner = jvmName
@@ -406,9 +427,10 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         return visit(type)
     }
 
-    /** A Java override does not say what the overridden declaration already does about null. */
+    /** A Java override does not say again what the declarations that it overrides say about null and about writing to collections. */
     private fun inherit(f: FunctionSymbol): FunctionSymbol {
-        if (f.typeParams.isNotEmpty() || (f.params.none { it.type is FlexType } && f.result !is FlexType)) return f
+        if (f.params.all { isPrimitive(it.type) } && isPrimitive(f.result)) return f
+        val above = ArrayList<Pair<FunctionSymbol, Subst>>()
         for (parent in supertypes) {
             val view = substOf(parent)
             for (m in parent.symbol.allFunctions(f.name)) {
@@ -416,35 +438,89 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
                 val subst = substOf(view(m.owner) as ClassType)
                 // K2 reads the atomic classes of Java as those of Kotlin here.
                 if (g.params.size == f.params.size && g.origin != Origin.JAVA && (g.params.map { it.type } + g.result).any { it.classType?.symbol?.id?.startsWith("kotlin/concurrent/atomics/") == true }) decline("Java override with an atomic class")
-                if (!overrides(f, Subst.NONE, g, subst)) continue
-                f.params = f.params.mapIndexed { i, p -> Param(p.name, inherit(p.type, g.params[i].type, subst), vararg = p.vararg) }
-                f.result = inherit(f.result, g.result, subst)
+                if (overrides(f, Subst.NONE, g, subst)) above.add(g to if (g.typeParams.isEmpty()) subst else Subst.of(g.typeParams, f.typeParams.map { it.type }).then(subst))
             }
         }
+        if (above.isEmpty()) return f
+        f.params = f.params.mapIndexed { i, p ->
+            val type = inherit(p.type, above.map { (g, s) -> s(g.params[i].type) }, covariant = false)
+            Param(p.name, type, vararg = if (p.vararg == null) null else elementOf(type))
+        }
+        f.result = inherit(f.result, above.map { (g, s) -> s(g.result) }, covariant = true)
         return f
     }
 
-    private fun inherit(own: Type, declared: Type, subst: Subst): Type {
-        val plain = if (own is FlexType) own.lower else own
-        val above = if (declared is FlexType) declared.lower else declared
-        val inner = if (plain is ClassType && above is ClassType && plain.args.isNotEmpty() && plain.args.size == above.args.size)
-            ClassType(plain.symbol, plain.args.mapIndexed { i, a -> if (a.variance == Variance.STAR || above.args[i].variance == Variance.STAR) a else Arg(a.variance, inherit(a.type, above.args[i].type, subst)) }, plain.nullable)
-        else plain
-        if (own !is FlexType) return inner
-        val seen = subst(declared)
-        return when {
-            declared is FlexType && !strict(declared) || seen is FlexType && !strict(seen) -> if (inner == plain) own else flexible(inner, within(own, inner).let { if (it is FlexType) it.upper else it }.with(true))
-            declared is ParamType && declared.definite -> definite(inner)
-            else -> {
-                val open = within(own, inner.with(seen.nullable))
-                // A Kotlin declaration also says whether the collection is read-only.
-                if (open !is FlexType || declared !is ClassType) open else if ((open.upper as ClassType).symbol === declared.symbol) open.upper else open.lower
+    /**
+     * The type of a Java declaration after those [above] it have had their say.
+     * They have to agree with each other and with the type itself, but a result
+     * can be more precise than theirs.
+     */
+    private fun inherit(own: Type, above: List<Type>, covariant: Boolean): Type {
+        if (isPrimitive(own)) return own
+        val lower = if (own is FlexType) own.lower else own
+        val upper = if (own is FlexType) own.upper else own
+        val says = nullnessOf(own)
+        val nullness = select(above.mapNotNullTo(HashSet()) { nullnessOf(it) }, NullabilityQualifier.NOT_NULL, NullabilityQualifier.NULLABLE, says, covariant)
+        if (lower is ParamType) {
+            val plain = lower.param.type
+            return when (nullness) {
+                NullabilityQualifier.NOT_NULL -> if (says == nullness) own else if (above.any { it is ParamType && it.definite || it is FlexType && it.lower is ParamType && it.lower.definite }) promised(definite(plain)) else plain
+                NullabilityQualifier.NULLABLE -> plain.with(true)
+                else -> flexible(plain, plain.with(true))
             }
+        }
+        if (lower !is ClassType || upper !is ClassType) return own
+        // What a more precise result has for arguments need not be the arguments of the result above it.
+        val same = !covariant || opened(own).let { mine -> above.all { alike(mine, it.with(false)) || alike(mine, it.with(true)) } }
+        val args = lower.args.mapIndexed { i, a ->
+            if (a.variance == Variance.STAR) a
+            else if (!same) Arg(a.variance, opened(a.type), a.name)
+            else Arg(a.variance, inherit(a.type, above.mapNotNull { t -> t.classType?.args?.getOrNull(i)?.takeIf { it.variance != Variance.STAR }?.type }, covariant = false), a.name)
+        }
+        val writes = writesOf(own)
+        val writable = select(above.mapNotNullTo(HashSet()) { writesOf(it) }, true, false, writes, covariant)
+        if (writes != null && writable != writes) decline("Java override that contradicts what it overrides")
+        val low = ClassTypeOf(if (writable == false) upper.symbol else lower.symbol, args)
+        val high = ClassType(if (writable == true) lower.symbol else upper.symbol, args.mapIndexed { i, a -> if (upper.args[i].variance == a.variance) a else Arg(upper.args[i].variance, a.type, a.name) }, true)
+        return when (nullness) {
+            NullabilityQualifier.NOT_NULL -> promised(flexible(low, high.with(false)))
+            NullabilityQualifier.NULLABLE -> flexible(low.with(true), high)
+            else -> flexible(low, high)
         }
     }
 
-    /** Whether only the mutability of the type is open. */
-    private fun strict(t: FlexType) = !t.upper.nullable || t.lower.nullable
+    private fun isPrimitive(t: Type) = t !is FlexType && !t.nullable
+
+    /** The qualifier on which a declaration agrees with those [above] it. */
+    private fun <T : Any> select(above: Set<T>, low: T, high: T, own: T?, covariant: Boolean): T? = when {
+        !covariant -> (if (own == null) above else above + own).singleOrNull()
+        low in above -> if (own == high) null else own ?: low
+        else -> own ?: high.takeIf { it in above }
+    }
+
+    private fun nullnessOf(t: Type): NullabilityQualifier? = when {
+        (if (t is FlexType) t.lower else t).nullable -> NullabilityQualifier.NULLABLE
+        !(if (t is FlexType) t.upper else t).nullable -> NullabilityQualifier.NOT_NULL
+        else -> null
+    }
+
+    /** Whether the type is a collection for writing or one for reading. Null if that is open, or for another type. */
+    private fun writesOf(t: Type): Boolean? {
+        if ((if (t is FlexType) t.lower else t).let { it is ClassType && it.symbol.id in readOnly }) return false
+        return if ((if (t is FlexType) t.upper else t).let { it is ClassType && it.symbol.id in readOnly.values }) true else null
+    }
+
+    /** The type without what annotations say about null. */
+    private fun opened(t: Type): Type {
+        fun args(c: ClassType) = c.args.map { if (it.variance == Variance.STAR) it else Arg(it.variance, opened(it.type), it.name) }
+        val lower = if (t is FlexType) t.lower else t
+        val upper = if (t is FlexType) t.upper else t
+        return when {
+            lower is ParamType -> flexible(lower.param.type, lower.param.type.with(true))
+            lower is ClassType && upper is ClassType -> flexible(ClassTypeOf(lower.symbol, args(lower)), ClassType(upper.symbol, args(upper), true))
+            else -> t
+        }
+    }
 
     private fun elementOf(array: Type): Type {
         val type = array.classType!!
@@ -453,9 +529,15 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     }
 
     private val methodsByName: Map<String, List<ClassFileMethod>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        // Private methods can mention classes that the JDK does not show.
-        file.methods.filter { it.access and (Opcodes.ACC_SYNTHETIC or Opcodes.ACC_BRIDGE or Opcodes.ACC_PRIVATE) == 0 && it.name != "<clinit>" }.groupBy { it.name }
+        // Private methods can mention classes that the JDK does not show. An interface that declares a method of Object again adds nothing to it.
+        file.methods.filter { it.access and (Opcodes.ACC_SYNTHETIC or Opcodes.ACC_BRIDGE or Opcodes.ACC_PRIVATE) == 0 && it.name != "<clinit>" && !(isInterface && ofObject(it)) }.groupBy { it.name }
     }
+    private fun ofObject(m: ClassFileMethod): Boolean = when (m.name) {
+        "toString", "hashCode" -> m.desc.startsWith("()")
+        "equals" -> m.desc.startsWith("(Ljava/lang/Object;)")
+        else -> false
+    }
+
     private val loaded = java.util.concurrent.ConcurrentHashMap<String, List<FunctionSymbol>>()
 
     private fun load(name: String): List<FunctionSymbol> = loaded.getOrPut(name) {
@@ -491,11 +573,11 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         }
     }
 
-    /** The access flags of the Java method, hidden here, that stands for a member of a Kotlin collection. Null if the class does not declare one. */
-    fun stands(s: CallableSymbol): Int? {
+    /** The Java method, hidden here, that stands for a member of a Kotlin collection. Null if the class does not declare one. */
+    fun stands(s: CallableSymbol): ClassFileMethod? {
         val name = if (s is FunctionSymbol) builtinName(s) ?: s.name else when (s.name) { "keys" -> "keySet"; "entries" -> "entrySet"; "message" -> "getMessage"; "cause" -> "getCause"; else -> s.name }
         val params = (s as? FunctionSymbol)?.params.orEmpty().map { it.type.isClass("kotlin/Int") }
-        return methodsByName[name].orEmpty().find { m -> m.access and Opcodes.ACC_STATIC == 0 && paramDescs(m.desc).map { it == "I" } == params }?.access
+        return methodsByName[name].orEmpty().find { m -> m.access and Opcodes.ACC_STATIC == 0 && paramDescs(m.desc).map { it == "I" } == params }
     }
 
     private val collections = setOf("kotlin/collections/MutableList", "kotlin/collections/MutableSet", "kotlin/collections/MutableMap")
@@ -534,7 +616,75 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
 
     override fun functions(name: String): List<FunctionSymbol> {
         if (chance) decline("Java method for a builtin member by chance")
-        return load(name).filter { !it.isStatic }
+        if (!mixed) return load(name).filter { !it.isStatic }
+        if (load(name).isEmpty()) hiddenAbove(name)
+        return load(name).filter { !it.isStatic && !implements(it) }
+    }
+
+    /** Refuses a method of a superclass that is by chance the accessor of a property from an interface. */
+    private fun hiddenAbove(name: String) {
+        val names = propertyNames(name)
+        if (names.isEmpty() || names.all { n -> supertypes.none { it.symbol.allProperties(n).any { p -> accessible(p.symbol) } } }) return
+        for (parent in supertypes) if (parent.symbol.allFunctions(name).any { it.symbol.params.isEmpty() && it.symbol.origin == Origin.JAVA && !it.symbol.isStatic }) decline("Java method that implements a property by chance")
+    }
+
+    /** Whether a class of Java can override the accessors of the property. */
+    private fun accessible(p: PropertySymbol): Boolean = p.origin != Origin.BUILTIN && p.visibility != Visibility.PRIVATE && !p.jvmField && (p.origin != Origin.JAVA || p.javaGetter != null)
+
+    /** The properties that an accessor with this name could belong to. */
+    private fun propertyNames(name: String): List<String> =
+        if (!name.startsWith("get") && !name.startsWith("set") && !name.startsWith("is")) emptyList()
+        else getPropertyNamesCandidatesByAccessorName(Name.identifier(name)).map { it.identifier }
+
+    /** Whether a class of Kotlin is above this one. Its properties are methods to Java, which this class can override. */
+    private val mixed: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) { ancestry.keys.any { it.origin == Origin.KOTLIN || it.origin == Origin.SOURCE } }
+
+    /** Whether the method is an accessor of a property from Kotlin, which code sees as that property alone. */
+    private fun implements(f: FunctionSymbol): Boolean {
+        val names = propertyNames(f.name)
+        if (f.params.isNotEmpty() && names.any { n -> supertypes.any { it.symbol.allProperties(n).any { p -> p.symbol.receiver != null && accessible(p.symbol) } } }) decline("Java override of an extension property")
+        return f.params.size <= 1 && names.any { name -> implementing(name).any { it.javaGetter === f || it.javaSetter === f } }
+    }
+
+    private val implemented = java.util.concurrent.ConcurrentHashMap<String, List<PropertySymbol>>()
+
+    /** The property from Kotlin that methods of this class implement, if there is one with the name. */
+    private fun implementing(name: String): List<PropertySymbol> = implemented.getOrPut(name) {
+        val above = ArrayList<Pair<PropertySymbol, Subst>>()
+        for (parent in supertypes) {
+            val view = substOf(parent)
+            for (m in parent.symbol.allProperties(name)) if (accessible(m.symbol)) above.add(m.symbol to substOf(view(m.owner) as ClassType))
+        }
+        if (above.isEmpty()) return@getOrPut emptyList()
+        val getterName = org.jetbrains.kotlin.load.java.JvmAbi.getterName(name)
+        val setterName = org.jetbrains.kotlin.load.java.JvmAbi.setterName(name)
+        val getter = load(getterName).firstOrNull { !it.isStatic && it.params.isEmpty() && it.typeParams.isEmpty() }
+        val setter = load(setterName).firstOrNull { !it.isStatic && it.params.size == 1 && it.typeParams.isEmpty() }
+        if (above.any { (p) -> p.receiver != null || p.contexts > 0 }) return@getOrPut emptyList()
+        val isVar = above.any { (p) -> p.isVar }
+        if (getter == null) {
+            if (isVar && setter != null) decline("Java override of a setter alone")
+            return@getOrPut emptyList()
+        }
+        if (isVar && (setter == null || setter.modality != getter.modality)) decline("Java override of a getter alone")
+        val p = PropertySymbol(name)
+        p.owner = this
+        p.origin = Origin.JAVA
+        p.isOverride = true
+        p.visibility = getter.visibility
+        p.modality = getter.modality
+        p.type = inherit(getter.result, above.map { (q, s) -> s(q.type) }, covariant = !isVar)
+        p.isVar = isVar
+        p.javaGetter = getter
+        p.getter = Accessor(getterName, getter.jvmDesc)
+        if (isVar) {
+            p.setterVisibility = setter!!.visibility
+            p.javaSetter = setter
+            p.setter = Accessor(setterName, setter.jvmDesc)
+        }
+        p.jvmOwner = jvmName
+        p.optIn = getter.optIn
+        listOf(p)
     }
 
     private val staticScopes = java.util.concurrent.ConcurrentHashMap<String, List<FunctionSymbol>>()
@@ -555,7 +705,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     private fun field(f: ClassFileField, holder: String): PropertySymbol {
         check(f.typeNotes, f.annotations)
         return PropertySymbol(f.name).also {
-            it.optIn = f.annotations.filter { a -> library.isOptInMarker(a.desc) }.map { a -> a.name }
+            it.optIn = markers(f.annotations)
             it.owner = this
             it.origin = Origin.JAVA
             it.visibility = visibility(f.access)
@@ -578,9 +728,10 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         }
     }
 
-    override fun properties(name: String): List<PropertySymbol> = fields.filter { it.name == name && !it.isStatic }
+    override fun properties(name: String): List<PropertySymbol> = fields.filter { it.name == name && !it.isStatic } + if (mixed) implementing(name) else emptyList()
     override fun staticProperties(name: String): List<PropertySymbol> =
         fields.filter { it.name == name && it.isStatic }.onEach { if (it.constant === Unsure) decline("Java constant") }.ifEmpty { staticFields.getOrPut(name) {
+            if (name == "entries" && kind == ClassKind.ENUM) listOf(entryList(this, library)) else
             above(this, name).map { p -> (p.owner as JavaClass).let { k -> k.field(k.file.fields.first { it.name == name }, jvmName) } }
         } }
     private val staticFields = java.util.concurrent.ConcurrentHashMap<String, List<PropertySymbol>>()
@@ -596,7 +747,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     /** An interface with one abstract method accepts a lambda. */
     override val functional: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) { kind == ClassKind.INTERFACE && modality != Modality.SEALED && single(this) != null }
 
-    override val subclassOptIn: List<String> get() = if (file.annotations.any { it.name == "kotlin/SubclassOptInRequired" }) decline("opt-in to a Java class") else emptyList()
+    override val subclassOptIn: List<String> get() = library.subclassMarkers(file.annotations)
 
     /** Whether the class comes with the sources of the module. */
     val fromSource: Boolean get() = file is JavaShape
@@ -642,6 +793,9 @@ private fun nullnessOf(a: AnnotationData): NullabilityQualifier? {
         else -> NullabilityQualifier.FORCE_FLEXIBILITY
     }
 }
+
+/** Whether the language gives a meaning for the types of Java to an annotation of this name. */
+internal fun saysNullness(name: String): Boolean = AnnotationData("L$name;").let { nullnessOf(it); nullness[name] != Unit }
 
 /** What the annotations say together, which is nothing when they contradict each other. */
 private fun nullnessOf(all: List<AnnotationData>): NullabilityQualifier? = all.mapNotNullTo(HashSet()) { nullnessOf(it) }.singleOrNull()

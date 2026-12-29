@@ -66,7 +66,7 @@ internal fun Module.markers(file: SourceFile, node: Int, scope: Scope, site: Str
     val list = ast.child(node, MODIFIER_LIST)
     if (list < 0 || !ast.has(list, ANNOTATION_ENTRY)) return emptyList()
     return ast.children(list, ANNOTATION_ENTRY).mapNotNull { a ->
-        val target = ast.child(a, ANNOTATION_TARGET).let { if (it < 0) null else ast.raw(it).trim().removeSuffix(":").trim() }
+        val target = site(ast, a)
         if (target.takeIf { it == "get" || it == "set" } != site) return@mapNotNull null
         val name = annotationName(ast, a)
         // No code can use a hidden function or property, so that the mark is for classes.
@@ -77,6 +77,20 @@ internal fun Module.markers(file: SourceFile, node: Int, scope: Scope, site: Str
     }
 }
 
+/** The markers that a source class asks of its subclasses. */
+internal fun Module.subclassMarkers(file: SourceFile, node: Int, scope: Scope): List<String> {
+    val ast = file.ast
+    val a = ast.children(ast.child(node, MODIFIER_LIST), ANNOTATION_ENTRY).find { annotationName(ast, it) == "SubclassOptInRequired" && annotationClass(file, it, scope)?.id == SUBCLASS_OPT_IN } ?: return emptyList()
+    return ast.children(ast.child(a, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).mapNotNull { arg ->
+        val e = ast.last(arg)
+        if (ast.kind(e) != CLASS_LITERAL_EXPRESSION) decline("opt-in of subclasses")
+        val path = file.path(ast.first(e))
+        val c = path.drop(1).fold(classifier(path.firstOrNull() ?: decline("opt-in of subclasses"), scope)) { c, name -> (c as? ClassSymbol)?.nested(name) } ?: classifierByPath(path.joinToString("/"))
+        if (c !is ClassSymbol) decline("opt-in of subclasses")
+        c.jvmName.takeIf { markerLevel(c) == "ERROR" }
+    }
+}
+
 /** The annotations of a class that keep the receivers of nested scopes apart. */
 internal fun Module.scopeMarkers(file: SourceFile, node: Int, scope: Scope): List<String> {
     val ast = file.ast
@@ -84,11 +98,13 @@ internal fun Module.scopeMarkers(file: SourceFile, node: Int, scope: Scope): Lis
     if (list < 0 || !ast.has(list, ANNOTATION_ENTRY)) return emptyList()
     return ast.children(list, ANNOTATION_ENTRY).mapNotNull { a ->
         val c = if (annotationName(ast, a) in harmless) null else annotationClass(file, a, scope)
-        val marks = if (c is SourceClass) c.file.ast.let { own -> own.children(own.child(c.node, MODIFIER_LIST), ANNOTATION_ENTRY).any { annotationName(own, it) == "DslMarker" } }
-        else c != null && library.isScopeMarker("L${c.jvmName};")
-        if (marks) c!!.jvmName else null
+        c?.takeIf { isScopeMarker(it) }?.jvmName
     }
 }
+
+internal fun Module.isScopeMarker(c: ClassSymbol): Boolean =
+    if (c is SourceClass) c.file.ast.let { own -> own.children(own.child(c.node, MODIFIER_LIST), ANNOTATION_ENTRY).any { annotationName(own, it) == "DslMarker" } }
+    else library.isScopeMarker("L${c.jvmName};")
 
 /** Whether an internal declaration says that public inline functions can use it. */
 internal fun Module.published(file: SourceFile, node: Int, scope: Scope): Boolean {
@@ -135,7 +151,7 @@ private fun refuse(marker: String): Nothing = decline(if (marker == FORBIDDEN) "
  * says about itself does not count.
  */
 private fun Module.optedIn(file: SourceFile, marker: String, n: Int, whole: Boolean): Boolean {
-    if (marker == FORBIDDEN) return false
+    if (marker == FORBIDDEN) return suppressed(file, n, "DEPRECATION_ERROR")
     if (marker.replace('/', '.').replace('$', '.') in options.optIn) return true
     val ast = file.ast
     fun holds(list: Int) = ast.children(list, ANNOTATION_ENTRY).any { a -> opens(file, a, marker) }
@@ -150,6 +166,19 @@ private fun Module.optedIn(file: SourceFile, marker: String, n: Int, whole: Bool
     return found || holds(file.annotations)
 }
 
+/** Whether the file, or a declaration or an expression around [n], silences a message of the compiler. */
+internal fun Module.suppressed(file: SourceFile, n: Int, message: String): Boolean {
+    val ast = file.ast
+    fun holds(list: Int) = ast.children(list, ANNOTATION_ENTRY).any { a ->
+        annotationName(ast, a) == "Suppress" && annotationClass(file, a, file.scope)?.id == "kotlin/Suppress" &&
+            ast.children(ast.child(a, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).any { ast.raw(ast.last(it)) == "\"$message\"" }
+    }
+    if (holds(file.annotations)) return true
+    return generateSequence(n) { ast.parent(it) }.takeWhile { it >= 0 }.any { at ->
+        ast.has(at, MODIFIER_LIST) && holds(ast.child(at, MODIFIER_LIST)) || ast.kind(at) == ANNOTATED_EXPRESSION && holds(at)
+    }
+}
+
 /** Whether an annotation is the marker itself or an `@OptIn` that names it. */
 private fun Module.opens(file: SourceFile, a: Int, marker: String): Boolean {
     val ast = file.ast
@@ -162,6 +191,18 @@ private fun Module.opens(file: SourceFile, a: Int, marker: String): Boolean {
     return ast.children(ast.child(a, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).any { arg ->
         val e = ast.last(arg)
         ast.kind(e) == CLASS_LITERAL_EXPRESSION && means(file, file.path(ast.first(e)), marker, simple)
+    }
+}
+
+/** Declines an `@OptIn` that names something unknown. */
+internal fun Module.checkMarkers(file: SourceFile, a: Int) {
+    val ast = file.ast
+    for (arg in ast.children(ast.child(a, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT)) {
+        val e = ast.last(arg)
+        if (ast.kind(e) != CLASS_LITERAL_EXPRESSION) decline("opt-in argument")
+        val path = file.path(ast.first(e))
+        val found = classifier(path[0], file.scope)?.let { first -> path.drop(1).fold(first as Any?) { c, name -> (c as? ClassSymbol)?.nested(name) } } ?: classifierByPath(path.joinToString("/"))
+        if (found == null && allClasses().none { it.name == path.last() }) decline("unresolved opt-in marker")
     }
 }
 

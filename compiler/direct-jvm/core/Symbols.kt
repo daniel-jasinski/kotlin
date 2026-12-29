@@ -31,6 +31,10 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
     abstract fun functions(name: String): List<FunctionSymbol>
     abstract fun properties(name: String): List<PropertySymbol>
     abstract fun nested(name: String): ClassSymbol?
+    open fun alias(name: String): AliasSymbol? = null
+
+    /** The class or alias of a name that the class declares. */
+    fun classifier(name: String): Any? = nested(name) ?: alias(name)
     abstract val companion: ClassSymbol?
     abstract val memberNames: Set<String>
     open val sealedInheritors: List<ClassSymbol>? get() = null
@@ -82,7 +86,12 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
         for (parent in supertypes) {
             if (parent.symbol === this) decline("cyclic hierarchy")
             val subst = substOf(parent)
-            for ((symbol, view) in parent.symbol.ancestry) if (symbol !in result) result[symbol] = subst(view) as ClassType
+            for ((symbol, view) in parent.symbol.ancestry) {
+                val known = result[symbol]
+                if (known == null) result[symbol] = subst(view) as ClassType
+                // What Kotlin declares is more precise than what it has from Java.
+                else if (known.args.any { it.type is FlexType }) (subst(view) as ClassType).let { if (it.args.none { a -> a.type is FlexType }) result[symbol] = it }
+            }
         }
         result
     }
@@ -117,7 +126,7 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
                     // Neither overrides the other when both are inherited. The one from the subtype wins, then an implementation, then the narrower result.
                     val known = result[at]
                     if (known.symbol.owner !== this && !(known.symbol.owner !== m.symbol.owner && known.symbol.owner!!.ancestry.containsKey(m.symbol.owner!!)) && (m.symbol.owner !== known.symbol.owner && m.symbol.owner!!.ancestry.containsKey(known.symbol.owner!!) ||
-                        known.symbol.modality == Modality.ABSTRACT && (m.symbol.modality != Modality.ABSTRACT || narrower(Member(m.symbol, view), known) < 0))
+                        (known.symbol.modality == Modality.ABSTRACT || origin == Origin.JAVA) && (m.symbol.modality != Modality.ABSTRACT && known.symbol.modality == Modality.ABSTRACT || narrower(Member(m.symbol, view), known) < 0))
                     ) result[at] = Member(m.symbol, view)
                 }
             }
@@ -152,21 +161,46 @@ internal fun FunctionSymbol.defaultSource(i: Int): Member<FunctionSymbol>? {
 class Member<S : CallableSymbol>(val symbol: S, val owner: ClassType)
 
 internal fun substOf(t: ClassType): Subst =
-    if (t.args.isEmpty()) Subst.NONE else Subst(t.symbol.params, t.args.map { if (it.variance == Variance.INV) it.type else capture(it, t) })
+    if (t.args.isEmpty()) Subst.NONE else Subst(t.symbol.params, t.args.mapIndexed { i, a ->
+        val p = t.symbol.params[i]
+        // `Out<out T>` is `Out<T>`, and `Out<*>` is `Out` of the bound.
+        if (a.variance == Variance.INV || a.variance == Variance.OUT && p.variance == Variance.OUT) a.type
+        else capture(a, p, t).let { if (a.variance == Variance.STAR && p.variance == Variance.OUT && p.bounds.size < 2) it.upper else it }
+    })
 
-private fun capture(arg: Arg, t: ClassType): Type {
-    val declared = t.symbol.params[t.args.indexOf(arg)].bounds.firstOrNull { it !is ParamType && !recursive(it) }
+private fun capture(arg: Arg, param: TypeParam, t: ClassType): CapturedType {
+    val declared = param.bounds.firstNotNullOfOrNull { bound(it, t) }
     val upper = when (arg.variance) {
         Variance.OUT -> arg.type
         else -> declared ?: Builtins.anyOrNull
     }
-    return CapturedType(arg, upper)
+    // The bound `Enum<E>` of `E` says more about the captured type than `Enum<*>` does.
+    val exact = param.bounds.singleOrNull()?.takeIf { b -> mentionsParam(b) { it === param } && !mentionsParam(b) { it !== param } }
+    return CapturedType(arg, upper, bound = if (exact == null) null else ({ c -> Subst.of(listOf(param), listOf(c))(exact) }))
 }
 
-private fun recursive(t: Type): Boolean = when (t) {
-    is ClassType -> t.args.any { it.variance != Variance.STAR && recursive(it.type) }
-    is FlexType -> recursive(t.lower)
-    else -> t is ParamType
+/** What the [bound] of a parameter says about an argument of [t] that is not known. */
+private fun bound(bound: Type, t: ClassType): Type? = when (bound) {
+    is ParamType -> t.symbol.params.indexOf(bound.param).takeIf { it >= 0 }?.let { i ->
+        val known = t.args[i]
+        if (known.variance == Variance.INV || known.variance == Variance.OUT) known.type.let { if (bound.nullable) it.with(true) else it } else bound.param.bounds.firstNotNullOfOrNull { bound(it, t) }
+    }
+    is ClassType -> if (bound.args.none { recursive(it) }) bound else ClassType(bound.symbol, bound.args.map { if (recursive(it)) Arg(Variance.STAR, Builtins.anyOrNull) else it }, bound.nullable)
+    is FlexType -> bound(bound.lower, t)?.let { lower -> bound(bound.upper, t)?.let { flexible(lower, it) } }
+    else -> null
+}
+
+private fun recursive(a: Arg): Boolean = a.variance != Variance.STAR && recursive(a.type)
+private fun recursive(t: Type): Boolean = mentionsParam(t) { true }
+
+/** Whether the type is written with a type parameter for which [wanted] holds. */
+internal fun mentionsParam(t: Type, wanted: (TypeParam) -> Boolean): Boolean = when (t) {
+    is ClassType -> t.args.any { it.variance != Variance.STAR && mentionsParam(it.type, wanted) }
+    is FlexType -> mentionsParam(t.lower, wanted)
+    is ParamType -> wanted(t.param)
+    is InterType -> t.parts.any { mentionsParam(it, wanted) }
+    is CapturedType -> mentionsParam(t.upper, wanted)
+    else -> false
 }
 
 internal fun overrides(f: FunctionSymbol, fs: Subst, g: FunctionSymbol, gs: Subst): Boolean {
@@ -185,9 +219,12 @@ internal fun sameParams(f: FunctionSymbol, fs: Subst, g: FunctionSymbol, gs: Sub
 internal fun overridesProperty(f: PropertySymbol, fs: Subst, g: PropertySymbol, gs: Subst): Boolean {
     if ((f.receiver == null) != (g.receiver == null) || f.contexts != g.contexts) return false
     // A Java field hides a field, but no property.
-    if (f.origin == Origin.JAVA && g.origin != Origin.JAVA) return false
+    if (f.origin == Origin.JAVA && f.getter == null && (g.origin != Origin.JAVA || g.getter != null)) return false
     val generic = if (g.typeParams.size != f.typeParams.size) return false else Subst.of(g.typeParams, f.typeParams.map { it.type }).then(gs)
-    return f.inputs.indices.all { sameParam(fs(f.inputs[it]), generic(g.inputs[it])) }
+    return f.inputs.indices.all { sameParam(fs(f.inputs[it]), generic(g.inputs[it])) } && f.typeParams.indices.all { i ->
+        val bounds = g.typeParams[i].bounds.map { generic(it) }
+        f.typeParams[i].bounds.size == bounds.size && f.typeParams[i].bounds.all { b -> bounds.any { sameParam(fs(b), it) } }
+    }
 }
 
 /** Parameter types agree for overriding when they are equal up to the uncertainty of a Java type. */
@@ -200,10 +237,14 @@ private fun sameParam(a: Type, b: Type): Boolean = a == b || when {
             // `Collection<out E>` is `Collection<E>`, since the class declares the parameter so.
             val declared = a.symbol.params[it].variance
             fun use(v: Variance) = if (v == declared) Variance.INV else v
-            use(a.args[it].variance) == use(b.args[it].variance) && sameParam(a.args[it].type, b.args[it].type)
+            use(a.args[it].variance) == use(b.args[it].variance) && sameParam(a.args[it].type, b.args[it].type) ||
+                anything(a.args[it], a.symbol.params[it]) && anything(b.args[it], b.symbol.params[it])
         }
     else -> false
 }
+
+/** Whether the argument lets the parameter be all that its bound allows, as `*` does. */
+private fun anything(a: Arg, p: TypeParam): Boolean = a.variance == Variance.STAR || a.variance == Variance.OUT && p.bounds.singleOrNull().let { b -> b != null && !recursive(b) && sameParam(a.type, b) }
 
 class Param(
     val name: String, var type: Type, val default: Boolean = false, val vararg: Type? = null,
@@ -239,6 +280,9 @@ sealed class CallableSymbol(val name: String) {
     var hidden = false
     var lowPriority = false
 
+    /** Whether the function gives an instance of a local class, for which [result] stands in with its supertype. Known when the result is. */
+    var localResult = false
+
     /** Set for an extension that wins over a member. */
     var hidesMembers = false
     /** The opt-in markers a library puts on the declaration, see [Module.needs]. */
@@ -251,7 +295,10 @@ sealed class CallableSymbol(val name: String) {
     /** The class file with the bytecode of an inline member, when it is not [jvmOwner]. */
     var body: String? = null
     var inlineOnly = false
-    var contract: Pair<org.jetbrains.kotlin.metadata.ProtoBuf.Contract, ProtoSource>? = null
+    internal var contracted: Lazy<Contract?>? = null
+
+    /** The contract of a function or a getter. One in the source is resolved when the first caller asks. */
+    val contract: Contract? get() = contracted?.value
 
     /** Whether a caller should use the result, or null when nobody asked yet. */
     var returnStatus: org.jetbrains.kotlin.metadata.ProtoBuf.ReturnValueStatus? = null
@@ -305,6 +352,9 @@ class FunctionSymbol(name: String) : CallableSymbol(name) {
         set(value) { type = value }
     fun infer(compute: () -> Type) { pending = compute }
     val inferred: Boolean get() = type != null
+
+    /** Whether the result comes from the body. */
+    val implicit: Boolean get() = pending != null
 
     var isConstructor = false
     var isOperator = false
@@ -380,6 +430,9 @@ class PropertySymbol(name: String) : CallableSymbol(name) {
     var delegated = false
     var customGetter = false
     var enumEntry: ClassSymbol? = null
+
+    /** Whether this is `entries` of an enum class without a method for it. The code that uses the list has to keep it. */
+    var isEntryList = false
 
     /** The Java accessors behind a synthetic property. */
     var javaGetter: FunctionSymbol? = null

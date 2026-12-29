@@ -11,6 +11,8 @@ internal class Shape(private val ast: Ast) {
             IDENTIFIER -> identifier(n)
             PACKAGE_DIRECTIVE -> if (ast.has(n, MODIFIER_LIST)) decline("package modifier")
             FUNCTION_TYPE -> functionType(n)
+            MODIFIER_LIST -> repeated(n)
+            FILE_ANNOTATION_LIST -> ast.children(n, ANNOTATION_ENTRY).let { all -> if (all.mapTo(HashSet()) { annotationName(ast, it) }.size != all.size) decline("repeated annotation") }
             CATCH -> ast.each(ast.child(n, VALUE_PARAMETER_LIST)) { if (declares(it) || ast.has(it, EQ)) decline("catch parameter") }
             SECONDARY_CONSTRUCTOR -> {
                 modifiers(n, visibilities)
@@ -31,8 +33,13 @@ internal class Shape(private val ast: Ast) {
                 ast.each(ast.child(n, TYPE_PARAMETER_LIST)) { if (ast.has(it, TYPE_REFERENCE) || ast.has(it, MODIFIER_LIST)) decline("alias parameter") }
             }
             ENUM_ENTRY -> modifiers(n, emptySet())
-            WHEN -> withoutSubject(n)
+            WHEN -> {
+                val variable = ast.child(n, PROPERTY)
+                if (variable >= 0 && (ast.has(variable, KW_VAR) || !ast.has(variable, EQ))) decline("variable of a when")
+                withoutSubject(n)
+            }
             PROPERTY_ACCESSOR -> accessor(n)
+            CLASS_LITERAL_EXPRESSION -> if (ast.raw(ast.first(n)).substringAfterLast('.').trim() in setOf("OptIn", "RequiresOptIn")) decline("opt-in marker as a type")
             INTEGER_CONSTANT, FLOAT_CONSTANT, CHARACTER_CONSTANT -> touching(n)
             STRING_TEMPLATE -> { touching(n); if (ast.start(n).let { it > 0 && Character.isJavaIdentifierPart(ast.text[it - 1]) }) decline("literal next to a word") }
         }
@@ -42,6 +49,25 @@ internal class Shape(private val ast: Ast) {
 
     private fun modifiers(n: Int, allowed: Set<Int>) = ast.each(ast.child(n, MODIFIER_LIST)) {
         if (ast.kind(it) != ANNOTATION_ENTRY && ast.kind(it) !in allowed) decline("modifier")
+    }
+
+    /** Whether a subclass can inherit the declaration [n]. An anonymous object is no exception to K2. */
+    private fun inherited(n: Int): Boolean {
+        val around = ast.parent(n)
+        if (around == 0) return false
+        val owner = if (ast.kind(around) == CLASS_BODY) ast.parent(around) else return true
+        return ast.kind(owner) != ENUM_ENTRY && (ast.kind(owner) != OBJECT_DECLARATION || ast.kind(ast.parent(owner)) == OBJECT_LITERAL || ast.has(ast.child(owner, MODIFIER_LIST), KW_COMPANION))
+    }
+
+    private fun repeated(list: Int) {
+        var visible = false
+        ast.each(list) { m ->
+            val kind = ast.kind(m)
+            if (kind == ANNOTATION_ENTRY || kind == CONTEXT_PARAMETER_LIST) return@each
+            if (kind == KW_PROTECTED && !inherited(ast.parent(list))) decline("protected where nothing inherits")
+            if (kind in visibilities) { if (visible) decline("incompatible modifiers"); visible = true }
+            for (other in m + 1 until ast.next(list)) if (ast.kind(other) == kind && ast.parent(other) == list) decline("repeated modifier")
+        }
     }
 
     private fun declares(n: Int) = ast.has(n, KW_VAL) || ast.has(n, KW_VAR)
@@ -87,6 +113,7 @@ internal class Shape(private val ast: Ast) {
         val params = ast.child(n, TYPE_PARAMETER_LIST)
         if (name in 0 until params) decline("type parameters after the name")
         val place = ast.kind(ast.parent(n))
+        if (name < 0 && (ast.parent(n) == 0 || place == CLASS_BODY)) decline("function without a name")
         if (name >= 0 && ast.parent(n) != 0 && place != CLASS_BODY && place != BLOCK && place != ANNOTATED_EXPRESSION) decline("named function as an expression")
     }
 

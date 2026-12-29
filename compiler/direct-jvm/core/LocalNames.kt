@@ -73,6 +73,8 @@ internal class LocalNames(private val file: SourceFile) {
             }
             LAMBDA_EXPRESSION -> { val own = number(around); names[n] = own; children(ast.child(n, FUNCTION_LITERAL), own) }
             CALLABLE_REFERENCE_EXPRESSION -> { val own = number(around); names[n] = own; children(n, own) }
+            // The lambda of a contract is no code.
+            BLOCK -> { val contract = contractCall(ast, n); ast.each(n) { if (it != contract) walk(it, around) } }
             MODIFIER_LIST, TYPE_REFERENCE, TYPE_ARGUMENT_LIST -> Unit
             else -> children(n, around)
         }

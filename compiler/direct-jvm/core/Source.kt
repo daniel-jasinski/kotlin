@@ -35,6 +35,8 @@ class SourceFile(val module: Module, val ast: Ast) {
             val parts = path(name).joinToString("/")
             val alias = ast.child(n, IMPORT_ALIAS).let { if (it < 0) null else ast.name(it) }
             imports.add(Import(parts, alias, star, ast.line(ast.start(n))))
+            val seen = alias ?: parts.substringAfterLast('/')
+            if (!star && !parts.startsWith("kotlin/") && (seen in ignoredAnnotations || seen in jvmAnnotations)) ast.foreign.add(seen)
         }
         var custom: String? = null
         ast.each(annotations) { n ->
@@ -68,13 +70,7 @@ class SourceFile(val module: Module, val ast: Ast) {
                     classes.add(SourceClass(id, this, n, null, scope, (if (pack.isEmpty()) "" else "$pack/") + name).also { module.add(it) })
                 }
                 TYPEALIAS -> {
-                    val name = ast.name(n)
-                    val params = module.typeParams(this, n, scope)
-                    val inner = if (params.isEmpty()) scope else ParamScope(params, scope)
-                    val alias = AliasSymbol("$pack/$name", params) { module.typeOf(this, ast.child(n, TYPE_REFERENCE), inner) }
-                    alias.visibility = module.visibility(ast, n)
-                    alias.file = this
-                    alias.node = n
+                    val alias = module.alias(this, n, "$pack/", scope)
                     aliases.add(alias)
                     module.add(alias)
                 }
@@ -100,8 +96,12 @@ internal fun sanitize(name: String): String = buildString { for (c in name) appe
 
 internal fun annotationName(ast: Ast, n: Int): String {
     val type = ast.child(ast.child(ast.child(n, CONSTRUCTOR_CALLEE), TYPE_REFERENCE), USER_TYPE)
-    return ast.name(ast.child(type, REFERENCE_EXPRESSION))
+    val name = ast.name(ast.child(type, REFERENCE_EXPRESSION))
+    return if (name !in ast.foreign) name else "another $name"
 }
+
+/** What an annotation says it is for, such as `get`. */
+internal fun site(ast: Ast, n: Int): String? = ast.child(n, ANNOTATION_TARGET).let { if (it < 0) null else ast.raw(it).trim().removeSuffix(":").trim() }
 
 internal fun stringArgument(ast: Ast, n: Int): String? {
     val args = ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT)
@@ -129,15 +129,19 @@ class ClassScope(val symbol: ClassSymbol, parent: Scope, val static: Boolean = f
     }
 }
 
-internal fun nestedClass(symbol: ClassSymbol, name: String): ClassSymbol? {
-    symbol.nested(name)?.let { return it }
+/** The class and its superclasses. What an interface declares inside it is not inherited. */
+private fun inheriting(c: ClassSymbol): List<ClassSymbol> = c.ancestry.keys.filter { it === c || !it.isInterface }
+
+/** The class or alias of a name inside a class, which can come from a supertype or a companion object. */
+internal fun nestedClass(symbol: ClassSymbol, name: String): Any? {
+    symbol.classifier(name)?.let { return it }
     // While the supertypes of a class resolve, only its own nested classes are in sight.
-    val above = if (symbol is SourceClass && symbol.resolving) null else symbol.ancestry.keys.firstNotNullOfOrNull { it.nested(name) }
+    val above = if (symbol is SourceClass && symbol.resolving) null else inheriting(symbol).firstNotNullOfOrNull { it.classifier(name) }
     if (above != null && symbol is SourceClass && symbol.anonymous) decline("class inherited by an anonymous object")
     val companion = symbol.companion?.takeIf { it !== symbol } ?: return above
-    val beside = companion.nested(name)
+    val beside = companion.classifier(name)
     if (beside != null && above != null) decline("nested class with a namesake above")
-    if (beside == null && above == null && !(companion is SourceClass && companion.resolving) && companion.ancestry.keys.any { it.nested(name) != null }) decline("class inherited by a companion")
+    if (beside == null && above == null && !(companion is SourceClass && companion.resolving) && inheriting(companion).any { it.classifier(name) != null }) decline("class inherited by a companion")
     return beside ?: above
 }
 
@@ -164,7 +168,7 @@ class FileScope(val file: SourceFile) : Scope(null) {
         if (!renamed(file.pack, name)) module.classifier(file.pack, name)?.let { return it }
         module.library.builtin(name)?.let { if (!renamed(it.id.substringBeforeLast('/'), name)) return it }
         val stars = file.imports.filter { it.star && !renamed(it.path, name) }.mapNotNull { import ->
-            module.classifier(import.path, name) ?: (module.classifierByPath(import.path) as? ClassSymbol)?.nested(name)
+            module.classifier(import.path, name) ?: (module.classifierByPath(import.path) as? ClassSymbol)?.classifier(name)
         }.distinct()
         if (stars.size > 1) decline("ambiguous star import")
         stars.singleOrNull()?.let { return it }
@@ -193,22 +197,32 @@ class FileScope(val file: SourceFile) : Scope(null) {
         }
     }
 
+    /** The object whose member [s] the file imports, with the class that the object has it from. */
+    fun importedFrom(s: CallableSymbol): Pair<ClassSymbol, ClassType> = file.imports.filter { it.star || it.path.substringAfterLast('/') == s.name }.mapNotNull { import ->
+        val home = file.module.classifierByPath(if (import.star) import.path else import.path.substringBeforeLast('/', "")) as? ClassSymbol
+        val members = if (home?.isObject != true) emptyList() else if (s is FunctionSymbol) home.allFunctions(s.name) else home.allProperties(s.name)
+        members.firstOrNull { it.symbol === s }?.let { home!! to it.owner }
+    }.distinctBy { it.first }.singleOrNull() ?: decline("import from an object")
+
     private inline fun <S : CallableSymbol> levels(
         name: String, top: (String, String) -> List<S>, default: (String) -> List<S>, member: (ClassSymbol, String) -> List<S>,
     ): List<List<S>> {
         val explicit = if (file.imports.isEmpty()) emptyList() else file.imports.filter { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name }.flatMap { import ->
             val own = import.path.substringAfterLast('/')
             val home = import.path.substringBeforeLast('/', "")
-            top(home, own) + ((file.module.classifierByPath(home) as? ClassSymbol)?.let { member(it, own) }.orEmpty())
+            top(home, own) + ((file.module.classifierByPath(home) as? ClassSymbol)?.let { member(it, own) }.orEmpty().filter { offered(it) })
         }.distinct()
         val own = if (renamed(file.pack, name)) emptyList() else top(file.pack, name)
         val stars = if (file.imports.none { it.star }) emptyList() else file.imports.filter { it.star && !renamed(it.path, name) }.flatMap { import ->
-            top(import.path, name) + ((file.module.classifierByPath(import.path) as? ClassSymbol)?.let { member(it, name) }.orEmpty())
+            top(import.path, name) + ((file.module.classifierByPath(import.path) as? ClassSymbol)?.let { member(it, name) }.orEmpty().filter { offered(it) })
         }.distinct()
         val others = if (file.imports.none { it.alias != null }) default(name) else defaultImports.flatMap { if (renamed(it, name)) emptyList() else top(it, name) }
         return listOf(explicit, own, stars, others).map { level -> if (level.all { file.sees(it) }) level else level.filter { file.sees(it) } }
     }
 }
+
+/** Whether an import of the member brings it into sight. The classes that see a private or protected one have it in their own scope. */
+internal fun offered(s: CallableSymbol): Boolean = s.visibility == Visibility.PUBLIC || s.visibility == Visibility.INTERNAL && s.origin == Origin.SOURCE
 
 /** Private to another file, or hidden from sources altogether. */
 internal fun SourceFile.sees(s: CallableSymbol): Boolean = !s.hidden && when (s.visibility) {
@@ -293,7 +307,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             val pack = parts.subList(0, split).joinToString("/")
             if (split > 0 && !hasPackage(pack)) continue
             var found = classifier(pack, parts[split]) ?: continue
-            for (i in split + 1..parts.lastIndex) found = (found as? ClassSymbol)?.nested(parts[i]) ?: return null
+            for (i in split + 1..parts.lastIndex) found = (found as? ClassSymbol)?.classifier(parts[i]) ?: return null
             return found
         }
         return null
@@ -310,13 +324,24 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
 
     // ---- types ----
 
-    /** `suspend () -> T`. The modifier belongs to a function type right behind it. */
-    private fun suspendType(file: SourceFile, n: Int, scope: Scope): Type {
+    /** The type at [type] with the annotations and the `suspend` of [modifiers], which belongs to a function type right behind it. */
+    private fun modifiedType(file: SourceFile, modifiers: Int, type: Int, scope: Scope): Type {
         val ast = file.ast
-        val modifiers = ast.child(n, MODIFIER_LIST)
-        val type = ast.child(n, FUNCTION_TYPE)
-        if (type < 0 || ast.children(modifiers, KW_SUSPEND).size != 1 || ast.first(modifiers) != ast.last(modifiers)) decline("type modifier")
-        return typeOf(file, type, scope, suspends = true)
+        if (modifiers < 0) return typeOf(file, type, scope)
+        val entries = ast.children(modifiers, ANNOTATION_ENTRY)
+        val suspends = ast.children(modifiers, KW_SUSPEND).size
+        var count = 0
+        ast.each(modifiers) { count++ }
+        if (suspends > 1 || suspends == 1 && ast.kind(type) != FUNCTION_TYPE || entries.size + suspends != count) decline("type modifier")
+        val notes = entries.map {
+            if (ast.has(it, ANNOTATION_TARGET)) decline("type modifier")
+            if (unchecked && annotationName(ast, it) == "UnsafeVariance") return Builtins.any
+            if (annotationClass(file, it, scope)?.let(::isScopeMarker) == true) decline("scope marker on a type")
+            bodies.typeAnnotation(file, it, scope)
+        }
+        if (notes.size > 1 && entries.mapTo(HashSet()) { annotationName(ast, it) }.size != notes.size) decline("repeated annotation")
+        val result = typeOf(file, type, scope, suspends = suspends > 0)
+        return if (notes.isEmpty()) result else annotated(result, notes)
     }
 
     /** Set while the variance rules look at a type, which skip what has `@UnsafeVariance`. */
@@ -326,22 +351,11 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val ast = file.ast
         if (n < 0) decline("absent type")
         when (ast.kind(n)) {
-            TYPE_REFERENCE, 0 -> {
-                val modifiers = ast.child(n, MODIFIER_LIST)
-                if (ast.has(modifiers, KW_SUSPEND)) return suspendType(file, n, scope)
-                ast.each(modifiers) {
-                    when (ast.kind(it)) {
-                        ANNOTATION_ENTRY -> if (annotationName(ast, it) != "UnsafeVariance") decline("type annotation") else if (unchecked) return Builtins.any
-                        else -> decline("type modifier")
-                    }
-                }
-                return typeOf(file, ast.last(n), scope)
-            }
+            TYPE_REFERENCE, 0 -> return modifiedType(file, ast.child(n, MODIFIER_LIST), ast.last(n), scope)
             NULLABLE_TYPE -> {
                 var inner = -1
                 ast.each(n) { if (ast.kind(it) != QUEST && ast.kind(it) != MODIFIER_LIST) inner = it }
-                if (ast.has(n, MODIFIER_LIST)) return suspendType(file, n, scope).with(true)
-                return typeOf(file, inner, scope).with(true)
+                return modifiedType(file, ast.child(n, MODIFIER_LIST), inner, scope).with(true)
             }
             USER_TYPE -> return userType(file, n, scope)
             FUNCTION_TYPE -> {
@@ -364,7 +378,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             INTERSECTION_TYPE -> {
                 val left = typeOf(file, n + 1, scope)
                 val right = typeOf(file, ast.last(n), scope)
-                if (left !is ParamType || right != Builtins.any || left.param.bounds.any { !admitsNull(it) }) decline("intersection type")
+                if (left !is ParamType || left.nullable || right != Builtins.any || left.param.bounds.any { !admitsNull(it) }) decline("intersection type")
                 return definite(left)
             }
             else -> decline("type ${kindNames[ast.kind(n)]}")
@@ -397,7 +411,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         }
         while (at < names.lastIndex && found != null) {
             at++
-            found = (found as? ClassSymbol ?: decline("qualified type")).nested(name(at))
+            found = (found as? ClassSymbol ?: decline("qualified type")).classifier(name(at))
         }
         return found
     }
@@ -417,7 +431,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val needed = if (found is AliasSymbol) found.optIn + ArrayList<String>().also { markers(type, it) } else (found as? ClassSymbol)?.optIn.orEmpty()
         if (needed.isNotEmpty()) checkUse(file, n, Needs(emptyList(), needed))
         val c = type.classType?.symbol
-        if (c?.kind == ClassKind.ANNOTATION && markerLevel(c) != null && ast.kind(ast.parent(ast.parent(ast.parent(n)))) != ANNOTATION_ENTRY) decline("opt-in marker as a type")
+        if (c?.kind == ClassKind.ANNOTATION && (c.id == "kotlin/OptIn" || c.id == "kotlin/RequiresOptIn" || markerLevel(c) != null) && ast.kind(ast.parent(ast.parent(ast.parent(n)))) != ANNOTATION_ENTRY) decline("opt-in marker as a type")
     }
 
     private fun projection(file: SourceFile, p: Int, scope: Scope): Arg {
@@ -431,11 +445,11 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
     fun instantiate(found: Any, args: List<Arg>, scope: Scope, file: SourceFile): Type = when (found) {
         is TypeParam -> if (args.isEmpty()) found.type else decline("type parameter with arguments")
         is AliasSymbol -> {
-            if (found.visibility == Visibility.PRIVATE && found.file !== file) decline("invisible type")
+            if (!visible(found, scope, file)) decline("invisible type")
             if (args.size != found.params.size) decline("type argument count")
             val target = if (args.all { it.variance == Variance.INV }) Subst.of(found.params, args.map { it.type })(found.target) else project(found.target, found.params.zip(args).toMap())
             // The alias of the alias is no longer of interest.
-            if (target is ClassType) ClassType(target.symbol, target.args, target.nullable, target.ext, Written(found, args, false), target.contexts) else target
+            if (target is ClassType) ClassType(target.symbol, target.args, target.nullable, target.ext, Written(found, args, false, target.notes), target.contexts) else target
         }
         is ClassSymbol -> {
             if (!visible(found, scope, file)) decline("invisible type")
@@ -491,6 +505,27 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         Visibility.INTERNAL -> c is SourceClass
         Visibility.PACKAGE -> c.pack == file.pack
         else -> c.outer == null || visible(c.outer!!, scope, file)
+    }
+
+    fun visible(a: AliasSymbol, scope: Scope, file: SourceFile): Boolean {
+        val owner = a.owner
+        return when (a.visibility) {
+            Visibility.PUBLIC -> true
+            Visibility.INTERNAL -> a.file != null
+            Visibility.PRIVATE -> if (owner == null) a.file === file else enclosing(scope).any { it === owner || outermost(it) === outermost(owner) && inside(it, owner.sharer) }
+            Visibility.PROTECTED -> enclosing(scope).any { owner!! in it.ancestry }
+            else -> false
+        } && (owner == null || visible(owner, scope, file))
+    }
+
+    fun alias(file: SourceFile, n: Int, prefix: String, scope: Scope): AliasSymbol {
+        val params = typeParams(file, n, scope)
+        val inner = if (params.isEmpty()) scope else ParamScope(params, scope)
+        return AliasSymbol(prefix + file.ast.name(n), params) { typeOf(file, file.ast.child(n, TYPE_REFERENCE), inner) }.also {
+            it.visibility = visibility(file.ast, n)
+            it.file = file
+            it.node = n
+        }
     }
 
     private fun outermost(c: ClassSymbol): ClassSymbol = c.outer?.let { outermost(it) } ?: c
@@ -608,41 +643,34 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
 
     /** Annotations with a meaning the compiler has to give them, or none at run time. Others need output it does not write. */
     fun checkAnnotation(ast: Ast, n: Int): String = annotationName(ast, n).also {
-        if (it == "Deprecated") deprecation(ast, n, true)
+        if (it == "Deprecated") deprecation(ast, n)
         if (it == "Suppress") for (a in ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT)) if (!plainText(ast, ast.last(a))) decline("annotation argument")
         if (it == "JvmName") stringArgument(ast, n).let { name -> if (name.isNullOrEmpty() || name.any { c -> c in ".;[]/<>:\\" }) decline("illegal JVM name") }
     }
 
-    /** Checks what `@Deprecated` says. A level other than the default changes how uses resolve, so that only some declarations can have it. */
-    private fun deprecation(ast: Ast, n: Int, outer: Boolean) {
-        val list = ast.child(n, VALUE_ARGUMENT_LIST)
-        val given = HashSet<String>()
-        for ((i, a) in ast.children(list, VALUE_ARGUMENT).withIndex()) {
-            val e = ast.last(a)
-            val name = ast.child(a, VALUE_ARGUMENT_NAME).let { if (it < 0) null else ast.name(ast.last(it)) }
-            val fine = when {
-                ast.has(a, MUL) -> false
-                outer && ast.kind(e) == DOT_QUALIFIED_EXPRESSION && (if (name == null) i == 2 else name == "level") ->
-                    when (level(ast, e)) {
-                        "WARNING" -> true
-                        "ERROR" -> ast.kind(ast.parent(ast.parent(n))) in setOf(FUNCTION, PROPERTY, CLASS, OBJECT_DECLARATION, ENUM_ENTRY, PRIMARY_CONSTRUCTOR, SECONDARY_CONSTRUCTOR, PROPERTY_ACCESSOR)
-                        "HIDDEN" -> ast.kind(ast.parent(ast.parent(n))) in setOf(FUNCTION, PROPERTY, CLASS, OBJECT_DECLARATION) && !ast.has(n, ANNOTATION_TARGET)
-                        else -> false
-                    }
-                plainText(ast, e) -> if (outer) (if (name == null) i == 0 else name == "message") else name == null || name == "expression"
-                outer && ast.kind(e) == CALL_EXPRESSION && ast.name(ast.first(e)) == "ReplaceWith" && (if (name == null) i == 1 else name == "replaceWith") -> { deprecation(ast, e, false); true }
-                else -> false
-            }
-            if (!fine || !given.add(name ?: if (outer) listOf("message", "replaceWith", "level")[i] else "$i")) decline("deprecation")
+    /** Checks where `@Deprecated` stands. A level other than the default changes how uses resolve, so that only some declarations can have it. */
+    private fun deprecation(ast: Ast, n: Int) {
+        val on = ast.kind(ast.parent(ast.parent(n)))
+        val fine = when (deprecationLevel(ast, n)) {
+            "ERROR" -> on in setOf(FUNCTION, PROPERTY, CLASS, OBJECT_DECLARATION, ENUM_ENTRY, PRIMARY_CONSTRUCTOR, SECONDARY_CONSTRUCTOR, PROPERTY_ACCESSOR)
+            "HIDDEN" -> on in setOf(FUNCTION, PROPERTY, CLASS, OBJECT_DECLARATION) && !ast.has(n, ANNOTATION_TARGET)
+            else -> true
         }
+        if (!fine) decline("deprecation")
     }
 
-    private fun level(ast: Ast, e: Int): String? =
-        ast.raw(e).removePrefix("kotlin.").let { if (it.startsWith("DeprecationLevel.")) it.substringAfter('.') else null }?.takeIf { it == "WARNING" || it == "ERROR" || it == "HIDDEN" }
-
-    /** The level of a `@Deprecated` annotation. */
-    fun deprecationLevel(ast: Ast, n: Int): String =
-        ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).firstNotNullOfOrNull { a -> ast.last(a).takeIf { ast.kind(it) == DOT_QUALIFIED_EXPRESSION }?.let { level(ast, it) } } ?: "WARNING"
+    /** The level of a `@Deprecated` annotation. It has to be known before names resolve. What the names mean is checked with the other arguments. */
+    fun deprecationLevel(ast: Ast, n: Int): String {
+        for ((i, a) in ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).withIndex()) {
+            val name = ast.child(a, VALUE_ARGUMENT_NAME).let { if (it < 0) null else ast.name(ast.last(it)) }
+            if (ast.has(a, MUL)) decline("deprecation")
+            if (if (name == null) i != 2 else name != "level") continue
+            var e = ast.last(a)
+            if (ast.kind(e) == DOT_QUALIFIED_EXPRESSION) e = ast.last(e)
+            return (if (ast.kind(e) == REFERENCE_EXPRESSION) ast.name(e) else "").takeIf { it == "WARNING" || it == "ERROR" || it == "HIDDEN" } ?: decline("deprecation")
+        }
+        return "WARNING"
+    }
 
     private fun plainText(ast: Ast, n: Int): Boolean {
         if (ast.kind(n) != STRING_TEMPLATE) return false
@@ -657,7 +685,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val result = LinkedHashMap<String, Int>()
         for (a in ast.children(list, ANNOTATION_ENTRY)) {
             val name = annotationName(ast, a)
-            if (name in ignoredAnnotations || name in jvmAnnotations) if (!ast.has(a, ANNOTATION_TARGET)) result[checkAnnotation(ast, a)] = a
+            if (name in ignoredAnnotations || name in jvmAnnotations) if (!ast.has(a, ANNOTATION_TARGET) || name == "Deprecated" && site(ast, a) == "all") result[checkAnnotation(ast, a)] = a
         }
         return result
     }
@@ -668,7 +696,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
     private fun notes(ast: Ast, n: Int): List<Note> = annotations(ast, n).mapNotNull { (name, a) -> note(ast, name, a) }
 
     fun note(ast: Ast, name: String, a: Int): Note? = when (name) {
-        "Deprecated" -> Note("kotlin/Deprecated", true, arguments(ast, a, listOf("message", "replaceWith", "level")).also { if (it.none { (name) -> name == "message" }) decline("deprecation") })
+        "Deprecated" -> Note("kotlin/Deprecated", true, listOf("level" to EntryValue(library.classOrNull("kotlin/DeprecationLevel")!!, deprecationLevel(ast, a))))
         "JvmName" -> Note("kotlin/jvm/JvmName", false, arguments(ast, a, listOf("name")))
         "JvmStatic" -> Note("kotlin/jvm/JvmStatic", true, emptyList())
         "JvmOverloads" -> Note("kotlin/jvm/JvmOverloads", false, emptyList())
@@ -677,14 +705,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
 
     private fun arguments(ast: Ast, n: Int, names: List<String>): List<Pair<String, Any>> =
         ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).mapIndexed { i, a ->
-            val e = ast.last(a)
             val given = ast.child(a, VALUE_ARGUMENT_NAME)
-            val value: Any = if (ast.kind(e) == STRING_TEMPLATE) text(ast, e) else if (ast.kind(e) != CALL_EXPRESSION) EntryValue(library.classOrNull("kotlin/DeprecationLevel")!!, level(ast, e)!!) else {
-                val all = ast.children(ast.child(e, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).map { ast.last(it) }
-                if (all.isEmpty()) decline("deprecation")
-                Note("kotlin/ReplaceWith", true, listOf("expression" to text(ast, all[0]), "imports" to all.drop(1).map { text(ast, it) }))
-            }
-            (if (given < 0) names[i] else ast.name(ast.last(given))) to value
+            (if (given < 0) names[i] else ast.name(ast.last(given))) to text(ast, ast.last(a))
         }
 
     private fun text(ast: Ast, n: Int): String = buildString {
@@ -706,7 +728,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val list = if (p.node >= 0) ast.child(p.node, MODIFIER_LIST) else -1
         if (list >= 0 && ast.has(list, ANNOTATION_ENTRY)) for (a in ast.children(list, ANNOTATION_ENTRY)) {
             val name = annotationName(ast, a)
-            val site = ast.child(a, ANNOTATION_TARGET).let { if (it < 0) null else ast.raw(it).trim().removeSuffix(":").trim() }
+            val site = site(ast, a)
             if (name in jvmAnnotations && (site == (if (setter) "set" else "get") || site == null && name == "JvmStatic")) result[checkAnnotation(ast, a)] = a
         }
         return result
@@ -743,6 +765,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         if (f.params.count { it.vararg != null } > 1) decline("several varargs")
         val body = ast.child(n, BLOCK)
         val hasBody = body >= 0 || ast.has(n, EQ)
+        if (contractCall(ast, body) >= 0) f.contracted = lazy(LazyThreadSafetyMode.PUBLICATION) { bodies.contract(f) }
         f.isOverride = ast.modifier(n, KW_OVERRIDE)
         f.visibility = visibility(ast, n)
         f.modality = modality(ast, n, owner, hasBody)
@@ -825,6 +848,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             (initialized || !p.customGetter || p.isVar && !hasBody(setter) || mentionsField(ast, getter) || mentionsField(ast, setter))
         if (initialized && p.customGetter && !(p.isVar && !hasBody(setter)) && !mentionsField(ast, getter) && !mentionsField(ast, setter)) decline("initializer without a field")
         p.getterNode = getter
+        if (getter >= 0 && contractCall(ast, ast.child(getter, BLOCK)) >= 0) p.contracted = lazy(LazyThreadSafetyMode.PUBLICATION) { bodies.contract(p) }
         p.setterNode = setter
         when {
             declared >= 0 -> p.type = typeOf(file, declared, inner)
@@ -904,7 +928,9 @@ internal fun Module.typeOfErased(file: SourceFile, n: Int, scope: Scope, tested:
     val t = typeOf(file, n, scope)
     if (t is ParamType) { if (!t.param.reified) decline("test of an erased type"); return t }
     if (t !is ClassType) decline("test type")
-    if (t.args.all { it.variance == Variance.STAR } || t.symbol.id == "kotlin/Array" && known(t) && value.classType?.symbol?.id != "kotlin/Array") return t
+    if (t.args.all { it.variance == Variance.STAR }) return t
+    // A value of `MutableList<out Int>` can be a list of a subclass.
+    if (value is ClassType && value.args.withIndex().any { (i, v) -> v.variance != Variance.INV && v.variance != Variance.STAR && value.symbol.params[i].variance == Variance.INV }) decline("test of an erased type")
     val infer = Infer()
     val vars = t.symbol.params.map { InferVar(it) }
     val open = ClassType(t.symbol, vars.map { Arg(Variance.INV, it.type) }, false)
@@ -933,8 +959,15 @@ internal fun Module.typeWithout(file: SourceFile, n: Int, scope: Scope): ClassSy
 
 /** The type of the class whose arguments all follow from those of the value. */
 internal fun completed(c: ClassSymbol, e: Expr): ClassType {
-    if (e is GetLocal && e.type != e.local.type || e is GetProp && e.type != e.declared || e is ThisRef) decline("type argument count")
-    val value = e.type
+    if (e is ThisRef) decline("type argument count")
+    val found = completed(c, e.type)
+    // Several types can be known of a variable. They have to agree.
+    val declared = if (e is GetLocal) e.local.type else if (e is GetProp) e.declared else e.type
+    if (e.type != declared && completed(c, declared ?: decline("type argument count")) != found) decline("type argument count")
+    return found
+}
+
+private fun completed(c: ClassSymbol, value: Type): ClassType {
     val from = (if (value is FlexType) value.lower else value) as? ClassType ?: decline("type argument count")
     val view = if (c === from.symbol) c.self else c.ancestry[from.symbol] ?: decline("type argument count")
     val found = HashMap<TypeParam, Arg>()
@@ -963,5 +996,11 @@ private fun known(t: ClassType): Boolean = t.args.all { a -> a.variance == Varia
 /** Resolves a body when a declaration without a type needs it. */
 interface BodyInference {
     fun inferResult(f: FunctionSymbol): Type
+    fun typeAnnotation(file: SourceFile, n: Int, scope: Scope): TypeAnnotation
     fun inferType(p: PropertySymbol): Type
+
+    /** Whether the body that is being resolved is the one that gives the property its type. */
+    fun isInferring(p: PropertySymbol): Boolean
+    fun contract(f: FunctionSymbol): Contract
+    fun contract(p: PropertySymbol): Contract
 }

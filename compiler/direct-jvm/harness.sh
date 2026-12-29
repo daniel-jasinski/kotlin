@@ -46,7 +46,7 @@ run_harness() {
         -Dkotlin.mockJDK.annotations.path="$(library annotations)" \
         -Dkotlin.full.stdlib.path="$(library kotlin-stdlib)" -Dkotlin.reflect.jar.path="$(library kotlin-reflect)" \
         -Ddirect.jvm.k2.verdicts="$build/k2-verdicts" \
-        -Ddirect.jvm.k2.flags="-no-stdlib -no-reflect -jvm-target 25 ${stockFlags[*]}" \
+        -Ddirect.jvm.k2.flags="-no-stdlib -no-reflect -jvm-target 25" \
         -Dorg.jetbrains.kotlin.test.kotlin-stdlib="$(library kotlin-stdlib)" \
         -Dorg.jetbrains.kotlin.test.kotlin-stdlib-jdk8="$(library kotlin-stdlib-jdk8)" \
         -Dorg.jetbrains.kotlin.test.kotlin-reflect="$(library kotlin-reflect)" \

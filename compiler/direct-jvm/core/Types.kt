@@ -32,11 +32,11 @@ class ClassType(val symbol: ClassSymbol, val args: List<Arg>, override val nulla
     override fun with(nullable: Boolean): Type = when {
         nullable == this.nullable -> this
         args.isEmpty() && written == null -> symbol.plain(nullable)
-        else -> ClassType(symbol, args, nullable, ext, written?.let { Written(it.alias, it.args, nullable) }, contexts)
+        else -> ClassType(symbol, args, nullable, ext, written?.let { Written(it.alias, it.args, nullable, it.notes) }, contexts)
     }
 
     fun with(args: List<Arg>, change: (Type) -> Type): ClassType =
-        ClassType(symbol, args, nullable, ext, written?.let { w -> if (w.args.isEmpty()) w else Written(w.alias, w.args.map { Arg(it.variance, change(it.type), it.name) }, w.nullable) }, contexts)
+        ClassType(symbol, args, nullable, ext, written?.let { w -> if (w.args.isEmpty()) w else Written(w.alias, w.args.map { Arg(it.variance, change(it.type), it.name) }, w.nullable, w.notes) }, contexts)
 
     override fun equals(other: Any?): Boolean =
         this === other || other is ClassType && other.symbol === symbol && other.nullable == nullable && other.args == args
@@ -50,14 +50,43 @@ class ClassType(val symbol: ClassSymbol, val args: List<Arg>, override val nulla
     override fun toString() = symbol.id + (if (args.isEmpty()) "" else args.joinToString(", ", "<", ">")) + if (nullable) "?" else ""
 }
 
-/** The alias a type was written as. The metadata keeps it for tools. It takes no part in equality. */
-class Written(val alias: AliasSymbol, val args: List<Arg>, val nullable: Boolean)
+/** The alias a type was written as, and the annotations in front of it. The metadata keeps both for tools. They take no part in equality. */
+class Written(val alias: AliasSymbol?, val args: List<Arg>, val nullable: Boolean, val notes: List<TypeAnnotation> = emptyList())
+
+/** An annotation of a type in the source. Its arguments resolve when something asks for them. */
+class TypeAnnotation(read: () -> Note?) {
+    /** Null for one that the output does not keep. */
+    val note: Note? by lazy(LazyThreadSafetyMode.PUBLICATION, read)
+}
+
+/** The same type with projections of its own. */
+internal fun apart(t: Type): Type = when (t) {
+    is ClassType -> if (t.args.all { it.variance == Variance.INV }) t else t.with(t.args.map { if (it.variance == Variance.INV) it else Arg(it.variance, it.type, it.name) }) { it }
+    is FlexType -> apart(t.lower).let { if (it === t.lower) t else FlexType(it, t.upper) }
+    else -> t
+}
+
+/** The type with more annotations in front of it. */
+internal fun annotated(t: Type, notes: List<TypeAnnotation>): Type = if (t.notes.isNotEmpty()) (if (t.notes == notes) t else decline("annotation of an annotated type")) else when (t) {
+    is ClassType -> t.written.let { w -> ClassType(t.symbol, t.args, t.nullable, t.ext, Written(w?.alias, w?.args.orEmpty(), t.nullable, notes), t.contexts) }
+    is ParamType -> ParamType(t.param, t.nullable, t.definite, notes)
+    is FlexType -> t.map { annotated(it, notes) }
+    is InterType, is CapturedType, is VarType, is LitType -> t
+}
+
+internal val Type.notes: List<TypeAnnotation>
+    get() = when (this) {
+        is ClassType -> written?.notes.orEmpty()
+        is ParamType -> notes
+        is FlexType -> lower.notes
+        else -> emptyList()
+    }
 
 /** [definite] is `T & Any`. */
-class ParamType(val param: TypeParam, override val nullable: Boolean, val definite: Boolean = false) : Type() {
+class ParamType(val param: TypeParam, override val nullable: Boolean, val definite: Boolean = false, val notes: List<TypeAnnotation> = emptyList()) : Type() {
     override fun with(nullable: Boolean): Type = when {
-        nullable -> if (this.nullable) this else ParamType(param, true)
-        this.nullable -> param.type
+        nullable -> if (this.nullable) this else ParamType(param, true, false, notes)
+        this.nullable -> if (notes.isEmpty()) param.type else ParamType(param, false, false, notes)
         else -> this
     }
 
@@ -98,9 +127,12 @@ class LitType(val value: Long, override val nullable: Boolean = false, val compu
 }
 
 /** One projected argument of a receiver, captured for the duration of one call. */
-class CapturedType(val arg: Arg, val upper: Type, override val nullable: Boolean = false) : Type() {
+class CapturedType(val arg: Arg, val upper: Type, override val nullable: Boolean = false, private val bound: ((Type) -> Type)? = null) : Type() {
+    /** The declared bound in terms of the captured type itself, if it mentions the parameter. */
+    val exact: Type? get() = bound?.invoke(CapturedType(arg, upper, false, bound))
+
     val lower: Type? get() = if (arg.variance == Variance.IN) arg.type else null
-    override fun with(nullable: Boolean): Type = if (nullable == this.nullable) this else CapturedType(arg, upper, nullable)
+    override fun with(nullable: Boolean): Type = if (nullable == this.nullable) this else CapturedType(arg, upper, nullable, bound)
     override fun equals(other: Any?) = this === other || other is CapturedType && other.arg === arg && other.nullable == nullable
     override fun hashCode() = System.identityHashCode(arg)
     override fun toString() = "captured $arg"
@@ -122,6 +154,12 @@ internal fun flexible(lower: Type, upper: Type): Type = if (lower == upper) lowe
  * unknown mutability already keeps them apart.
  */
 internal fun promised(t: Type): Type = if (t is FlexType) (if (admitsNull(t.upper)) FlexType(t.lower, t.lower) else t) else FlexType(t, t)
+
+/** Whether two types are equal where a Java type can be any that it stands for. */
+internal fun alike(a: Type, b: Type): Boolean = a == b ||
+    a is FlexType && (alike(a.lower, b) || alike(a.upper, b)) ||
+    b is FlexType && (alike(a, b.lower) || alike(a, b.upper)) ||
+    a is ClassType && b is ClassType && a.symbol === b.symbol && a.nullable == b.nullable && a.args.size == b.args.size && a.args.indices.all { a.args[it].variance == b.args[it].variance && alike(a.args[it].type, b.args[it].type) }
 
 /** The same type of Java for bounds that [change] turned into others. */
 internal inline fun FlexType.map(change: (Type) -> Type): Type {
@@ -173,7 +211,7 @@ class Subst(private val params: List<TypeParam>, private val types: List<Type>, 
         }
         is ParamType -> {
             val found = find(t.param)
-            if (found == null) t else if (t.nullable) found.with(true) else if (t.definite) definite(found) else found
+            if (found == null) t else (if (t.nullable) found.with(true) else if (t.definite) definite(found) else found).let { if (t.notes.isEmpty()) it else annotated(it, t.notes) }
         }
         is FlexType -> t.map { invoke(it) }
         is InterType -> InterType(t.parts.map { invoke(it) })
@@ -190,8 +228,9 @@ class Subst(private val params: List<TypeParam>, private val types: List<Type>, 
 
 internal fun definite(t: Type): Type = when (t) {
     is ClassType, is LitType -> t.with(false)
-    is ParamType -> if (t.definite) t else if (t.param.bounds.any { !admitsNull(it) }) t.with(false) else ParamType(t.param, false, true)
-    is FlexType -> definite(t.lower)
+    is ParamType -> if (t.definite) t else if (t.param.bounds.any { !admitsNull(it) }) t.with(false) else ParamType(t.param, false, true, t.notes)
+    // A collection of Java stays one that may or may not change.
+    is FlexType -> if (t.lower.symbol === t.upper.symbol) definite(t.lower) else FlexType(definite(t.lower), definite(t.upper))
     is VarType -> VarType(t.v, false, true)
     is CapturedType -> CapturedType(t.arg, definite(t.upper))
     is InterType -> InterType(t.parts.map { definite(it) })

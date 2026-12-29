@@ -24,6 +24,15 @@ private val meta = setOf("kotlin/annotation/Target", "kotlin/annotation/Retentio
 /** Those of a data class that say who sees its copy function. */
 private val copying = setOf("kotlin/ConsistentCopyVisibility", "kotlin/ExposedCopyVisibility")
 
+/** Those that a nullness of a Java type is written with. On a Kotlin type they would contradict it. */
+private val nullnessNotes = setOf("NotNull", "Nullable", "UnknownNullability")
+
+internal const val JVM_WILDCARD = "kotlin/jvm/JvmWildcard"
+internal const val SUPPRESS_WILDCARDS = "kotlin/jvm/JvmSuppressWildcards"
+private val wildcards = setOf(JVM_WILDCARD, SUPPRESS_WILDCARDS)
+
+internal const val SUBCLASS_OPT_IN = "kotlin/SubclassOptInRequired"
+
 /** What the declaration of an opt-in marker may not list, and the places where the compiler takes one. */
 private val unmarkable = setOf("EXPRESSION", "FILE", "TYPE", "TYPE_PARAMETER")
 private val marked = setOf("CLASS", "ANNOTATION_CLASS", "FUNCTION", "CONSTRUCTOR", "PROPERTY", "PROPERTY_SETTER")
@@ -37,7 +46,6 @@ internal fun Library.annotationRules(c: ClassSymbol): AnnotationRules = rules.ge
     val own = find(if (c.origin == Origin.JAVA) "java/lang/annotation/Target" else "kotlin/annotation/Target")?.values?.values?.singleOrNull() as List<*>?
     if (own == null) return@getOrPut AnnotationRules(defaultTargets, retention)
     if (c.origin != Origin.JAVA) return@getOrPut AnnotationRules(own.mapTo(HashSet()) { it as String }, retention)
-    if ("TYPE_USE" in own) decline("annotation of types")
     AnnotationRules(own.flatMapTo(HashSet()) {
         when (it) {
             "TYPE" -> listOf("CLASS", "FILE")
@@ -45,6 +53,7 @@ internal fun Library.annotationRules(c: ClassSymbol): AnnotationRules = rules.ge
             "METHOD" -> listOf("FUNCTION", "PROPERTY_GETTER", "PROPERTY_SETTER")
             "PARAMETER" -> listOf("VALUE_PARAMETER")
             "FIELD", "LOCAL_VARIABLE", "CONSTRUCTOR", "TYPE_PARAMETER" -> listOf(it as String)
+            "TYPE_USE" -> listOf("TYPE")
             else -> emptyList()
         }
     }, retention)
@@ -87,7 +96,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
         if (all.any { it.site != null || !it.fits("EXPRESSION") }) decline("annotation of an expression")
     }
 
-    fun alias(a: AliasSymbol) { if (plain(a.file!!, a.node, a.file!!.scope, "TYPEALIAS").isNotEmpty()) decline("annotation of an alias") }
+    fun alias(a: AliasSymbol) { if (plain(a.file!!, a.node, (a.owner as SourceClass?)?.staticInside ?: a.file!!.scope, "TYPEALIAS").isNotEmpty()) decline("annotation of an alias") }
 
     fun constructor(c: SourceClass, f: FunctionSymbol) {
         if (f.node >= 0) {
@@ -112,7 +121,16 @@ internal class Annotations(private val module: Module, private val resolver: (So
         c.notes = notes(all)
         val copies = c.notes.count { it.id in copying }
         if (copies > 1 || copies == 1 && !c.data) decline("annotation for copies")
+        if (c.notes.any { it.id == SUBCLASS_OPT_IN }) subclassMarkers(c)
         if (c.kind == ClassKind.ANNOTATION) declared(c)
+        for (a in c.aliases.values) alias(a)
+    }
+
+    /** Only a class or interface that other code can extend freely says what a subclass has to opt in to. */
+    private fun subclassMarkers(c: SourceClass) {
+        val extendable = (c.kind == ClassKind.CLASS || c.kind == ClassKind.INTERFACE) && c.modality != Modality.FINAL && c.modality != Modality.SEALED && !c.functional && c.visibility != Visibility.LOCAL
+        val markers = c.notes.first { it.id == SUBCLASS_OPT_IN }.args.single().second as List<*>
+        if (!extendable || markers.any { m -> (m as ClassValue).type.classType?.symbol?.let { module.markerLevel(it) } == null }) decline("opt-in of subclasses")
     }
 
     /** What an annotation class tells Java about itself. */
@@ -149,6 +167,8 @@ internal class Annotations(private val module: Module, private val resolver: (So
         val scope = if (param != null) owner!!.staticInside else p.scope!!
         val carried = HashMap<String, ArrayList<Applied>>()
         fun add(to: String, a: Applied) { carried.getOrPut(to) { ArrayList(1) }.add(a) }
+        // Those without a site of their own come behind the others.
+        val moved = ArrayList<Applied>(0)
         val field = p.hasField && owner?.kind != ClassKind.ANNOTATION
         for (a in applied(file, p.node, scope)) when (a.site) {
             null -> {
@@ -156,7 +176,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
                 val onParam = param != null && a.fits("VALUE_PARAMETER")
                 if (onParam) add("param", a)
                 if (a.fits("PROPERTY")) add("property", a)
-                else if (a.fits("FIELD") && field) add("field", a)
+                else if (a.fits("FIELD") && field) moved.add(a)
                 else if (!onParam) decline("annotation target")
             }
             "param" -> if (param != null && a.fits("VALUE_PARAMETER")) add("param", a) else decline("annotation target")
@@ -165,6 +185,12 @@ internal class Annotations(private val module: Module, private val resolver: (So
             "delegate" -> if (a.fits("FIELD") && p.delegated) add("delegate", a) else decline("annotation target")
             "get" -> if (a.fits("PROPERTY_GETTER") && (p.getter != null || a.note == null)) add("get", a) else decline("annotation target")
             "set" -> if (a.fits("PROPERTY_SETTER") && p.isVar && (p.setter != null || a.note == null)) add("set", a) else decline("annotation target")
+            "all" -> {
+                if (p.delegated || a.marker || owner?.kind == ClassKind.ANNOTATION || !a.fits("PROPERTY") || a.symbol.pack.startsWith("kotlin") && a.symbol.id != "kotlin/Deprecated") decline("annotation target all")
+                if (param != null && a.fits("VALUE_PARAMETER")) add("param", a)
+                add("property", a)
+                moved.add(a)
+            }
             "setparam" -> if (a.fits("VALUE_PARAMETER") && p.isVar && (p.setter != null || a.note == null)) add("setparam", a) else decline("annotation target")
             else -> decline("annotation target ${a.site}")
         }
@@ -178,6 +204,12 @@ internal class Annotations(private val module: Module, private val resolver: (So
         accessor(p.getterNode, "get", "PROPERTY_GETTER")
         accessor(p.setterNode, "set", "PROPERTY_SETTER")
         if (p.setterNode >= 0) for (n in ast.children(ast.child(p.setterNode, VALUE_PARAMETER_LIST), VALUE_PARAMETER)) accessor(n, "setparam", "VALUE_PARAMETER")
+        for (a in moved) {
+            if (a.fits("FIELD")) add("field", a)
+            if (a.site == null) continue
+            if (a.fits("PROPERTY_GETTER") && p.getter != null) add("get", a)
+            if (a.fits("VALUE_PARAMETER") && p.setter != null) add("setparam", a)
+        }
         for (list in carried.values) distinct(list)
         fun of(to: String) = notes(carried[to].orEmpty())
         p.notes = of("property")
@@ -192,6 +224,20 @@ internal class Annotations(private val module: Module, private val resolver: (So
         param?.notes = of("param")
     }
 
+    private val types = HashMap<Pair<Ast, Int>, TypeAnnotation>()
+
+    /** The annotation of a type at the entry [n]. The type can stand in a header, where nothing resolves yet. */
+    fun type(file: SourceFile, n: Int, scope: Scope): TypeAnnotation = types.getOrPut(file.ast to n) {
+        TypeAnnotation {
+            val a = apply(file, n, scope)
+            if (!a.fits("TYPE")) decline("annotation target")
+            a.note
+        }
+    }
+
+    /** Checks the annotations of all types. */
+    fun types() { for (t in types.values.toList()) t.note }
+
     /** Refuses the annotations nothing above has looked at. */
     fun rest(file: SourceFile) {
         val seen = done[file.ast].orEmpty()
@@ -199,7 +245,9 @@ internal class Annotations(private val module: Module, private val resolver: (So
             if (n in seen) continue
             val name = annotationName(file.ast, n)
             if (name !in known) decline("annotation $name")
-            if ((module.classifier(name, file.scope) as? ClassSymbol)?.id.let { it != "kotlin/$name" && it != "kotlin/jvm/$name" } || module.allClasses().any { it.name == name }) decline("annotation name taken")
+            if (name == "Suppress") module.checkAnnotation(file.ast, n)
+            if (name == "OptIn") module.checkMarkers(file, n)
+            if ((module.classifier(name, file.scope) as? ClassSymbol)?.id.let { it != "kotlin/$name" && it != "kotlin/jvm/$name" } || module.allClasses().any { it.file === file && it.isAround(n) && nestedClass(it, name) != null }) decline("annotation name taken")
         }
     }
 
@@ -227,14 +275,19 @@ internal class Annotations(private val module: Module, private val resolver: (So
     private fun apply(file: SourceFile, n: Int, scope: Scope): Applied {
         val ast = file.ast
         done.getOrPut(ast) { HashSet() }.add(n)
-        val site = ast.child(n, ANNOTATION_TARGET).let { if (it < 0) null else ast.raw(it).trim().removeSuffix(":").trim() }
+        val site = site(ast, n)
         val c = symbol(file, n, scope)
         val rules = rules(c)
         val name = annotationName(ast, n)
         val note = if (name in known) {
             if (c.id != "kotlin/$name" && c.id != "kotlin/jvm/$name") decline("annotation name taken")
             module.checkAnnotation(ast, n)
-            if (name == "Deprecated" && module.classifier("DeprecationLevel", file.scope).let { it != null && (it as? ClassSymbol)?.id != "kotlin/DeprecationLevel" }) decline("deprecation")
+            if (name == "Deprecated") {
+                val level = module.deprecationLevel(ast, n)
+                val args = arguments(file, n, c, scope)
+                if (args.none { (name, value) -> name == "level" && (value as EntryValue).name == level } && level != "WARNING") decline("deprecation")
+                return Applied(c, rules, Note(c.id, true, args, c), site, emptyList(), false)
+            }
             if (name == "OptIn") arguments(file, n, c, scope)
             module.note(ast, name, n)
         } else {
@@ -257,8 +310,8 @@ internal class Annotations(private val module: Module, private val resolver: (So
     private fun allowed(c: ClassSymbol) {
         val pack = c.pack
         if (module.markerLevel(c) != null) return
-        if ((pack == "kotlin" || pack.startsWith("kotlin/")) && c.id !in meta && c.id !in copying && c.id != PUBLISHED && pack != "kotlin/test") decline("annotation ${c.name}")
-        if (pack.startsWith("java/lang") || pack == "org/jetbrains/annotations") decline("annotation ${c.name}")
+        if ((pack == "kotlin" || pack.startsWith("kotlin/")) && c.id !in meta && c.id !in copying && c.id != PUBLISHED && c.id != SUBCLASS_OPT_IN && c.id !in wildcards && pack != "kotlin/test") decline("annotation ${c.name}")
+        if (pack.startsWith("java/lang") || c.name in nullnessNotes) decline("annotation ${c.name}")
     }
 
     private fun rules(c: ClassSymbol): AnnotationRules {
@@ -331,7 +384,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
             if (ast.kind(n) != CALL_EXPRESSION || ast.has(n, TYPE_ARGUMENT_LIST) || ast.has(n, LAMBDA_ARGUMENT)) decline("annotation argument")
             val name = ast.first(n)
             if (ast.kind(name) != REFERENCE_EXPRESSION || module.classifier(ast.name(name), scope) !== c || taken(file, ast.name(name))) decline("annotation argument")
-            allowed(c)
+            if (c.id != "kotlin/ReplaceWith") allowed(c)
             return Note(c.id, true, arguments(file, n, c, scope), c)
         }
         for (i in n until ast.next(n)) if (ast.kind(i) == ANNOTATION_ENTRY) decline("annotation argument")

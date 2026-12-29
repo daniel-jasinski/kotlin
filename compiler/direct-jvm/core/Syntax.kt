@@ -53,6 +53,9 @@ class Ast(val file: String, val text: String, parser: DirectParser) : SyntaxSink
     var size = 0
         private set
 
+    /** Names of language annotations that an import of the file gives to other classes. */
+    val foreign = HashSet<String>(0)
+
     /** The annotation entries of the whole file. */
     val annotations = ArrayList<Int>(0)
 

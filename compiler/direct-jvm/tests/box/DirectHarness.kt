@@ -102,7 +102,7 @@ internal fun directInput(testServices: TestServices, module: TestModule): Direct
     if (directives[JDK_KIND].isNotEmpty()) throw DirectDeclined("setup", "specific JDK")
     val versions = directives[LanguageSettingsDirectives.API_VERSION].any { it != ApiVersion.LATEST } || directives[LanguageSettingsDirectives.LANGUAGE_VERSION].isNotEmpty()
     if (versions) throw DirectDeclined("setup", "language or API version")
-    if (LanguageSettingsDirectives.JVM_EXPOSE_BOXED in directives) throw DirectDeclined("setup", "code generation flags")
+    if (LanguageSettingsDirectives.JVM_EXPOSE_BOXED in directives || LanguageSettingsDirectives.EMIT_JVM_TYPE_ANNOTATIONS in directives) throw DirectDeclined("setup", "code generation flags")
     val configuration = try {
         testServices.compilerConfigurationProvider.getCompilerConfiguration(module, CompilationStage.FIRST)
     } catch (e: Exception) {

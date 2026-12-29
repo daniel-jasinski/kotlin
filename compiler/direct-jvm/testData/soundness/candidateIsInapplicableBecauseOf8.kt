@@ -1,0 +1,3 @@
+// K2: candidate 'val <T : Comparable<T>> List<T>.p: Int' is inapplicable because of a receiver type mismatch. Actual receiver type is 'List<Com...
+val <T : Comparable<T>> List<T>.p: Int get() = 1
+fun f(b: List<Comparable<*>>) = b.p

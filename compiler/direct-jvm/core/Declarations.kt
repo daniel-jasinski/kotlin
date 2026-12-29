@@ -3,6 +3,7 @@ package org.jetbrains.kotlin.direct
 /** Resolves every body of a module, on demand where a declaration takes its type from one. */
 class ModuleBodies(private val module: Module) : BodyInference {
     private val running = HashSet<Any>()
+    private var inferred: PropertySymbol? = null
     private val checks = Checks(module)
     private val annotations = Annotations(module, ::resolver)
 
@@ -18,6 +19,9 @@ class ModuleBodies(private val module: Module) : BodyInference {
             checks.file(file)
         }
         for (c in module.allClasses()) classBodies(c)
+        annotations.types()
+        // The signature of a function can depend on a result type that comes from its body.
+        for (c in module.allClasses() + module.localClasses) checks.signatures(c)
         for (file in module.files) {
             for (a in file.aliases) annotations.alias(a)
             annotations.rest(file)
@@ -64,9 +68,13 @@ class ModuleBodies(private val module: Module) : BodyInference {
         annotations.function(f)
     }
 
+    override fun typeAnnotation(file: SourceFile, n: Int, scope: Scope): TypeAnnotation = annotations.type(file, n, scope)
+
     override fun inferResult(f: FunctionSymbol): Type {
         if (f.frame != null) decline("recursive result type")
-        return body(f)
+        val before = inferred
+        inferred = null
+        return body(f).also { inferred = before }
     }
 
     private fun body(f: FunctionSymbol): Type {
@@ -76,11 +84,38 @@ class ModuleBodies(private val module: Module) : BodyInference {
         frame.label = f.name
         frame.isStatic = f.owner == null
         f.frame = frame
-        return resolver(f.file!!, f.node, f.scope!!, frame).functionBody(f, f.node, frame)
+        val declared = f.inferred
+        val result = resolver(f.file!!, f.node, f.scope!!, frame).functionBody(f, f.node, frame)
+        if (!declared && result == Builtins.nothing && !f.isOverride) decline("function of type Nothing")
+        return result
     }
+
+    /** Resolves the call of `contract` alone, which other bodies can ask for before the function has one. */
+    override fun contract(f: FunctionSymbol): Contract {
+        if (f.modality != Modality.FINAL || f.isOverride || f.isOperator && f.name in uncontracted) decline("contract not allowed")
+        val frame = Frame(null, f.owner, f.name)
+        frame.symbol = f
+        frame.isStatic = f.owner == null
+        val ast = f.file!!.ast
+        val e = resolver(f.file!!, f.node, f.scope!!, frame).contract(f, contractCall(ast, ast.child(f.node, BLOCK)), frame)
+        return ContractReader(frame, f.typeParams, f.contexts).read(e)
+    }
+
+    override fun contract(p: PropertySymbol): Contract {
+        if (p.modality != Modality.FINAL || p.isOverride) decline("contract not allowed")
+        val frame = Frame(null, p.owner, p.name)
+        frame.isStatic = p.owner == null
+        val ast = p.file!!.ast
+        val e = resolver(p.file!!, p.getterNode, accessorScope(p, frame), frame).contract(contractCall(ast, ast.child(p.getterNode, BLOCK)))
+        return ContractReader(frame, emptyList(), p.contexts).read(e)
+    }
+
+    override fun isInferring(p: PropertySymbol): Boolean = p === inferred
 
     override fun inferType(p: PropertySymbol): Type {
         if (!running.add(p)) decline("recursive property type")
+        val before = inferred
+        inferred = p
         val ast = p.file!!.ast
         val owner = p.owner as SourceClass?
         val type = when {
@@ -92,8 +127,9 @@ class ModuleBodies(private val module: Module) : BodyInference {
             else -> getter(p)
         }
         running.remove(p)
+        inferred = before
         if (type is VarType) decline("property type")
-        if (type is ClassType && type.symbol === Builtins.nothing.symbol && !type.nullable) decline("property of type Nothing")
+        if (type is ClassType && type.symbol === Builtins.nothing.symbol && !type.nullable && !p.isOverride) decline("property of type Nothing")
         return type
     }
 
@@ -145,11 +181,17 @@ class ModuleBodies(private val module: Module) : BodyInference {
         starting(r, owner, frame)
         r.initializing = p.node
         val before = r.currentFlow.touched
+        val reads = HashSet<PropertySymbol>()
+        if (owner != null) r.ahead = reads
         val e = r.full(ast.after(p.node, EQ), p.declaredType)
         settled(r, before)
+        if (reads.isNotEmpty()) readAhead[p] = reads
         p.initial = e
         return r to e
     }
+
+    /** What has to have a value where the initializer of a property runs. */
+    private val readAhead = HashMap<PropertySymbol, Set<PropertySymbol>>()
 
     private val topFrames = HashMap<SourceFile, Frame>()
     private fun topFrame(p: PropertySymbol): Frame = topFrames.getOrPut(p.file!!) {
@@ -202,7 +244,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         val block = ast.child(node, BLOCK)
         if (block >= 0) {
             frame.result = p.type
-            frame.body = r.block(block, null, false)
+            frame.body = r.block(block, null, false, contract = p.contract != null)
             frame.end = ast.line(ast.end(block) - 1)
             if (!r.currentFlow.dead && p.type != Builtins.unit) decline("missing return")
             return p.type
@@ -315,11 +357,21 @@ class ModuleBodies(private val module: Module) : BodyInference {
     }
 
     /** A delegated property keeps its delegate in a field of its own. Its accessors call the delegate. */
+    /** All uses of a generic property share one delegate, which must not keep a value whose type is an argument of one of them. */
+    private fun shared(ast: Ast, p: PropertySymbol, type: Type) {
+        for (i in p.node until ast.next(p.node)) if (ast.kind(i) == CLASS || ast.kind(i) == OBJECT_DECLARATION) decline("class in the delegate of a generic property")
+        if (!mentionsParam(type) { it in p.typeParams }) return
+        for (c in (type.classType ?: return).symbol.ancestry.keys) {
+            if (c.origin == Origin.JAVA && c.id != "java/lang/Object") decline("delegate with a type parameter of the property")
+            for (name in c.memberNames) if (c.properties(name).any { q -> mentionsParam(q.type) { true } }) decline("delegate with a type parameter of the property")
+        }
+    }
+
     private fun delegate(p: PropertySymbol) {
         if (p.delegateField != null) return
         val ast = p.file!!.ast
         val owner = p.owner as SourceClass?
-        if (p.typeParams.isNotEmpty()) decline("delegated generic property")
+
         if (owner?.kind == ClassKind.INTERFACE) decline("delegated interface property")
         val field = PropertySymbol(p.name + "\$delegate")
         p.delegateField = field
@@ -332,6 +384,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         val before = r.currentFlow.touched
         val (holder, _) = r.delegate(ast.last(ast.child(p.node, PROPERTY_DELEGATE)), p, self(), p.declaredType, p.receiver ?: self().type)
         settled(r, before)
+        if (p.typeParams.isNotEmpty()) shared(ast, p, r.inferredType(holder))
         place(field, p, r.inferredType(holder), holder)
         val get = Frame(null, owner, p.name)
         get.isStatic = owner == null
@@ -450,6 +503,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
                 init.add(SetField(p.delegateField!!, body.self(c), p.delegateField!!.initial!!))
             } else if (ast.has(n, EQ)) {
                 if (p.initial == null) p.initial = body.full(ast.after(n, EQ), p.declaredType)
+                else if (readAhead[p]?.all { it in body.currentFlow.assigned } == false) decline("property must be initialized")
                 p.type
                 initialize(p, body)
                 if (!p.isConst && !isDefault(p, p.initial!!)) init.add(SetField(p, body.self(c), p.initial!!).also { it.line = p.initial!!.line })
@@ -497,8 +551,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         if (c.kind == ClassKind.ENUM_ENTRY) return r.construct(c.outer as SourceClass, c.outer.self, ast.child(ast.child(c.node, INITIALIZER_LIST), SUPER_TYPE_CALL_ENTRY))
         val parent = c.supertypes.first { !it.symbol.isInterface }
         val entry = c.superEntries.firstOrNull { ast.kind(it) == SUPER_TYPE_CALL_ENTRY }
-        if (parent.symbol === Builtins.any.symbol && entry == null) return null
-        if (!primary) return null
+        if (c.implicitAny && entry == null || !primary) return null
         if (entry == null) decline("superclass is not initialized")
         return r.construct(parent.symbol, parent, entry)
     }
@@ -544,7 +597,9 @@ class ModuleBodies(private val module: Module) : BodyInference {
         val block = ast.child(f.node, BLOCK)
         if (block >= 0) frame.end = ast.line(ast.end(block) - 1)
         frame.body = if (block >= 0) body.block(block, null, false) else Block(emptyList(), Builtins.unit)
-        if (!own && open.any { p -> !body.currentFlow.dead && p !in body.currentFlow.assigned || frame.exit?.let { p !in it.assigned } == true }) decline("property must be initialized")
+        // K2 asks for the values again when a constructor that calls another one never ends.
+        if (own && body.currentFlow.dead && open.isNotEmpty()) decline("property must be initialized")
+        if (!own && open.any { p -> p !in body.currentFlow.assigned || frame.exit?.let { p !in it.assigned } == true }) decline("property must be initialized")
     }
 
     fun checkDelegationCycles() {

@@ -18,8 +18,9 @@ internal fun stands(t: Type, position: Variance): Boolean = when (t) {
     else -> true
 }
 
-/** Whether the signature of a member has the parameters of its class only in positions that allow them. */
-internal fun Module.stands(s: CallableSymbol): Boolean {
+/** Whether the signature of a member has the parameters of its class only in positions that allow them. What has `@UnsafeVariance` is [exempt] from the rules. */
+internal fun Module.stands(s: CallableSymbol, exempt: Boolean = true): Boolean {
+    fun checked(file: SourceFile?, n: Int, scope: Scope?): Type? = if (exempt) unexempt(file, n, scope) else null
     for (p in s.typeParams) for (b in p.bounds) if (!stands(b, Variance.IN)) return false
     if (s.receiver?.let { stands(it, Variance.IN) } == false) return false
     return when (s) {
@@ -29,7 +30,7 @@ internal fun Module.stands(s: CallableSymbol): Boolean {
 }
 
 /** The declared type of a declaration as far as the variance rules look at it, or null if that is all of it. */
-private fun Module.checked(file: SourceFile?, n: Int, scope: Scope?): Type? {
+private fun Module.unexempt(file: SourceFile?, n: Int, scope: Scope?): Type? {
     if (file == null || n < 0 || scope == null) return null
     val ast = file.ast
     val name = ast.child(n, IDENTIFIER)
@@ -44,5 +45,5 @@ private fun Module.checked(file: SourceFile?, n: Int, scope: Scope?): Type? {
 internal fun Module.ownOnly(s: CallableSymbol): Boolean {
     if (s.visibility != Visibility.PRIVATE || s.origin != Origin.SOURCE || s.isStatic) return false
     val c = s.owner ?: return false
-    return s.ownOnly ?: (variant(c) && !(s is FunctionSymbol && s.isConstructor) && !stands(s)).also { s.ownOnly = it }
+    return s.ownOnly ?: (variant(c) && !(s is FunctionSymbol && s.isConstructor) && !stands(s, false)).also { s.ownOnly = it }
 }

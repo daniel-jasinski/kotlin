@@ -168,7 +168,12 @@ internal fun narrower(a: Member<out CallableSymbol>, b: Member<out CallableSymbo
     fun result(m: Member<out CallableSymbol>) = substOf(m.owner)(m.symbol.let { if (it is FunctionSymbol) it.result else (it as PropertySymbol).type })
     val x = result(a)
     val y = result(b)
-    return if (x == y) 0 else if (Infer().let { i -> i.check { i.sub(x, y) } }) -1 else if (Infer().let { i -> i.check { i.sub(y, x) } }) 1 else 0
+    if (x == y) return 0
+    val below = Infer().let { i -> i.check { i.sub(x, y) } }
+    val above = Infer().let { i -> i.check { i.sub(y, x) } }
+    // Of two that suit each other, the one that is sure about null says more.
+    if (below && above && (x is FlexType) != (y is FlexType)) return if (x is FlexType) 1 else -1
+    return if (below) -1 else if (above) 1 else 0
 }
 
 private fun varargs(s: CallableSymbol) = if (s is FunctionSymbol && s.params.lastOrNull()?.vararg != null) Opcodes.ACC_VARARGS else 0

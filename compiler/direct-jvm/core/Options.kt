@@ -46,7 +46,12 @@ class Options(arguments: List<String> = emptyList()) {
     private fun scheme(value: String): Boolean = when (value) { "class" -> true; "indy" -> false; else -> decline("option value $value") }
 
     private fun feature(flag: String) {
-        val feature = LanguageFeature.fromString(flag.substring(1)) ?: decline("language feature $flag")
+        val name = flag.substring(1)
+        val feature = LanguageFeature.fromString(name) ?: decline("language feature $flag")
+        // This one only adds warnings, and without an error K2 accepts what it accepted before.
+        if (flag == "+DeprecateNameMismatchInShortDestructuringWithParentheses" || flag[0] == '-' && checks.any { name.startsWith(it) }) return
         if (LanguageVersionSettingsImpl.DEFAULT.supportsFeature(feature) != (flag[0] == '+')) decline("language feature $flag")
     }
+    /** How the names of features begin that are nothing but errors. */
+    private val checks get() = listOf("Forbid", "Prohibit", "Report")
 }

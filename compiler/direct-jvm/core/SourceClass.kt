@@ -55,6 +55,10 @@ class SourceClass(
 
     override val published: Boolean by lazy(LazyThreadSafetyMode.NONE) { module.published(file, node, outside) }
     override val optIn: List<String> by lazy(LazyThreadSafetyMode.NONE) { module.markers(file, node, outside) + outer?.optIn.orEmpty() }
+    override val subclassOptIn: List<String> by lazy(LazyThreadSafetyMode.NONE) { module.subclassMarkers(file, node, outside) }
+
+    /** Whether the node [n] of the file is in the class. */
+    fun isAround(n: Int): Boolean { var at = n; while (at > node) at = ast.parent(at); return at == node }
     override val ownScopeMarkers: List<String> by lazy(LazyThreadSafetyMode.NONE) { module.scopeMarkers(file, node, outside) }
 
     private var holding = false
@@ -147,13 +151,8 @@ class SourceClass(
             if (kind == ClassKind.INTERFACE && !s.isInterface) decline("interface with a superclass")
             if (kind == ClassKind.OBJECT && s.inner) decline("supertype kind")
             if (s.modality == Modality.SEALED && (s !is SourceClass || s.pack != pack || home != null)) decline("sealed supertype")
-            if (s is SourceClass && s.home == null && visibility != Visibility.LOCAL && rank(s) < rank(this)) decline("exposed supertype")
+            if (s is SourceClass && s.isInterface == isInterface && s.home == null && visibility != Visibility.LOCAL && !seen(s.visibility, s.outer).covers(seen(visibility, outer))) decline("exposed supertype")
         }
-    }
-
-    private fun rank(c: ClassSymbol): Int {
-        val own = when (c.visibility) { Visibility.PUBLIC -> 3; Visibility.PROTECTED -> 2; Visibility.INTERNAL -> 1; else -> 0 }
-        return minOf(own, c.outer?.let { rank(it) } ?: 3)
     }
 
     private val body = ast.child(node, CLASS_BODY)
@@ -184,6 +183,19 @@ class SourceClass(
 
     override fun nested(name: String): ClassSymbol? = nestedClasses[name]
     val nestedList: Collection<SourceClass> get() = nestedClasses.values
+    override fun alias(name: String): AliasSymbol? = aliases[name]
+
+    /** The aliases that the class declares, by name. They cannot use the type parameters of the class. */
+    val aliases: Map<String, AliasSymbol> by lazy(LazyThreadSafetyMode.NONE) {
+        val nodes = ast.children(body, TYPEALIAS)
+        if (nodes.isEmpty()) return@lazy emptyMap()
+        val result = LinkedHashMap<String, AliasSymbol>()
+        for (n in nodes) {
+            val alias = module.alias(file, n, id + ".", staticInside).also { it.owner = this }
+            if (ast.name(n) in nestedClasses || result.put(ast.name(n), alias) != null) decline("redeclaration")
+        }
+        result
+    }
 
     /** The class and all that are nested in it. */
     val within: List<SourceClass> get() = listOf(this) + nestedList.flatMap { it.within }
@@ -272,7 +284,7 @@ class SourceClass(
                     if (p.hasField || p.delegated || p.explicitField) initializers.add(n)
                 }
                 CLASS_INITIALIZER -> initializers.add(n)
-                CLASS, OBJECT_DECLARATION, ENUM_ENTRY, SECONDARY_CONSTRUCTOR, MODIFIER_LIST -> Unit
+                CLASS, OBJECT_DECLARATION, ENUM_ENTRY, SECONDARY_CONSTRUCTOR, MODIFIER_LIST, TYPEALIAS -> Unit
                 else -> decline("member ${kindNames[ast.kind(n)]}")
             }
         }
