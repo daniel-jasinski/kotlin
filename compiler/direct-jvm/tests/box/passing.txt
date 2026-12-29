@@ -15,6 +15,7 @@ compiler/direct-jvm/testData/box/inlineDefaultLambdas.kt
 compiler/direct-jvm/testData/box/inlineProperties.kt
 compiler/direct-jvm/testData/box/inlinedReferences.kt
 compiler/direct-jvm/testData/box/javaCollections.kt
+compiler/direct-jvm/testData/box/joinedStrings.kt
 compiler/direct-jvm/testData/box/lambdaResults.kt
 compiler/direct-jvm/testData/box/literalsInBranches.kt
 compiler/direct-jvm/testData/box/moduleOptIn.kt

@@ -28,10 +28,12 @@ check" tests the rule for `core`. The older compiler does not follow it.
 
 ## The core compiler
 
-`DirectCompiler.compile` takes a classpath, a module name and sources, and
-returns the class files. It throws `Decline` with a reason when it does
-not support or cannot prove something. One such place declines the whole
-module. The steps are:
+`DirectCompiler.compile` takes a classpath, a module name, sources and the
+opt-in markers that the module accepts, and returns the class files. It
+throws `Decline` with a reason when it does not support or cannot prove
+something. One such place declines the whole module. It supports only
+modules without Java sources, under the default language flags of Kotlin
+2.5. The steps are:
 
 1. `Syntax.kt` packs the parsed files into arrays, and `Shape.kt` declines
    syntax that the compiler does not know.
@@ -77,7 +79,11 @@ but not its exact bytes. The known differences are:
   collections get other bridges.
 * A lambda is a class only in code that other modules can copy, which is
   the code of an inline function. It then extends `kotlin.jvm.internal.Lambda`.
-  All other lambdas use `invokedynamic`.
+  All other lambdas use `invokedynamic`. Some callable references are
+  classes where K2 uses `invokedynamic`.
+* Metadata leaves out the parameter names in the inferred type of a
+  callable reference.
+* A `when` over an enum with an annotated condition has no `WhenMappings` class.
 
 ## Local check
 
@@ -153,6 +159,22 @@ outputs have to be equal byte for byte. The class files also run under
 full verification. It is the largest program in the checks that the
 compiler accepts as a whole, so a new source file in `core` can only use
 what the compiler supports.
+
+## Speed of the core compiler
+
+Run `bash speed.sh` from this directory to compile the sources of `core`
+45 times with the core compiler and then with K2, each in one process.
+It prints the median and the best speed of the last third of the runs in
+non-blank lines per second. Arguments are other files or directories to
+compile as one module, `RUNS` sets the number of runs and `SPEED_CP` the
+classpath of the sources. The core compiler returns the classes in
+memory, where K2 writes them to a directory. Other work on the machine
+changes the numbers a lot, so compare two versions side by side.
+
+The goal is 100,000 lines per second. On the development machine under
+load the best speed for `core`, 17,700 lines in large files, was 37,000,
+and K2 reached 2,800. A module of 3,154 upstream box tests, 65,000 lines
+in small files, reached 78,000.
 
 ## Upstream box tests
 

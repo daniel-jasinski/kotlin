@@ -8,6 +8,10 @@ private val binaryNames = mapOf(
     PLUSEQ to "plus", MINUSEQ to "minus", MULTEQ to "times", DIVEQ to "div", PERCEQ to "rem",
 )
 
+private val counters = setOf("kotlin/Int", "kotlin/Long", "kotlin/Char")
+private val searches = setOf("contains", "containsAll", "containsKey", "containsValue", "get", "getOrDefault", "remove", "removeAll", "retainAll", "indexOf", "lastIndexOf")
+private val whole = setOf("kotlin/Int", "kotlin/Long", "kotlin/Short", "kotlin/Byte", "kotlin/Char", "kotlin/Boolean")
+
 /** Resolves the statements and expressions of one declaration into a body tree. */
 class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame) : CallResolver(module, file) {
     init {
@@ -766,8 +770,6 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         b.type = right
         return Triple(a, b, if (down) -1 else 1)
     }
-
-    private val counters = setOf("kotlin/Int", "kotlin/Long", "kotlin/Char")
 
     private fun scopeDefines(name: String): Boolean = module.functions(file.pack, name).isNotEmpty() && file.pack != "kotlin/ranges"
 
@@ -2211,8 +2213,6 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return true
     }
 
-    private val searches = setOf("contains", "containsAll", "containsKey", "containsValue", "get", "getOrDefault", "remove", "removeAll", "retainAll", "indexOf", "lastIndexOf")
-
     /** A search in a collection must look for a type that one of its operands has. The marker of such functions is not in their class files. */
     private fun onlyInput(fn: FunctionSymbol, a: Applied) {
         if (fn.origin != Origin.KOTLIN || fn.name !in searches || fn.pack != "kotlin/collections" || a.vars.isEmpty()) return
@@ -2453,7 +2453,6 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun overridesNoEquals(t: Type): Boolean = memberTypesOf(t).any { it.symbol.kind == ClassKind.ENUM }
     private fun isNull(e: Expr) = e is Const && e.value == null
-    private val whole = setOf("kotlin/Int", "kotlin/Long", "kotlin/Short", "kotlin/Byte", "kotlin/Char", "kotlin/Boolean")
     private fun primitive(t: Type) = t is ClassType && t.symbol.id in primitives
 
     private fun literalOperand(e: Expr, lit: LitType, other: Type) {

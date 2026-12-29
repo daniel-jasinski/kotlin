@@ -1635,33 +1635,77 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     // ---- strings ----
 
-    private fun concat(e: Concat): String {
-        if (e.parts.size > 180) decline("long string template")
+    /**
+     * Joins strings as K2 does: nested templates, sums of strings and calls of
+     * `toString` in them become one list. Every part is computed before the
+     * first is turned into text, which programs can observe.
+     */
+    private fun concat(e: Expr): String {
+        val parts = ArrayList<Expr>()
+        flatten(e, parts)
+        val text = StringBuilder()
         val recipe = StringBuilder()
-        val params = StringBuilder("(")
         val constants = ArrayList<Any>()
+        val params = StringBuilder()
+        var slots = 0
         val start = held.size
-        for (p in e.parts) {
-            // The recipe is a constant of the class file, which has a limit. Halves of a pair can be in two parts.
-            val x = Constants.value(p.real)?.toString()?.takeIf { recipe.length + it.length <= 16000 }?.let { Const(it, Builtins.string) } ?: p.real
-            if (x is Const && x.value is String && x.value.none { it == '\u0001' || it == '\u0002' }) { recipe.append(x.value); continue }
-            if (x is Const && x.value is String) { recipe.append('\u0002'); constants.add(x.value); continue }
+        // The recipe is a constant of the class file too, which has a limit.
+        fun flush() {
+            if (text.none { it == '\u0001' || it == '\u0002' } && text.length < 1000 && recipe.length < 20000) recipe.append(text)
+            else for (part in text.chunked(21000)) { recipe.append('\u0002'); constants.add(part) }
+            text.clear()
+        }
+        fun join() {
+            if (constants.size > 200) decline("long string constant")
+            val bootstrap = Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/StringConcatFactory", "makeConcatWithConstants",
+                "(Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[$OBJECT)Ljava/lang/invoke/CallSite;", false)
+            mv.visitInvokeDynamicInsn("makeConcatWithConstants", "($params)Ljava/lang/String;", bootstrap, recipe.toString(), *constants.toTypedArray())
+            while (held.size > start) held.removeLast()
+        }
+        for (x in parts) {
+            val value = if (x is Const && x.value == null) "null" else Constants.value(x)
+            if (value != null) { text.append(value); continue }
+            // K2 loses the class of the value and shows what it wraps.
+            if (x is Cast && isMarked(desc(x.value.type))) decline("cast of a value class in a string")
+            flush()
             val t = kotlin(x.type)
             val own = if (isUnit(t)) UNIT else physical(x)
-            val d = if (isPrimitive(own) || own == "Ljava/lang/String;") own else OBJECT
-            if (d == OBJECT && unboxedOf(own) != null) { gen(x, own) } else gen(x, d)
+            var d = if (isPrimitive(own) || own == "Ljava/lang/String;") own else OBJECT
+            if (d == OBJECT && unboxedOf(own) != null) gen(x, own) else gen(x, d)
+            // The text of a value class comes from a function of the class, which runs at once.
+            if (isMarked(own) && t.classType?.symbol?.id !in unsignedIntegers) { static("java/lang/String", "valueOf", "($OBJECT)Ljava/lang/String;"); d = "Ljava/lang/String;" }
             params.append(d)
             recipe.append('\u0001')
             held.add(Held(d))
+            slots += sizeOf(d)
+            if (slots >= 199 && x !== parts.last()) {
+                join()
+                params.setLength(0); params.append("Ljava/lang/String;")
+                recipe.setLength(0); recipe.append('\u0001')
+                constants.clear()
+                held.add(Held("Ljava/lang/String;"))
+                slots = 1
+            }
         }
-        while (held.size > start) held.removeLast()
-        if (params.length == 1 && constants.isEmpty()) { mv.visitLdcInsn(recipe.toString()); return "Ljava/lang/String;" }
-        if (recipe.length > 21845) decline("long string constant")
-        val bootstrap = Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/StringConcatFactory", "makeConcatWithConstants",
-            "(Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[$OBJECT)Ljava/lang/invoke/CallSite;", false)
-        mv.visitInvokeDynamicInsn("makeConcatWithConstants", "$params)Ljava/lang/String;", bootstrap, recipe.toString(), *constants.toTypedArray())
+        if (params.isEmpty() && (text.length <= 21845 || text.toString().toByteArray().size <= 65535)) mv.visitLdcInsn(text.toString())
+        else { flush(); join() }
         return "Ljava/lang/String;"
     }
+
+    private fun flatten(e: Expr, into: MutableList<Expr>) {
+        val x = e.real
+        when {
+            x is Concat -> for (p in x.parts) flatten(p, into)
+            x is Call && isStringPlus(x) -> { flatten(x.dispatch ?: x.receiver!!, into); flatten(x.args[0]!!, into) }
+            x is Call && isToString(x) -> flatten(x.dispatch ?: x.receiver!!, into)
+            else -> into.add(x)
+        }
+    }
+
+    private fun isStringPlus(e: Call): Boolean = e.fn.name == "plus" && e.fn.origin == Origin.BUILTIN && (e.fn.owner?.id == "kotlin/String" || e.fn.owner == null && e.fn.intrinsic == "plus")
+
+    private fun isToString(e: Call): Boolean = e.fn.name == "toString" && !e.viaSuper && e.fn.params.isEmpty() && kotlin(e.fn.result).let { (if (it is FlexType) it.lower else it) == Builtins.string } &&
+        (e.dispatch != null && e.fn.receiver == null && !e.fn.isStatic || e.receiver != null && e.fn.owner == null && e.fn.intrinsic == "toString")
 
     // ---- conditions ----
 
@@ -2585,7 +2629,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         primitives[owner.id]?.let { return primitive(e, it) }
         if (owner.id == "kotlin/Array" || owner.id in primitiveArrays) return array(e)
         if (owner.id == "kotlin/String" && f.name == "plus") {
-            return concat(Concat(listOf(e.dispatch!!, e.args[0]!!)))
+            return concat(e)
         }
         return null
     }
@@ -2610,7 +2654,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 static("java/lang/String", "valueOf", "($p)Ljava/lang/String;")
                 return "Ljava/lang/String;"
             }
-            "plus" -> return concat(Concat(listOf(e.receiver!!, e.args[0]!!)))
+            "plus" -> return concat(e)
             "enumValues" -> {
                 val t = kotlin(e.typeArgs[0]) as? ClassType ?: decline("enumValues of a type parameter")
                 val d = "[L${t.symbol.jvmName};"
