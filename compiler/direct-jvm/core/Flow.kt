@@ -3,41 +3,61 @@ package org.jetbrains.kotlin.direct
 /** A property read through a stable path. */
 data class PropKey(val base: Any?, val prop: PropertySymbol)
 
+typealias Facts = List<Pair<Any, Type>>
+
+/** What follows for other values when a variable is `true`, is `false` or is not null. */
+data class Implied(val yes: Facts, val no: Facts, val some: Facts) {
+    fun isEmpty(): Boolean = yes.isEmpty() && no.isEmpty() && some.isEmpty()
+    fun without(gone: (Any) -> Boolean) = Implied(yes.filter { !gone(it.first) }, no.filter { !gone(it.first) }, some.filter { !gone(it.first) })
+}
+
 /**
  * What is known at one point of a body. [facts] gives extra types of stable
  * values. [assigned] and [touched] are the variables without an initializer
  * that are assigned on every and on some path to this point, and [written]
  * those assigned anywhere before it. A [dead] point is unreachable and joins
- * as the identity.
+ * as the identity. [implied] says what else is known once a variable is.
  */
-class Flow(val facts: Map<Any, List<Type>>, val assigned: Set<Any>, val touched: Set<Any>, val dead: Boolean = false, val written: Set<Any> = touched) {
+class Flow(
+    val facts: Map<Any, List<Type>>, val assigned: Set<Any>, val touched: Set<Any>, val dead: Boolean = false, val written: Set<Any> = touched,
+    val implied: Map<Local, Implied> = emptyMap(),
+) {
     fun learn(key: Any?, type: Type): Flow {
         if (key == null || dead) return this
         val known = facts[key].orEmpty()
-        return if (type in known) this else Flow(facts + (key to known + type), assigned, touched, false, written)
+        if (type in known) return this
+        val here = Flow(facts + (key to known + type), assigned, touched, false, written, implied)
+        return if (key is Local && key.raced.isEmpty() && !admitsNull(type)) implied[key]?.some?.let(here::learn) ?: here else here
     }
 
-    fun forget(key: Any): Flow {
-        val kept = facts.filterKeys { !dependsOn(it, key) }
-        return if (kept.size == facts.size) this else Flow(kept, assigned, touched, dead, written)
+    fun learn(facts: Facts): Flow = facts.fold(this) { f, (key, type) -> f.learn(key, type) }
+
+    /** What is known here and not at [base]. */
+    fun since(base: Flow): Facts = if (dead) emptyList() else facts.flatMap { (key, types) -> val old = base.facts[key].orEmpty(); types.filter { it !in old }.map { key to it } }
+
+    fun imply(l: Local, i: Implied): Flow = if (dead || i.isEmpty()) this else Flow(facts, assigned, touched, dead, written, implied + (l to i))
+
+    /** Drops all that depends on a key for which [gone] holds. */
+    private fun drop(gone: (Any) -> Boolean): Flow {
+        val kept = facts.filterKeys { !gone(it) }
+        val left = if (implied.isEmpty()) implied else implied.filterKeys { !gone(it) }.mapValues { (_, i) -> i.without(gone) }.filterValues { !it.isEmpty() }
+        return if (kept.size == facts.size && left == implied) this else Flow(kept, assigned, touched, dead, written, left)
     }
 
-    fun forgetNames(names: Set<String>): Flow {
-        if (names.isEmpty()) return this
-        val kept = facts.filterKeys { root(it).let { r -> !(r is Local && r.isVar && r.name in names) } }
-        return if (kept.size == facts.size) this else Flow(kept, assigned, touched, dead, written)
-    }
+    fun forget(key: Any): Flow = drop { dependsOn(it, key) }
 
-    fun forgetVars(): Flow = Flow(facts.filterKeys { root(it).let { r -> !(r is Local && r.isVar) } }, assigned, touched, dead, written)
+    fun forgetNames(names: Set<String>): Flow = if (names.isEmpty()) this else drop { root(it).let { r -> r is Local && r.isVar && r.name in names } }
+
+    fun forgetVars(): Flow = drop { root(it).let { r -> r is Local && r.isVar } }
 
     /** An assignment that nothing reaches does not count. */
-    fun assign(key: Any): Flow = if (dead) this else Flow(facts, assigned + key, touched + key, false, written + key)
-    fun end(): Flow = Flow(facts, assigned, touched, true, written)
+    fun assign(key: Any): Flow = if (dead) this else Flow(facts, assigned + key, touched + key, false, written + key, implied)
+    fun end(): Flow = Flow(facts, assigned, touched, true, written, implied)
 
     fun join(other: Flow): Flow {
         val all = if (written === other.written) written else written + other.written
-        if (dead) return if (other.dead) Flow(facts, assigned, touched + other.touched, true, all) else Flow(other.facts, other.assigned, other.touched, false, all)
-        if (other.dead) return Flow(facts, assigned, touched, false, all)
+        if (dead) return if (other.dead) Flow(facts, assigned, touched + other.touched, true, all, implied) else Flow(other.facts, other.assigned, other.touched, false, all, other.implied)
+        if (other.dead) return Flow(facts, assigned, touched, false, all, implied)
         val common = HashMap<Any, List<Type>>()
         for ((key, types) in facts) {
             val others = other.facts[key] ?: continue
@@ -45,11 +65,12 @@ class Flow(val facts: Map<Any, List<Type>>, val assigned: Set<Any>, val touched:
             if (Builtins.any !in kept && types.any { !admitsNull(it) } && others.any { !admitsNull(it) }) kept.add(Builtins.any)
             if (kept.isNotEmpty()) common[key] = kept
         }
-        return Flow(common, assigned intersect other.assigned, touched + other.touched, false, all)
+        val both = if (implied === other.implied) implied else implied.filter { (l, i) -> other.implied[l] == i }
+        return Flow(common, assigned intersect other.assigned, touched + other.touched, false, all, both)
     }
 
     /** The same facts with another record of assignments. */
-    fun withAssignments(from: Flow) = Flow(facts, from.assigned, from.touched, dead, from.written)
+    fun withAssignments(from: Flow) = Flow(facts, from.assigned, from.touched, dead, from.written, implied)
 
     companion object {
         /** Whether the key names one value for as long as it is in sight. */
@@ -60,17 +81,11 @@ class Flow(val facts: Map<Any, List<Type>>, val assigned: Set<Any>, val touched:
     }
 }
 
-/** Names assigned somewhere in a subtree, or only inside the closures of it. */
-internal fun assignedNames(ast: Ast, n: Int, closuresOnly: Boolean = false): Set<String> {
+/** Names assigned somewhere in a subtree. */
+internal fun assignedNames(ast: Ast, n: Int): Set<String> {
     if (n < 0) return emptySet()
     val names = HashSet<String>()
-    fun visit(i: Int, inside: Boolean) {
-        val kind = ast.kind(i)
-        if (inside) assignedName(ast, i)?.let(names::add)
-        val closure = i != n && (kind == FUNCTION_LITERAL || kind == FUNCTION || kind == CLASS_BODY)
-        ast.each(i) { visit(it, inside || closure) }
-    }
-    visit(n, !closuresOnly)
+    for (i in n until ast.next(n)) assignedName(ast, i)?.let(names::add)
     return names
 }
 

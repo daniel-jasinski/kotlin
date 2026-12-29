@@ -15,13 +15,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         frame = first
     }
 
-    private var closureNames: Set<String> = emptySet()
+    /** The variables that the code around a local class assigns. */
+    var foreign: Set<String> = emptySet()
+    private val around: Set<String> get() = foreign + assignedNames(ast, root)
     private val loops = ArrayList<Loop>()
     var currentFlow: Flow
         get() = flow
         set(value) { flow = value }
 
-    fun addClosures(names: Set<String>) { closureNames = closureNames + names }
     fun implicitThisOf(s: Scope): Expr? = implicitThis(s)
     fun self(c: SourceClass): Expr = ThisRef(c, c.self)
 
@@ -51,11 +52,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return e as New
     }
 
-    private var root = -1
-    fun noteClosures(n: Int) { root = n; closureNames = assignedNames(ast, n, closuresOnly = true) }
-
+    var root = -1
     /** What the code of a closure at [n] knows, which runs at some later time. */
-    private fun inClosure(n: Int): Flow = flow.forgetNames(assignedAfter(ast, root, n))
+    private fun inClosure(n: Int): Flow = flow.forgetNames(changedLater(n))
+
+    private val later = HashMap<Int, Set<String>>()
+    private fun changedLater(n: Int): Set<String> = later.getOrPut(n) { assignedAfter(ast, root, n) }
 
     private inline fun <T> within(s: Scope, block: () -> T): T {
         val saved = scope
@@ -82,7 +84,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (e is Deferred) {
             e.actual = if (ast.kind(e.node) == CALLABLE_REFERENCE_EXPRESSION) reference(e.node, expected) ?: decline("callable reference") else {
                 val target = expected?.let { functionType(infer.zonk(it), null) }
-                if (target != null && target === expected.classType && target.symbol is FunctionClass)
+                if (target != null && expected !== casting && target === expected.classType && target.symbol is FunctionClass)
                     lambda(e.node, target.args.dropLast(1).map { if (it.variance == Variance.STAR) decline("star function") else it.type }, target.ext, target.args.last().type, false, false, target.symbol.isSuspendFunction)
                 else lambda(e.node, null, false, null, false, false, false)
             }
@@ -331,7 +333,18 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         define(l)
         // A declared type hides what the initializer is, except that a variable keeps the smart cast of a value.
         if (smart(value) && l.alias == null && (isVar || declared == null)) learnAssigned(l, value)
+        implies(l, value, declared == null || value !is GetLocal && value !is GetProp)
         return SetLocal(l, value, declares = true)
+    }
+
+    /** Keeps what the value of a variable will tell about the values it comes from. */
+    private fun implies(l: Local, value: Expr, linked: Boolean) {
+        val tells = !l.isVar && infer.zonk(value.type) == Builtins.boolean
+        flow = flow.imply(l, Implied(
+            value.yes?.takeIf { tells }?.since(flow).orEmpty(),
+            value.no?.takeIf { tells }?.since(flow).orEmpty(),
+            if (linked && admitsNull(l.type)) nonNull(value, flow).since(flow) else emptyList(),
+        ))
     }
 
     /** A type written in a body. */
@@ -445,6 +458,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         inner.suspends = f.isSuspend
         inner.label = f.name
         f.frame = inner
+        inner.closure = n
         val list = locals().functions.getOrPut(f.name) { ArrayList(1) }
         if (list.any { overrides(it, Subst.NONE, f, Subst.NONE) }) decline("conflicting overloads")
         list.add(f)
@@ -523,14 +537,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val name = ast.name(n)
         val c = module.bodies.localClass(this, file, n, name, scope, frame)
         if (locals().classes.put(name, c) != null) decline("redeclaration")
-        module.bodies.resolveLocal(c, inClosure(c.node), closureNames, pendingHere(), 0)
+        module.bodies.resolveLocal(c, inClosure(c.node), around, pendingHere(), 0)
         return DeclareClass(c)
     }
 
     private fun objectLiteral(n: Int): Expr {
         val node = ast.child(n, OBJECT_DECLARATION)
         val c = module.bodies.localClass(this, file, node, "", scope, frame)
-        module.bodies.resolveLocal(c, inClosure(c.node), closureNames, pendingHere(), reach())
+        module.bodies.resolveLocal(c, inClosure(c.node), around, pendingHere(), reach())
         val type = c.supertypes.let { list -> val named = list.filter { it.symbol !== Builtins.any.symbol }; if (named.size == 1 && c.memberNames.all { m -> named[0].symbol.ancestry.keys.any { m in it.memberNames } }) named[0] else c.plain(false) }
         return New(c.constructors.single(), null, emptyArray(), type).also { it.type = c.plain(false) }
     }
@@ -748,7 +762,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val before = builds
         val value = when {
             target.isLambda && expected == null && flow.dead -> decline("unreachable value")
-            operand >= 0 && target.isLambda && expected == null -> full(operand, null).also { target.returned.add(it.type) }
+            operand >= 0 && target.isLambda && expected == null -> unsettled(operand, null, target).also { target.returned.add(it.type) }
+            operand >= 0 && target.isLambda && infer.zonk(expected!!).mentionsVar() -> unsettled(operand, expected, target).also {
+                // What is still open can follow from the other results.
+                if (!infer.sub(it.type, expected)) decline("type mismatch")
+            }
             operand >= 0 -> convertOrDecline(full(operand, expected), expected!!)
             expected == null -> { target.returned.add(Builtins.unit); null }
             expected == Builtins.unit || infer.zonk(expected).let { it is VarType && infer.sub(Builtins.unit, it) } -> null
@@ -760,6 +778,19 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         target.exit = join(flow, target.exit)
         flow = flow.end()
         return Return(target, value)
+    }
+
+    /** Resolves what a lambda returns early. The type can still depend on its other results. */
+    private fun unsettled(n: Int, expected: Type?, f: Frame): Expr {
+        for (i in n until ast.next(n)) if (ast.kind(i) == LAMBDA_EXPRESSION || ast.kind(i) == CALLABLE_REFERENCE_EXPRESSION) return full(n, expected)
+        val vars = open.size
+        val lambdas = postponed.size
+        val e = resolve(n, expected, true)
+        if (postponed.size != lambdas) decline("open lambda in an early result")
+        val mine = open.subList(vars, open.size)
+        f.held.addAll(mine)
+        mine.clear()
+        return if (e is Qualifier) settle(instance(e)) else e
     }
 
     // ---- assignment ----
@@ -973,9 +1004,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (!l.uninitialized || l in flow.touched) decline("value reassigned")
             if (l.owner !== frame && !inPlaceUpTo(l.owner as Frame)) decline("captured value assigned")
         }
-        if (l.owner !== frame) l.reassigned = true
         flow = flow.forget(l).assign(l)
+        if (closureUpTo(l) != null) l.raced += infer.zonk(value.type)
         learnAssigned(l, value)
+        implies(l, value, true)
         return SetLocal(l, value)
     }
 
@@ -1017,11 +1049,32 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     /** The class whose constructor code is being resolved. Its properties can still be assigned. */
     var constructing: SourceClass? = null
     var constructingFrame: Frame? = null
-    private fun PropertySymbol.initialized(): Boolean = file!!.ast.has(node, EQ)
 
     // ---- names ----
 
-    private fun stable(l: Local): Boolean = l.delegate == null && !l.shared && (!l.isVar || l.name !in closureNames && !l.reassigned)
+    private fun stable(l: Local): Boolean = l.delegate == null && !l.shared && (!l.isVar || l.owner != null && !changes(l))
+
+    /**
+     * Whether the variable can stop being what is known of it. A closure that
+     * reads it must not run after an assignment to it. Elsewhere only the
+     * closures count that are there already and assign something else.
+     */
+    private fun changes(l: Local): Boolean {
+        val closure = closureUpTo(l)
+        if (closure != null && l.name in (if (closure < 0) foreign else changedLater(closure))) return true
+        return l.raced.isNotEmpty() && flow.facts[l].orEmpty().any { known -> !l.raced.all { t -> infer.check { infer.sub(t, known) } } }
+    }
+
+    /** The outermost closure around this place that does not declare the variable, -1 if it is not in this body, or null if there is none. */
+    private fun closureUpTo(l: Local): Int? {
+        var f: Frame? = frame
+        var closure: Int? = null
+        while (f != null && f !== l.owner) {
+            if (f.closure >= 0) closure = f.closure
+            f = f.parent
+        }
+        return if (f == null) -1 else closure
+    }
 
     fun key(e: Expr): Any? = when (e) {
         is GetLocal -> e.local.alias ?: if (stable(e.local)) e.local else null
@@ -1030,7 +1083,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val p = e.prop
             val fixed = !p.isVar && !p.customGetter && !p.delegated && p.receiver == null && p.closed && p.origin == Origin.SOURCE
             if (!fixed || p.owner?.let { it is SourceClass } == false) null
-            else if (e.dispatch == null) PropKey(null, p) else key(e.dispatch)?.let { PropKey(it, p) }
+            else if (e.dispatch == null) PropKey(null, p) else key(e.dispatch)?.takeIf { it !is Local || it.raced.isEmpty() }?.let { PropKey(it, p) }
         }
         is ObjectRef -> e.symbol
         is Block -> null
@@ -1064,7 +1117,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             return settle(delegateRead(GetLocal(d.holder, d.holder.type), d.property, Const(null, Builtins.nothingOrNull)))
         }
         if (l.uninitialized && !l.lateinit && l !in flow.assigned) decline("variable must be initialized")
-        return GetLocal(l, refine(l.alias.takeIf { it != null } ?: if (stable(l)) l else null, refine(if (stable(l)) l else null, l.type)))
+        val e = GetLocal(l, refine(l.alias.takeIf { it != null } ?: if (stable(l)) l else null, refine(if (stable(l)) l else null, l.type)))
+        flow.implied[l]?.takeIf { stable(l) && l.raced.isEmpty() }?.let { i ->
+            if (i.yes.isNotEmpty()) e.yes = flow.learn(i.yes)
+            if (i.no.isNotEmpty()) e.no = flow.learn(i.no)
+        }
+        return e
     }
 
     override fun implicitThis(s: Scope): Expr? = when (s) {
@@ -1286,7 +1344,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         for (marker in s.optIn) {
             if (marker == "deprecated") decline("deprecated declaration")
             val name = marker.substringAfterLast('/').substringAfterLast('$').removeSuffix(";")
-            if (!module.optedIn(file, name)) decline("opt-in required")
+            if (!module.optedIn(file, name, root)) decline("opt-in required")
         }
     }
 
@@ -1494,7 +1552,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         fun check(t: Type) { if (!t.isClass("kotlin/Nothing") && incompatible(t, target)) decline("impossible type test") }
         if (building(t)) later { check(infer.zonk(t)) } else check(t)
         val k = key(value)
-        val learned = if (k != null) flow.learn(k, if (admitsNull(target)) target else target) else flow
+        var learned = flow.learn(k, target)
+        if (!admitsNull(target)) learned = nonNull(value, learned)
         if (negated) { e.yes = flow; e.no = learned } else { e.yes = learned; e.no = flow }
         return e
     }
@@ -1515,26 +1574,47 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun memberTypesOf(t: Type): List<ClassType> = infer.zonk(t).let { if (it is VarType) emptyList() else memberTypes(it) }
 
+    /** The type of the cast around the expression at hand. */
+    private var casting: Type? = null
+
+    /** Of all functions only one like `fun <T> find(id: Int): T` learns from a cast what its type argument is. */
+    private fun learnsFromCast(fn: FunctionSymbol): Boolean {
+        val p = fn.typeParams.singleOrNull() ?: return false
+        val s = Subst.of(listOf(p), listOf(Builtins.unit))
+        return (fn.result as? ParamType)?.param === p && fn.params.none { s(it.type) != it.type } && fn.receiver.let { it == null || s(it) == it }
+    }
+
     private fun cast(n: Int): Expr {
         val target = written(ast.last(n))
         val safe = ast.kind(ast.first(ast.child(n, OPERATION_REFERENCE))) == AS_SAFE
-        val value = full(ast.first(n), if (ast.kind(ast.first(n)) == CALLABLE_REFERENCE_EXPRESSION) null else target)
+        val before = casting
+        casting = if (target is ClassType) ClassType(target.symbol, target.args, target.nullable, target.ext) else target.with(!target.nullable).with(target.nullable)
+        val value = full(ast.first(n), if (ast.kind(ast.first(n)) == CALLABLE_REFERENCE_EXPRESSION) null else casting)
+        casting = before
         // A literal keeps its own type, so that `1 as Long` fails.
         (value.type as? LitType)?.let { convertOrDecline(value, it.default()) }
         val k = key(value)
         val e = Cast(value, target, safe, if (safe) target.with(true) else target)
-        if (!safe) flow = flow.learn(k, target)
+        if (!safe) flow = flow.learn(k, target).let { if (admitsNull(target)) it else nonNull(value, it) }
         return e
     }
 
     private fun conditional(n: Int, expected: Type?, dependent: Boolean, statement: Boolean): Expr {
+        if (statement || !lacksElse(n)) return branches(n, expected, dependent, statement)
+        if (n !in tails) decline("if without else as a value")
+        if (!ast.has(n, KW_ELSE)) return Block(listOf(branches(n, null, false, true)), Builtins.unit)
+        // In K2 the values of such a chain count for its type, but what it gives is always `Unit`.
+        val e = branches(n, expected, dependent, false)
+        return Cast(Block(listOf(Discard(e)), Builtins.unit), e.type, false, e.type)
+    }
+
+    private fun branches(n: Int, expected: Type?, dependent: Boolean, statement: Boolean): Expr {
         val condition = conditionOf(n)
         val before = flow
         val then = ast.child(n, THEN)
         val other = ast.child(n, ELSE)
         val otherwise = ast.has(n, KW_ELSE)
         val asValue = !statement && otherwise
-        if (!statement && !otherwise) decline("if without else as a value")
         flow = condition.yes ?: before
         val a = branch(ast.first(then), expected, asValue, dependent)
         val afterA = flow
@@ -1580,7 +1660,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             subject = readLocal((out[0] as SetLocal).local)
         } else {
             val first = ast.first(n)
-            if (first >= 0 && ast.kind(first) != WHEN_ENTRY) subject = temp(full(first, null), out)
+            if (first >= 0 && ast.kind(first) != WHEN_ENTRY) {
+                val value = full(first, null)
+                subject = temp(value, out)
+                (subject as? GetLocal)?.let { if (it !== value) implies(it.local, value, true) }
+            }
         }
         val tail = whenEntries(n, subject, expected, dependent, statement)
         out.add(tail)
@@ -1596,7 +1680,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val hasElse = entries.isNotEmpty() && ast.has(entries.last(), KW_ELSE)
         val exhaustive = hasElse || subject != null && exhaustive(n, entries, subject, covered)
         val asValue = !statement
-        if (asValue && !exhaustive) decline("when is not exhaustive")
+        if (asValue && !exhaustive) return if (n in tails) Block(listOf(whenEntries(n, subject, null, false, true)), Builtins.unit) else decline("when is not exhaustive")
         if (statement && !exhaustive && subject != null && mustBeExhaustive(subject.type)) decline("when is not exhaustive")
         var out: Flow? = null
         for ((i, entry) in entries.withIndex()) {
@@ -1649,7 +1733,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             WHEN_CONDITION_WITH_EXPRESSION -> {
                 val inner = ast.last(c)
                 if (subject == null) full(inner, Builtins.boolean).let { convertOrDecline(it, Builtins.boolean) }
-                else equality(again(), full(inner, null), false, false)
+                else equality(again(), full(inner, null), false, false, inner)
             }
             WHEN_CONDITION_IS_PATTERN -> {
                 val value = again()
@@ -1724,7 +1808,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val jumps = loops.map { Triple(it, it.broken, it.continued) }
         val body = block(ast.child(n, BLOCK), expected, asValue, dependent)
         var out = flow
-        val interrupted = Flow(before.forgetNames(changed).facts, before.assigned, before.touched + out.written)
+        val interrupted = before.forgetNames(changed).let { Flow(it.facts, before.assigned, before.touched + out.written, implied = it.implied) }
         val catches = ArrayList<Catch>()
         for (c in ast.children(n, CATCH)) {
             flow = interrupted
@@ -1742,12 +1826,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val last = ast.child(n, FINALLY)
         val finally = if (last < 0) null else {
             val done = out
-            flow = Flow(interrupted.facts, before.assigned, interrupted.touched + done.written)
+            flow = Flow(interrupted.facts, before.assigned, interrupted.touched + done.written, implied = interrupted.implied)
             block(ast.child(last, BLOCK), null, false).also {
                 val dead = flow.dead
                 // No jump out of the `try` gets past a `finally` that does not end.
                 if (dead) for ((loop, broken, continued) in jumps) { loop.broken = broken; loop.continued = continued }
-                flow = if (dead) flow else Flow(done.forgetNames(assignedNames(ast, last)).facts, done.assigned + flow.assigned, done.touched + flow.touched, done.dead)
+                flow = if (dead) flow else done.forgetNames(assignedNames(ast, last)).let { Flow(it.facts, done.assigned + flow.assigned, done.touched + flow.touched, done.dead, implied = it.implied) }
                 out = flow
             }
         }
@@ -1788,9 +1872,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val k = key(source)
         val l = Local("\$safe", source.type, false)
         l.owner = frame
+        l.alias = k
         out.add(SetLocal(l, source, declares = true))
         val before = flow
-        flow = flow.learn(l, Builtins.any).learn(k, Builtins.any)
+        flow = nonNull(source, flow).learn(l, Builtins.any)
         val inner = GetLocal(l, refine(k, refine(l, l.type)))
         val vars = open.size
         val lambdas = postponed.size
@@ -1803,7 +1888,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val type = orNull(selected.type)
         val test = If(Equals(GetLocal(l, l.type), Const(null, Builtins.nothingOrNull), true, true), selected, Const(null, Builtins.nothingOrNull), type)
         out.add(test)
-        return Block(out, type).also { it.safeCall = test; it.safeKeys = listOfNotNull(k, key(selected)) + ((source as? Block)?.safeKeys ?: emptyList()) }
+        // The selector can assign a variable that was not null before it.
+        val kept = nonNull(source, before).since(before).filter { (key, t) -> Flow.fixed(key) || t in after.facts[key].orEmpty() }
+        return Block(out, type).also { it.safeCall = test; it.safeFacts = kept + nonNull(selected, before).since(before) }
     }
 
     /** K2 fails on a second null check of a value whose type is a type parameter. */
@@ -1841,12 +1928,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         for (a in ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT)) {
             val name = ast.child(a, VALUE_ARGUMENT_NAME)
             val spread = ast.has(a, MUL)
-            args.add(CallArg(if (name >= 0) ast.name(ast.last(name)) else null, spread, argument(ast.last(a)).also { if (it.line == 0) it.line = ast.line(ast.start(a)) }))
+            args.add(CallArg(if (name >= 0) ast.name(ast.last(name)) else null, spread, argument(ast.last(a)).also { if (it.line == 0) it.line = ast.line(ast.start(a)) }, node = ast.last(a)))
         }
         for (a in ast.children(n, LAMBDA_ARGUMENT)) {
             var lambda = ast.last(a)
             while (ast.kind(lambda) == LABELED_EXPRESSION || ast.kind(lambda) == ANNOTATED_EXPRESSION) { if (ast.kind(lambda) == ANNOTATED_EXPRESSION) decline("annotated lambda"); lambda = ast.last(lambda) }
-            args.add(CallArg(null, false, Deferred(lambda, Builtins.nothing), true))
+            args.add(CallArg(null, false, Deferred(lambda, Builtins.nothing), true, lambda))
         }
         return args
     }
@@ -1904,6 +1991,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     /** Builds the tree of a chosen call, then completes it unless the call around it will. */
     private fun finish(a: Applied, args: List<CallArg>, expected: Type?, dependent: Boolean, vars: Int, lambdas: Int, types: List<Type>?): Expr {
         val fn = a.candidate.fn
+        if (expected != null && expected === casting && !learnsFromCast(fn)) return finish(a, args, null, dependent, vars, lambdas, types)
         checkUse(fn)
         existing(a.candidate.dispatch)
         existing(a.candidate.receiver)
@@ -2010,7 +2098,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (fn.origin != Origin.KOTLIN || fn.name !in searches || fn.pack != "kotlin/collections" || a.vars.isEmpty()) return
         for (v in a.vars) {
             val t = infer.solve(v) ?: continue
-            if ((v.lowers + v.equals + v.uppers).none { u -> infer.zonk(u).let { it == t || it is FlexType && (it.lower == t || it.upper == t) || it is LitType && it.default() == t } }) decline("search for a type that is not an operand's")
+            if ((v.lowers + v.equals + v.uppers).none { u -> infer.zonk(u).let { it == t || it is FlexType && (it.lower == t || it.upper == t) || it is LitType && it.default() == t || it is CapturedType && it.upper == t } }) decline("search for a type that is not an operand's")
         }
     }
 
@@ -2077,6 +2165,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun applyContract(fn: FunctionSymbol, e: Expr, args: List<CallArg>, a: Applied) {
         val (contract, _) = fn.contract ?: return
+        // The function sees the value from before a later argument assigns the variable.
+        val changed = args.flatMapTo(HashSet()) { assignedNames(ast, it.node) }
         fun operand(index: Int): Expr? = if (index == 0) a.candidate.receiver else args.indices.firstOrNull { a.slots[it] == index - 1 }?.let { args[it].expr }
         fun conclude(x: ProtoBuf.Expression, base: Flow): Flow {
             val value = if (x.hasValueParameterReference()) operand(x.valueParameterReference) else null
@@ -2093,10 +2183,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (effect.effectType != ProtoBuf.Effect.EffectType.RETURNS_CONSTANT || !effect.hasConclusionOfConditionalEffect()) continue
             val value = effect.effectConstructorArgumentList.firstOrNull()
             val conclusion = effect.conclusionOfConditionalEffect
-            if (value == null) flow = conclude(conclusion, flow)
+            if (value == null) flow = conclude(conclusion, flow).forgetNames(changed)
             else if (value.hasConstantValue()) when (value.constantValue) {
-                ProtoBuf.Expression.ConstantValue.TRUE -> { e.yes = conclude(conclusion, flow); if (e.no == null) e.no = flow }
-                ProtoBuf.Expression.ConstantValue.FALSE -> { e.no = conclude(conclusion, flow); if (e.yes == null) e.yes = flow }
+                ProtoBuf.Expression.ConstantValue.TRUE -> { e.yes = conclude(conclusion, flow).forgetNames(changed); if (e.no == null) e.no = flow }
+                ProtoBuf.Expression.ConstantValue.FALSE -> { e.no = conclude(conclusion, flow).forgetNames(changed); if (e.yes == null) e.yes = flow }
                 else -> Unit
             }
         }
@@ -2138,7 +2228,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             EQEQ, EXCLEQ, EQEQEQ, EXCLEQEQEQ -> {
                 val a = full(left, null)
                 val b = full(right, null)
-                return equality(a, b, kind == EQEQEQ || kind == EXCLEQEQEQ, kind == EXCLEQ || kind == EXCLEQEQEQ)
+                return equality(a, b, kind == EQEQEQ || kind == EXCLEQEQEQ, kind == EXCLEQ || kind == EXCLEQEQEQ, right)
             }
             KW_IN, NOT_IN -> {
                 val container = full(right, null)
@@ -2179,13 +2269,15 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun nonNull(e: Expr, f: Flow): Flow {
         var out = f
         key(e)?.let { out = out.learn(it, Builtins.any) }
-        if (e is GetLocal) out = out.learn(if (stable(e.local)) e.local else null, Builtins.any)
-        if (e is Block) for (k in e.safeKeys) out = out.learn(k, Builtins.any)
+        if (e is GetLocal && stable(e.local)) out = out.learn(e.local, Builtins.any)
+        if (e is Block) out = out.learn(e.safeFacts)
         if (e is Cast && e.safe) key(e.value)?.let { out = out.learn(it, e.target) }
+        if (e is Cast) out = nonNull(e.value, out)
         return out
     }
 
-    private fun equality(a: Expr, b: Expr, identity: Boolean, negated: Boolean): Expr {
+    /** Compares [a] with [b], which the code at [right] computes. */
+    private fun equality(a: Expr, b: Expr, identity: Boolean, negated: Boolean, right: Int): Expr {
         val x = infer.zonk(a.type)
         val y = infer.zonk(b.type)
         if (x is LitType && y is LitType) { a.type = x.default(); b.type = y.default(); if (a.type != b.type) decline("comparison of literals") }
@@ -2208,12 +2300,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (identity || overridesNoEquals(p)) { key(a)?.let { if (q !is LitType) same = same.learn(it, q) }; }
         }
         // `x?.isEmpty() == true` also says that x is not null.
-        if (a is Block && b is Const && b.value is Boolean) for (k in a.safeKeys) same = same.learn(k, Builtins.any)
+        if (a is Block && b is Const && b.value is Boolean) same = same.learn(a.safeFacts)
         if (b is Const && b.value is Boolean && a.type == Builtins.boolean) {
             val (t, f) = if (b.value) a.yes to a.no else a.no to a.yes
             same = t ?: same
             different = f ?: different
         }
+        val changed = assignedNames(ast, right)
+        if (changed.isNotEmpty()) { same = same.forgetNames(changed); different = different.forgetNames(changed) }
         e.yes = if (negated) different else same
         e.no = if (negated) same else different
         return e
@@ -2366,7 +2460,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val types = ArrayList<Type>()
         val setup = ArrayList<Expr>()
         val before = flow
-        flow = if (!inPlace) inClosure(n) else flow.forgetNames(assignedNames(ast, literal))
+        val apart = !inPlace && !inlined
+        if (apart) f.closure = n
+        val changed = if (apart) emptySet() else assignedNames(ast, literal)
+        flow = if (apart) inClosure(n) else flow.forgetNames(changed)
         val body: Expr = nested(f) {
             var inner: Scope = scope
             val given = inputs?.toMutableList() ?: ArrayList()
@@ -2407,11 +2504,21 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 lambdaBody(ast.child(literal, BLOCK), f, result)
             }
         }
+        open.addAll(f.held)
+        if (result == null) f.returned.filter { infer.zonk(it).mentionsVar() }.let { open ->
+            // What one result leaves open follows from the others.
+            if (open.isNotEmpty()) {
+                f.returned.removeAll(open)
+                if (f.returned.all { infer.zonk(it).isClass("kotlin/Nothing") }) decline("not enough information to infer a type")
+                val known = infer.join(f.returned.map { t -> infer.approximate(infer.zonk(t), true) })
+                if (known is LitType || open.any { !infer.sub(it, known) }) decline("type mismatch")
+            }
+        }
         if (result == null) f.result = infer.join(f.returned.map { infer.approximate(infer.zonk(it), true) }).let { if (it is LitType) it.default() else it }
         // One `return` without a value makes the lambda return Unit, and then no other can have one.
         if (f.bare && (f.explicit.any { infer.zonk(it) != Builtins.unit } || infer.zonk(f.result!!).let { it !is VarType && it != Builtins.unit })) decline("lambda returns a value or none")
         f.body = if (setup.isEmpty()) body else Block(setup + body, body.type)
-        flow = if (inPlace) (if (f.exactlyOnce) flow else before.withAssignments(Flow(before.facts, before.assigned, before.touched + flow.touched))).let { if (f.exactlyOnce && it.dead) Flow(before.facts, before.assigned, before.touched, before.dead, before.written + it.written) else it } else before
+        flow = if (inPlace) (if (f.exactlyOnce) flow else before.withAssignments(Flow(before.facts, before.assigned, before.touched + flow.touched, implied = before.implied))).let { if (f.exactlyOnce && it.dead) Flow(before.facts, before.assigned, before.touched, before.dead, before.written + it.written) else it } else before
         val arity = types.size
         val symbol = library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + arity) ?: decline("large function type")
         val type = ClassType(symbol, types.map { Arg(Variance.INV, it) } + Arg(Variance.INV, f.result!!), false, f.receiver != null)
@@ -2433,6 +2540,21 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
     }
 
+    /** Each `if` and `when` that ends a lambda, also inside another one. None has to have a value, and one without is `Unit`. */
+    private val tails = HashSet<Int>()
+
+    /** Whether a chain of `if` and `else if` has no last `else`. */
+    private fun lacksElse(n: Int): Boolean = !ast.has(n, KW_ELSE) || ast.child(n, ELSE).let { it >= 0 && ast.kind(ast.first(it)) == IF && lacksElse(ast.first(it)) }
+
+    private fun ends(n: Int) {
+        when (ast.kind(n)) {
+            BLOCK -> if (ast.last(n) >= 0) ends(ast.last(n))
+            IF -> { tails.add(n); for (b in listOf(THEN, ELSE)) ast.child(n, b).let { if (it >= 0 && ast.first(it) >= 0) ends(ast.first(it)) } }
+            WHEN -> { tails.add(n); for (entry in ast.children(n, WHEN_ENTRY)) ends(ast.last(entry)) }
+            TRY -> { ends(ast.child(n, BLOCK)); for (c in ast.children(n, CATCH)) ends(ast.child(c, BLOCK)) }
+        }
+    }
+
     /** The value of a lambda is its last expression. When Unit is wanted the last expression is a statement. */
     private fun lambdaBody(block: Int, f: Frame, result: Type?): Expr {
         val wanted = result?.let { infer.zonk(it) }
@@ -2443,7 +2565,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         val last = ast.last(block)
         val asValue = wanted != Builtins.unit && isExpression(last) && !(ast.kind(last) == IF && !ast.has(last, KW_ELSE))
-        val e = statements(block, wanted, asValue, dependent = wanted?.mentionsVar() == true)
+        if (asValue) ends(last)
+        val e = statements(block, wanted, asValue, dependent = if (wanted == null) f.explicit.isNotEmpty() else wanted.mentionsVar())
         if (!asValue) {
             if (flow.dead) return e
             if (wanted != null && !infer.sub(Builtins.unit, wanted)) decline("type mismatch")
@@ -2467,6 +2590,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         f.isAnonymousFunction = true
         f.symbol = fn
         f.label = ""
+        f.closure = n
         val before = flow
         flow = inClosure(n)
         val result = nested(f) { functionBody(fn, n, f) }
@@ -2519,16 +2643,51 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (left < 0 && module.classifier(name, scope) is TypeParam) decline("reference to a type parameter")
         val levels = if (left < 0) namedHere(name) else namedOn(left, ast.has(n, QUEST), name, wanted)
         for (level in levels) {
-            val fits = level.distinctBy { it.symbol }.filter { infer.check { referenceTo(it, wanted, ArrayList()) != null } }
+            val fits = fitting(level, wanted)
             if (fits.isEmpty()) continue
-            if (fits.size > 1) decline("ambiguous reference")
-            checkUse(fits[0].symbol)
-            val found = referenceTo(fits[0], wanted, open)!!
+            val best = fits.entries.singleOrNull { a -> fits.all { b -> a.key === b.key || narrower(a, b) } }?.key ?: decline("ambiguous reference")
+            checkUse(best.symbol)
+            val found = referenceTo(best, wanted, open)!!
             val own = file.localNames.of(n)
             when (val e = if (found is SamWrap) found.value else found) { is FunctionRef -> e.name = own; is PropertyRef -> e.name = own; else -> Unit }
             return found
         }
         return null
+    }
+
+    private fun fitting(level: List<Named>, wanted: Type?): Map<Named, Expr> {
+        val fits = LinkedHashMap<Named, Expr>()
+        for (r in level.distinctBy { it.symbol }) infer.check { referenceTo(r, wanted, ArrayList())?.let { fits[r] = if (it is SamWrap) it.value else it } != null }
+        return fits
+    }
+
+    /** Whether everything that [a] takes suits [b] too, but not the other way round. Of equals the one that is used as it is wins. */
+    private fun narrower(a: Map.Entry<Named, Expr>, b: Map.Entry<Named, Expr>): Boolean {
+        val x = a.value as? FunctionRef ?: return false
+        val y = b.value as? FunctionRef ?: return false
+        if (x.fn.typeParams.isNotEmpty() || y.fn.typeParams.isNotEmpty()) return false
+        fun inputs(r: Named, e: FunctionRef): List<Type> {
+            val values = if (r.self == null) e.inputs else e.inputs.drop(1)
+            return listOfNotNull(e.fn.receiver ?: r.self ?: r.bound?.type) + values.map { it.type }
+        }
+        fun below(x: List<Type>, y: List<Type>) = x.size == y.size && infer.check { x.indices.all { infer.sub(x[it], y[it]) } }
+        val there = inputs(a.key, x)
+        val other = inputs(b.key, y)
+        if (there.any { it.mentionsVar() } || other.any { it.mentionsVar() }) return false
+        return below(there, other) && (!below(other, there) || !x.reshaped && y.reshaped)
+    }
+
+    override fun fit(n: Int, wanted: Type): Fit {
+        val right = ast.last(n)
+        if (ast.kind(right) != REFERENCE_EXPRESSION) decline("callable reference form")
+        val left = ast.first(n).let { if (ast.kind(it) == COLONCOLON) -1 else it }
+        val name = ast.name(right)
+        val levels = if (left < 0) namedHere(name) else namedOn(left, ast.has(n, QUEST), name, wanted)
+        for (level in levels) {
+            val fits = fitting(level, wanted).values.map { if (it !is FunctionRef || !it.adapted) Fit.AS_IS else if (it.reshaped) Fit.RESHAPED else Fit.IGNORES_RESULT }
+            if (fits.isNotEmpty()) return if (fits.all { it == fits[0] }) fits[0] else decline("overload by reference")
+        }
+        return Fit.NOT
     }
 
     private fun namedHere(name: String): Sequence<List<Named>> = sequence {
@@ -2703,6 +2862,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         var adapted = converted
         var spreads = false
         var unit = false
+        var reshaped = converted
         if (target == null) for ((i, p) in f.params.withIndex()) { val t = subst(p.type); inputs.add(t); values[i] = input(t) }
         else {
             val given = target.args.dropLast(1).drop(self.size)
@@ -2730,6 +2890,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                     spreads = true
                 } else if (!f.hasDefault(i)) return null
                 adapted = true
+                reshaped = true
             }
             if (infer.zonk(target.args.last().type) == Builtins.unit && infer.zonk(result) != Builtins.unit) {
                 if (f.result is ParamType) decline("reference with ignored result")
@@ -2757,6 +2918,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         val e = FunctionRef(f, r.bound, t, locals, bound, if (unit) Discard(call) else call, (if (spreads) 2 else 0) + (if (converted) 4 else 0) + if (unit) 8 else 0, adapted)
         e.holder = r.holder
+        e.reshaped = reshaped
         if (!sam) return e
         val c = wanted.with(false) as ClassType
         if (c.symbol.origin != Origin.JAVA) return SamWrap(e, ClassType(c.symbol, c.args.map { Arg(Variance.INV, if (it.variance == Variance.STAR) Builtins.anyOrNull else it.type) }, false))
@@ -2765,3 +2927,6 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return e
     }
 }
+
+/** Whether the declaration itself gives the property a value. */
+internal fun PropertySymbol.initialized(): Boolean = file!!.ast.has(node, EQ)

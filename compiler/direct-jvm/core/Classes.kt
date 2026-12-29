@@ -284,7 +284,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     private fun holderName(c: ClassSymbol): String = primitiveArrays[c.id] ?: if (c.id == "kotlin/Array") "[$OBJECT" else c.jvmName
 
     /** A class for `::f`, equal to every other reference to `f`. For a functional interface of Java it is a plain implementation. */
-    fun functionReference(e: FunctionRef, beside: ClassGen, from: MethodGen): String {
+    fun functionReference(e: FunctionRef, beside: ClassGen, from: MethodGen, body: Body?, outer: ClassSymbol?): String {
         val f = e.fn
         val sam = e.sam
         val arity = e.inputs.size + if (e.suspends) 1 else 0
@@ -298,13 +298,15 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
             signature = if (sam == null) SignatureWriter().functionClass(parent, settled(e.type) as ClassType) else null)
         val holder = (e.holder ?: f.owner)?.let { holderName(it) } ?: f.jvmOwner
         val shown = if (f.isConstructor) f else (e.holder?.let { fromDelegate(it, f) } ?: f) as FunctionSymbol
-        gen.referenceConstructor(parent, e.bound != null, if (sam == null) arity else -1, holder, if (f.isConstructor) "<init>" else f.name, shown.binaryName() + if (f.isHiddenConstructor && f.origin == Origin.SOURCE) raw(shown.desc()).replace(")", "$MARKER)") else raw(shown.desc()), e.flags + if (f.owner == null) 1 else 0)
+        val fields = if (body == null) emptyList() else gen.capturedFields(body, outer)
+        gen.referenceConstructor(parent, e.bound != null, if (sam == null) arity else -1, holder, if (f.isConstructor) "<init>" else f.name, shown.binaryName() + if (f.isHiddenConstructor && f.origin == Origin.SOURCE) raw(shown.desc()).replace(")", "$MARKER)") else raw(shown.desc()), e.flags + if (f.owner == null) 1 else 0, fields)
         val inputs = e.inputs.map { descOf(it.type) }
         // K2 gives a method for value classes another name, which nothing but reflection on the class shows.
         val typed = sam == null && inputs.none { isMarked(it) } && !isMarked(descOf(e.call.type))
         val back = if (e.suspends) OBJECT else if (isUnit(settled(e.call.type))) NONE else boxed(descOf(e.call.type))
         val spec = if (typed) "(" + inputs.joinToString("") + (if (e.suspends) CONTINUATION else "") + ")" + back else erased
         gen.method(PUBLIC or FINAL, method, spec, null) { g ->
+            if (body != null) gen.lambdaEnv(g, body, outer, from.env)
             var at = 1
             for ((l, d) in e.inputs.zip(paramDescs(spec))) { g.env.slots[l] = Slot(at, d, false); at += sizeOf(d) }
             e.receiver?.let { g.env.slots[it] = Slot(-1, OBJECT, false, "receiver") }
@@ -314,7 +316,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
             g.ret(to)
         }
         if (raw(spec) != raw(erased)) gen.bridge(method, spec, erased)
-        if (e.bound == null) gen.singleton()
+        if (e.bound == null && fields.isEmpty()) gen.singleton()
         return gen.name
     }
 
@@ -364,7 +366,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
     }
 
     /** Copies the classes that the inline function [name] of the library makes, and gives the name of each copy. */
-    fun copies(classes: Set<String>, name: String, beside: ClassGen, from: MethodGen): Map<String, String> {
+    fun copies(classes: Set<String>, name: String, beside: ClassGen, from: MethodGen, reified: Map<String, Type>): Map<String, String> {
         val names = LinkedHashMap<String, String>()
         val made = ArrayList<Pair<Copied, ClassGen>>()
         val base = beside.name + "$" + sanitize(from.plainName) + "$\$inlined$" + sanitize(name)
@@ -382,7 +384,7 @@ internal class ModuleEmitter(val module: Module, private val version: Int) {
         for ((copied, gen) in made) {
             if (copied.superName in names) decline("class of an inline function has another as its parent")
             gen.inside(beside, from.name, from.desc)
-            copied.write(gen.cw, names)
+            copied.write(gen.cw, names) { p -> reified[p]?.let(from::testedClass) ?: decline("class reification") }
         }
         return names
     }
@@ -1306,16 +1308,19 @@ internal class ClassGen(val module: ModuleEmitter, val name: String, val file: S
         }
     }
 
-    fun referenceConstructor(parent: String, bound: Boolean, arity: Int, holder: String, member: String, signature: String, flags: Int) {
+    fun referenceConstructor(parent: String, bound: Boolean, arity: Int, holder: String, member: String, signature: String, flags: Int, fields: List<Pair<String, String>> = emptyList()) {
         val own = if (parent == "java/lang/Object" && bound) "receiver" else null
         if (own != null) declareField(FINAL, own, OBJECT, null, null).visitEnd()
-        method(if (travels) PUBLIC else 0, "<init>", if (bound) "($OBJECT)V" else "()V", null) { g ->
-            if (own != null) { g.load(OBJECT, 0); g.load(OBJECT, 1); g.mv.visitFieldInsn(Opcodes.PUTFIELD, name, own, OBJECT) }
+        for ((n, d) in fields) declareField(FINAL or SYNTHETIC, n, d, null, null).visitEnd()
+        method(if (travels) PUBLIC else 0, "<init>", "(" + fields.joinToString("") { it.second } + (if (bound) OBJECT else "") + ")V", null) { g ->
+            var at = 1
+            for ((n, d) in fields) { g.load(OBJECT, 0); g.load(d, at); g.mv.visitFieldInsn(Opcodes.PUTFIELD, name, n, d); at += sizeOf(d) }
+            if (own != null) { g.load(OBJECT, 0); g.load(OBJECT, at); g.mv.visitFieldInsn(Opcodes.PUTFIELD, name, own, OBJECT) }
             g.load(OBJECT, 0)
             if (parent == "java/lang/Object") g.special(parent, "<init>", "()V")
             else {
                 if (arity >= 0) g.int(arity)
-                if (bound) g.load(OBJECT, 1)
+                if (bound) g.load(OBJECT, at)
                 g.mv.visitLdcInsn(AsmType.getObjectType(holder))
                 g.mv.visitLdcInsn(member)
                 g.mv.visitLdcInsn(signature)

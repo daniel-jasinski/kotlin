@@ -145,6 +145,15 @@ thread. Startup, classpath preparation, comparison and storage durability
 are outside the measurement. Set `DIRECT_BUILD_DIR` to an absolute path
 with room for 576 published copies. Each run uses a new subdirectory.
 
+## Self check
+
+Run `bash self.sh` from this directory to let `core` compile its own
+sources. The result then compiles the same sources again, and both
+outputs have to be equal byte for byte. The class files also run under
+full verification. It is the largest program in the checks that the
+compiler accepts as a whole, so a new source file in `core` can only use
+what the compiler supports.
+
 ## Upstream box tests
 
 Run `bash box.sh` from this directory to compile the upstream box tests

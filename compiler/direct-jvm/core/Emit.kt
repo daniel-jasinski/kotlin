@@ -1460,6 +1460,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun mutable(id: String): String? = if (id.startsWith("kotlin/collections/Mutable")) id.substringAfterLast('/').removePrefix("MutableMap.") else null
 
     /** Replaces the reference on the stack by whether it is an instance of the type. Null is handled before. */
+    /** The class that `is` compares with, for a type that needs no more than this. */
+    fun testedClass(t: Type): String? {
+        val c = t as? ClassType ?: return null
+        val special = c.nullable || c.symbol is FunctionClass || mutable(c.symbol.id) != null || c.symbol === Builtins.nothing.symbol
+        return if (special) null else internalName(reference(c))
+    }
+
     private fun instanceOf(t: Type) {
         if (t is ParamType && t.param.reified) { marker(3, t); return type(Opcodes.INSTANCEOF, internalName(reference(t))) }
         val c = t.classType
@@ -2139,18 +2146,19 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     }
 
     private fun functionRef(e: FunctionRef): String {
-        if (e.fn.frame?.isLocalFunction == true) {
-            val b = out.closures.of(e.fn)
-            if (b.usesThis || b.captures.isNotEmpty()) decline("reference to a capturing local function")
-        }
-        val name = out.functionReference(e, cls, this)
+        val body = if (e.fn.frame?.isLocalFunction == true) out.closures.of(e.fn).takeIf { it.usesThis || it.captures.isNotEmpty() } else null
+        val outer = if (body?.usesThis == true) body.cls ?: env.self!!.cls else null
+        val name = out.functionReference(e, cls, this, body, outer)
         val result = if (e.sam != null) "L${e.sam!!.symbol.jvmName};" else "L$name;"
         reify(name)
-        if (e.bound == null) { mv.visitFieldInsn(Opcodes.GETSTATIC, name, "INSTANCE", "L$name;"); return result }
+        if (e.bound == null && body == null) { mv.visitFieldInsn(Opcodes.GETSTATIC, name, "INSTANCE", "L$name;"); return result }
         type(Opcodes.NEW, name)
         op(Opcodes.DUP)
-        hold(OBJECT) { hold(OBJECT) { gen(e.bound, OBJECT) } }
-        special(name, "<init>", "($OBJECT)V")
+        if (body != null && e.bound != null && e.bound.real !is GetLocal && e.bound.real !is Const) decline("receiver beside captured variables")
+        if (outer != null) coerce(self(outer), "L${outer.jvmName};")
+        if (body != null) for (l in body.captures) loadRaw(l)
+        if (e.bound != null) hold(OBJECT) { hold(OBJECT) { gen(e.bound, OBJECT) } }
+        special(name, "<init>", "(" + (if (body == null) "" else cls.capturedFields(body, outer).joinToString("") { it.second }) + (if (e.bound == null) "" else OBJECT) + ")V")
         return result
     }
 
@@ -2276,7 +2284,6 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val f = e.fn
         val code = plan.code!!
         checkHanded(e, plan) { code.nameless.isNotEmpty() }
-        if (code.nameless.isNotEmpty() && f.typeParams.any { it.reified }) decline("class reification")
         val arguments = ArrayList<Expr?>()
         val types = ArrayList<Type?>()
         if (e.dispatch != null) { arguments.add(e.dispatch); types.add(null) }
@@ -2358,7 +2365,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     /** The parameters in [handed] are parameters of the inline function around this one. It has checked them, and K2 allows them no other use than a call. */
     private fun copy(code: InlineCode, base: Int, lambdas: Map<Int, InlineLambda>, handed: Set<Int>, reified: Map<String, Type>, result: String, suspends: Boolean) {
         val node = code.node
-        val copies = if (code.nameless.isEmpty()) emptyMap() else out.copies(code.nameless, node.name.removeSuffix(FOR_INLINE).removeSuffix("\$default"), cls, this)
+        val copies = if (code.nameless.isEmpty()) emptyMap() else out.copies(code.nameless, node.name.removeSuffix(FOR_INLINE).removeSuffix("\$default"), cls, this, reified)
         val labels = HashMap<LabelNode, Label>()
         fun label(n: LabelNode) = labels.getOrPut(n) { Mark() }
         for (t in node.tryCatchBlocks) mv.visitTryCatchBlock(label(t.start), label(t.end), label(t.handler), t.type)
@@ -2425,6 +2432,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                             op(Opcodes.POP2)
                             continue
                         }
+                        if (insn.name == "needClassReification") continue
                         if (insn.name == "checkNotNullParameter" && gone(top(1))) { op(Opcodes.POP); continue }
                     }
                     if (insn.name == "invoke" && insn.owner.startsWith("kotlin/jvm/functions/Function")) {

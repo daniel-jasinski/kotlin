@@ -3,6 +3,8 @@ package org.jetbrains.kotlin.direct
 import org.jetbrains.org.objectweb.asm.AnnotationVisitor
 import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.ClassVisitor
+import org.jetbrains.org.objectweb.asm.Handle
+import org.jetbrains.org.objectweb.asm.Label
 import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.commons.ClassRemapper
@@ -42,7 +44,7 @@ internal class Copied(val name: String, private val bytes: ByteArray) {
 
             override fun visitMethod(access: Int, n: String, d: String, signature: String?, exceptions: Array<out String>?): MethodVisitor? = if (n.endsWith(FOR_INLINE)) null else object : MethodVisitor(API) {
                 override fun visitMethodInsn(opcode: Int, owner: String, n: String, d: String, itf: Boolean) {
-                    if (owner == "kotlin/jvm/internal/InlineMarker" || owner == "kotlin/jvm/internal/Intrinsics" && (n == "reifiedOperationMarker" || n == "needClassReification")) decline("class reification")
+                    if (owner == "kotlin/jvm/internal/InlineMarker") decline("class reification")
                     use(owner)
                 }
 
@@ -57,17 +59,61 @@ internal class Copied(val name: String, private val bytes: ByteArray) {
         inner.add(owner)
     }
 
-    /** Writes the class to [to] with every class in [names] under its new name. */
-    fun write(to: ClassVisitor, names: Map<String, String>) {
+    /** Writes the class to [to] with every class in [names] under its new name. [tested] gives the class for `is` with a type parameter. */
+    fun write(to: ClassVisitor, names: Map<String, String>, tested: (String) -> String) {
         val own = object : ClassVisitor(API, to) {
             override fun visit(version: Int, access: Int, name: String, signature: String?, superName: String?, interfaces: Array<out String>?) {}
             override fun visitOuterClass(owner: String, name: String?, descriptor: String?) {}
             override fun visitInnerClass(name: String, outerName: String?, innerName: String?, access: Int) { if (!isHelper(name) && name !in names.values) super.visitInnerClass(name, outerName, innerName, access) }
             override fun visitAnnotation(descriptor: String, visible: Boolean): AnnotationVisitor = Renamed(super.visitAnnotation(descriptor, visible), names)
             override fun visitMethod(access: Int, name: String, descriptor: String, signature: String?, exceptions: Array<out String>?): MethodVisitor? =
-                if (name.endsWith(FOR_INLINE)) null else super.visitMethod(access, name, descriptor, signature, exceptions)
+                if (name.endsWith(FOR_INLINE)) null else super.visitMethod(access, name, descriptor, signature, exceptions)?.let { Reified(it, tested) }
         }
         ClassReader(bytes).accept(ClassRemapper(own, Names(names)), ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
+    }
+
+    /** Drops the markers of `is` with a type parameter and tests for the type that the caller gives. */
+    private class Reified(to: MethodVisitor, private val tested: (String) -> String) : MethodVisitor(API, to) {
+        private var kind = -1
+        private var param: String? = null
+        private var next: String? = null
+
+        /** The two constants before a marker are only known as such at the marker. */
+        private fun flush() {
+            if (kind >= 0) super.visitInsn(Opcodes.ICONST_0 + kind)
+            param?.let { super.visitLdcInsn(it) }
+            kind = -1
+            param = null
+            if (next != null) decline("class reification")
+        }
+
+        override fun visitInsn(opcode: Int) { flush(); if (opcode in Opcodes.ICONST_0..Opcodes.ICONST_5) kind = opcode - Opcodes.ICONST_0 else super.visitInsn(opcode) }
+        override fun visitLdcInsn(value: Any?) { if (value is String && kind >= 0 && param == null && next == null) param = value else { flush(); super.visitLdcInsn(value) } }
+        override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, isInterface: Boolean) {
+            if (name == "needClassReification") decline("class reification")
+            if (name != "reifiedOperationMarker") { flush(); return super.visitMethodInsn(opcode, owner, name, descriptor, isInterface) }
+            if (kind != 3) decline("class reification")
+            next = tested(param!!)
+            kind = -1
+            param = null
+        }
+        override fun visitTypeInsn(opcode: Int, type: String) {
+            val t = next
+            if (t == null) { flush(); return super.visitTypeInsn(opcode, type) }
+            if (opcode != Opcodes.INSTANCEOF) decline("class reification")
+            next = null
+            super.visitTypeInsn(opcode, t)
+        }
+        override fun visitVarInsn(opcode: Int, varIndex: Int) { flush(); super.visitVarInsn(opcode, varIndex) }
+        override fun visitIntInsn(opcode: Int, operand: Int) { flush(); super.visitIntInsn(opcode, operand) }
+        override fun visitFieldInsn(opcode: Int, owner: String, name: String, descriptor: String) { flush(); super.visitFieldInsn(opcode, owner, name, descriptor) }
+        override fun visitInvokeDynamicInsn(name: String, descriptor: String, handle: Handle, vararg arguments: Any?) { flush(); super.visitInvokeDynamicInsn(name, descriptor, handle, *arguments) }
+        override fun visitJumpInsn(opcode: Int, label: Label) { flush(); super.visitJumpInsn(opcode, label) }
+        override fun visitLabel(label: Label) { flush(); super.visitLabel(label) }
+        override fun visitIincInsn(varIndex: Int, increment: Int) { flush(); super.visitIincInsn(varIndex, increment) }
+        override fun visitTableSwitchInsn(min: Int, max: Int, dflt: Label, vararg labels: Label) { flush(); super.visitTableSwitchInsn(min, max, dflt, *labels) }
+        override fun visitLookupSwitchInsn(dflt: Label, keys: IntArray, labels: Array<out Label>) { flush(); super.visitLookupSwitchInsn(dflt, keys, labels) }
+        override fun visitMultiANewArrayInsn(descriptor: String, dimensions: Int) { flush(); super.visitMultiANewArrayInsn(descriptor, dimensions) }
     }
 
     private class Names(private val names: Map<String, String>) : Remapper() {

@@ -6,7 +6,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
     private val checks = Checks(module)
     private val annotations = Annotations(module, ::resolver)
 
-    /** The flow and the reassigned names at the place a local class is declared. */
+    /** The flow at the place a local class is declared, and the names assigned in the code around it. */
     private class Place(val flow: Flow, val names: Set<String>, val pending: List<(Any) -> Boolean>, val reach: Int)
     private val places = HashMap<SourceClass, Place>()
 
@@ -35,10 +35,10 @@ class ModuleBodies(private val module: Module) : BodyInference {
 
     private fun resolver(file: SourceFile, node: Int, scope: Scope, frame: Frame): BodyResolver {
         val r = BodyResolver(module, file, scope, frame)
-        r.noteClosures(node)
+        r.root = node
         place(frame.owner)?.let {
             r.currentFlow = it.flow
-            r.addClosures(it.names)
+            r.foreign = it.names
             if (it.reach > 0) r.guarded = it.reach
         }
         return r
@@ -130,6 +130,12 @@ class ModuleBodies(private val module: Module) : BodyInference {
         if (enum?.kind == ClassKind.ENUM) r.pending += { s -> s === enum.companion || s is PropertySymbol && s.enumEntry === enum }
     }
 
+    /** An initializer that is resolved ahead must not matter for which properties have a value where. */
+    private fun settled(r: BodyResolver, before: Set<Any>) {
+        val touched = r.currentFlow.touched - before
+        if (r.currentFlow.dead || touched.any { it !is PropertySymbol || !it.isVar || !it.initialized() }) decline("initializer with side effects on values")
+    }
+
     /** Resolves an initializer ahead of the constructor it is part of, or outside any class. */
     private fun initializer(p: PropertySymbol, owner: SourceClass?): Pair<BodyResolver, Expr> {
         val ast = p.file!!.ast
@@ -140,7 +146,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         r.initializing = p.node
         val before = r.currentFlow.touched
         val e = r.full(ast.after(p.node, EQ), p.declaredType)
-        if (r.currentFlow.touched != before || r.currentFlow.dead) decline("initializer with side effects on values")
+        settled(r, before)
         p.initial = e
         return r to e
     }
@@ -267,7 +273,7 @@ class ModuleBodies(private val module: Module) : BodyInference {
         fun self(): Expr = if (owner == null) Const(null, Builtins.nothingOrNull) else ThisRef(owner, owner.self)
         val before = r.currentFlow.touched
         val (holder, _) = r.delegate(ast.last(ast.child(p.node, PROPERTY_DELEGATE)), p, self(), p.declaredType)
-        if (r.currentFlow.touched != before || r.currentFlow.dead) decline("initializer with side effects on values")
+        settled(r, before)
         field.owner = owner
         field.file = p.file
         field.type = r.inferredType(holder)

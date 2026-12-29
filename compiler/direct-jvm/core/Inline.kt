@@ -109,7 +109,6 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
                     escape(v)
                 }
                 use(insn.owner)
-                if (insn.owner == "kotlin/jvm/internal/Intrinsics" && insn.name == "needClassReification") problem = "class reification"
             }
             is InvokeDynamicInsnNode -> {
                 for (i in 0 until AsmType.getArgumentCount(insn.desc)) escape(top(i))

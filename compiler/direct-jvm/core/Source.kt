@@ -798,10 +798,11 @@ internal fun builtinName(f: FunctionSymbol): String? = when (f.owner?.id) {
     else -> null
 }
 
-/** Whether the whole file opts in to a marker. */
-internal fun Module.optedIn(file: SourceFile, marker: String): Boolean {
+/** Whether the file, the declaration [n] or one around it opts in to a marker. */
+internal fun Module.optedIn(file: SourceFile, marker: String, n: Int): Boolean {
     val ast = file.ast
-    return ast.children(file.annotations, ANNOTATION_ENTRY).any { n -> annotationName(ast, n) == "OptIn" && ast.raw(n).contains(Regex("\\b$marker::class")) }
+    fun optsIn(list: Int) = ast.children(list, ANNOTATION_ENTRY).any { a -> annotationName(ast, a) == "OptIn" && ast.raw(a).contains(Regex("\\b$marker::class")) }
+    return optsIn(file.annotations) || generateSequence(n) { ast.parent(it).takeIf { up -> up >= 0 } }.any { ast.has(it, MODIFIER_LIST) && optsIn(ast.child(it, MODIFIER_LIST)) }
 }
 
 /** The type of an `is` test. Its arguments must follow from the type of the value, because they are gone at run time. */

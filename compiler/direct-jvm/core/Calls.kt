@@ -10,7 +10,7 @@ class LocalScope(parent: Scope) : Scope(parent) {
 /** The receiver of an extension or of a lambda with receiver. */
 class ReceiverScope(val local: Local, val label: String?, parent: Scope) : Scope(parent)
 
-class CallArg(val name: String?, val spread: Boolean, var expr: Expr, val trailing: Boolean = false)
+class CallArg(val name: String?, val spread: Boolean, var expr: Expr, val trailing: Boolean = false, val node: Int = -1)
 
 class Candidate(
     val fn: FunctionSymbol, val owner: ClassType?, val dispatch: Expr?, val receiver: Expr?, val viaSuper: Boolean = false,
@@ -49,6 +49,10 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     protected abstract fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, result: Type?, inlined: Boolean, inPlace: Boolean, suspends: Boolean): LambdaExpr
     protected abstract fun reference(n: Int, wanted: Type?): Expr?
+
+    /** How a reference can stand where a type is asked for. */
+    protected enum class Fit { NOT, AS_IS, IGNORES_RESULT, RESHAPED }
+    protected abstract fun fit(n: Int, wanted: Type): Fit
     protected abstract fun convert(e: Expr, to: Type): Expr?
     protected abstract fun implicitThis(s: Scope): Expr?
 
@@ -526,11 +530,49 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     /** Whether the parameter takes values of every type, so that the call applies whatever the argument turns out to be. */
     private fun takesAll(a: Applied, slot: Int): Boolean = a.candidate.fn.params[slot].let { p -> (a.subst(p.vararg ?: p.type) as? VarType)?.v }.let { v -> v != null && v in a.vars && v.bounds == 0 }
 
+    /**
+     * The candidate that takes the references. K2 prefers function types to
+     * functional interfaces and then a reference that fits as it is.
+     */
+    private fun byReference(all: List<Applied>, args: List<CallArg>, types: List<Type>?): Applied {
+        val at = args.indices.filter { isReference(args[it]) }
+        val interfaces = HashSet<Applied>()
+        val fits = HashMap<Applied, Fit>()
+        for (a in all) {
+            val m = infer.mark()
+            val fresh = apply(a.candidate, args, types)!!
+            val fit = at.maxOf { i ->
+                val wanted = given(fresh, i, args[i])
+                if (infer.zonk(wanted).classType?.let { it.symbol !is FunctionClass && samType(it) != null } == true) interfaces.add(a)
+                fit((args[i].expr as Deferred).node, wanted).also { if (it == Fit.NOT) fits[a] = it }
+            }
+            fits.putIfAbsent(a, fit)
+            infer.rollback(m)
+        }
+        val fitting = all.filter { fits[it] != Fit.NOT }
+        fitting.singleOrNull()?.let { return it }
+        val plain = fitting.filter { it !in interfaces }
+        if (plain.isNotEmpty() && plain.size < fitting.size && plain.any { fits[it] == Fit.RESHAPED }) decline("overload by reference")
+        val best = plain.ifEmpty { fitting }
+        best.singleOrNull()?.let { return it }
+        val exact = best.filter { fits[it] == Fit.AS_IS }
+        exact.singleOrNull()?.let { return it }
+        if (exact.size != best.size) decline("overload by reference")
+        return mostSpecific(best, args, false) ?: mostSpecific(best, args, true) ?: decline("overload by reference")
+    }
+
+    private fun isReference(a: CallArg): Boolean = a.expr.let { it is Deferred && ast.kind(it.node) == CALLABLE_REFERENCE_EXPRESSION }
+
+    /** The type that the argument [i] has to have. */
+    private fun given(a: Applied, i: Int, arg: CallArg): Type = a.candidate.fn.params[a.slots[i]].vararg?.takeIf { arg.name == null && !arg.spread }?.let { a.subst(it) } ?: a.paramTypes[a.slots[i]]
+
     private fun specific(all: List<Applied>, args: List<CallArg>, types: List<Type>?): Applied {
         if (all.size == 1) return all[0]
         val distinct = all.distinctBy { it.candidate.fn }
         if (distinct.size == 1) return distinct[0]
-        if (args.any { it.expr is Deferred && ast.kind((it.expr as Deferred).node) == CALLABLE_REFERENCE_EXPRESSION }) decline("overload by reference")
+        if (args.any(::isReference)) {
+            return byReference(distinct, args, types)
+        }
         mostSpecific(distinct, args, false)?.let { return it }
         mostSpecific(distinct, args, true)?.let { return it }
         if (distinct.none { it.candidate.fn.lambdaOverload }) decline("ambiguous call: ${distinct[0].candidate.fn.name}")
@@ -829,7 +871,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
      */
     protected fun advance(firstLambda: Int, result: Type) {
         while (true) {
-            val ready = (firstLambda until postponed.size).firstOrNull { i -> ast.kind(postponed[i].expr.node) == LAMBDA_EXPRESSION && infer.zonk(postponed[i].wanted) !is VarType && inputsKnown(postponed[i]) }
+            val ready = (firstLambda until postponed.size).firstOrNull { i -> ast.kind(postponed[i].expr.node).let { it == LAMBDA_EXPRESSION || it == CALLABLE_REFERENCE_EXPRESSION } && infer.zonk(postponed[i].wanted) !is VarType && inputsKnown(postponed[i]) }
             if (ready != null) {
                 analyze(postponed.removeAt(ready))
                 continue
@@ -837,7 +879,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             val outside = variables(result)
             fun apart(v: InferVar) = v !in outside && proper(v) && outside.none { o -> (o.lowers + o.equals + o.uppers).any { mentions(infer.zonk(it), v) } || (v.lowers + v.equals + v.uppers).any { mentions(infer.zonk(it), o) } }
             val next = (firstLambda until postponed.size).firstOrNull { i ->
-                ast.kind(postponed[i].expr.node) == LAMBDA_EXPRESSION && infer.zonk(postponed[i].wanted) !is VarType && inputVars(postponed[i]).all { apart(it) && infer.solve(it) != null }
+                ast.kind(postponed[i].expr.node).let { it == LAMBDA_EXPRESSION || it == CALLABLE_REFERENCE_EXPRESSION } && infer.zonk(postponed[i].wanted) !is VarType && inputVars(postponed[i]).all { apart(it) && infer.solve(it) != null }
             } ?: return
             for (v in inputVars(postponed[next])) if (!infer.fix(v, infer.solve(v)!!)) decline("type mismatch")
         }
@@ -877,8 +919,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         p.expr.type = p.expr.actual!!.type
         scope = savedScope
         frame = savedFrame
-        flow = if (p.inPlace) flow else savedFlow
-        if (p.inPlace) flow = savedFlow.withAssignments(flow)
+        flow = if (p.inPlace) savedFlow.withAssignments(flow) else savedFlow
+        if (p.inPlace || p.inlined) flow = flow.forgetNames(assignedNames(ast, n))
     }
 
     /** Gives a lambda that was resolved to choose the function the type it has there. */

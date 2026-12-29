@@ -68,6 +68,8 @@ class Library(val path: ClassPath, private val parent: Library? = null) {
             for (c in proto.class_List) builtinClasses[names.getQualifiedClassName(c.fqName)] = source to c
             val first = proto.class_List.firstOrNull() ?: continue
             val pack = names.getQualifiedClassName(first.fqName).substringBeforeLast('/')
+            // The compiler of Kotlin is a library that brings the builtins once more.
+            if (parent != null && pack in parent.builtins) continue
             builtins[pack] = source.also { it.proto = proto.`package` }
         }
     }

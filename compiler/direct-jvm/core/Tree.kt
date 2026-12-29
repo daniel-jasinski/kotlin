@@ -56,7 +56,7 @@ class New(val ctor: FunctionSymbol, val outer: Expr?, val args: Array<Expr?>, ov
 class ArrayOf(val element: Type, val items: List<Expr>, val spread: BooleanArray, override var type: Type) : Expr()
 class Block(val body: List<Expr>, override var type: Type) : Expr() {
     /** For a safe call, what a non-null result says is not null. */
-    var safeKeys: List<Any> = emptyList()
+    var safeFacts: Facts = emptyList()
 
     /** For a safe call, the test of its receiver, which the block ends with. */
     var safeCall: If? = null
@@ -110,6 +110,9 @@ class FunctionRef(
     /** The class through which the code names the member, which can inherit it. */
     var holder: ClassSymbol? = null
 
+    /** It does more than to ignore the result. K2 then prefers a function that fits as it is. */
+    var reshaped = false
+
     /** The binary name of the class behind it. */
     var name = ""
 
@@ -150,6 +153,9 @@ class Frame(val parent: Frame?, val owner: ClassSymbol?, val name: String) {
     /** The lambda is an argument of an inline function, so it can return from the functions around it. */
     var inlined = false
     var returnsOut = false
+
+    /** The function or lambda whose code runs at some other time than the code around it, or -1. */
+    var closure = -1
     var exactlyOnce = false
     var noReturn = false
     var receiver: Local? = null
@@ -159,6 +165,9 @@ class Frame(val parent: Frame?, val owner: ClassSymbol?, val name: String) {
     /** The types of the values in `return@label value`, and whether some `return@label` has none. */
     val explicit = ArrayList<Type>()
     var bare = false
+
+    /** The type variables that an early result leaves open. */
+    val held = ArrayList<InferVar>()
 
     /** The line of the closing brace of a block body. */
     var end = 0

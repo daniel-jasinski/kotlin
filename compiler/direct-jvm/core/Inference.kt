@@ -143,7 +143,7 @@ class Infer {
         if (b is InterType) return b.parts.all { sub(a, it) }
         if (a is InterType) return a.parts.any { part -> mark().let { m -> sub(part, b) || run { rollback(m); false } } }
         if (a is ClassType && a.symbol === Builtins.nothing.symbol) return !a.nullable || takesNull(b)
-        if (a is LitType) return !(a.nullable && !b.nullable) && b is ClassType && a.fits(b)
+        if (a is LitType) return !(a.nullable && !b.nullable) && b is ClassType && if (b.mentionsVar()) sub(a.default(), b) else a.fits(b)
         if (a is CapturedType) {
             if (b is CapturedType && b.arg === a.arg) return !a.nullable || b.nullable
             if (b is CapturedType && b.lower != null) return sub(a, b.lower!!)
@@ -289,7 +289,7 @@ class Infer {
     private fun joinClasses(types: List<Type>): Type {
         // Erase each operand to classes. A type parameter contributes its bounds.
         val classes = types.map { t -> classesOf(t).also { if (it.isEmpty()) return Builtins.any } }
-        val orNull = types.any { it is ParamType && admitsNull(it) }
+        val orNull = types.any { admitsNull(it) }
         fun has(all: List<ClassType>, s: ClassSymbol) = all.any { it.symbol.ancestry.containsKey(s) }
         var common = classes[0].flatMap { it.symbol.ancestry.keys }.distinct().filter { s -> classes.all { has(it, s) } }
         common = common.filter { s -> common.none { it !== s && it.ancestry.containsKey(s) } }

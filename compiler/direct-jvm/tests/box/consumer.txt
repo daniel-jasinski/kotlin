@@ -608,6 +608,7 @@ compiler/testData/codegen/box/ir/privateSignatures/enumEntryArguments.kt
 compiler/testData/codegen/box/ir/privateSignatures/privateLeakThroughInline.kt
 compiler/testData/codegen/box/ir/recursiveGeneric.kt
 compiler/testData/codegen/box/ir/recursiveGeneric2.kt
+compiler/testData/codegen/box/ir/serializationRegressions/anonFakeOverride.kt
 compiler/testData/codegen/box/ir/serializationRegressions/innerClassInEnumEntryClass.kt
 compiler/testData/codegen/box/ir/serializationRegressions/signatureClash.kt
 compiler/testData/codegen/box/ir/serializationRegressions/transitiveClash.kt
@@ -1007,6 +1008,7 @@ compiler/testData/codegen/boxInline/callableReference/adaptedReferences/inlineVa
 compiler/testData/codegen/boxInline/callableReference/adaptedReferences/inlineVarargAndDefault.kt
 compiler/testData/codegen/boxInline/callableReference/adaptedReferences/inlineVarargInts.kt
 compiler/testData/codegen/boxInline/callableReference/adaptedReferences/inlineVarargWithLetCall.kt
+compiler/testData/codegen/boxInline/callableReference/adaptedReferences/multipleCallableReferenceUsage.kt
 compiler/testData/codegen/boxInline/callableReference/bound/classProperty.kt
 compiler/testData/codegen/boxInline/callableReference/bound/doubleBoundToThis.kt
 compiler/testData/codegen/boxInline/callableReference/bound/emptyLhsFunction.kt
@@ -1112,7 +1114,9 @@ compiler/testData/codegen/boxInline/delegatedProperty/localDeclaredInLambdaRunIn
 compiler/testData/codegen/boxInline/delegatedProperty/localInAnonymousObject.kt
 compiler/testData/codegen/boxInline/delegatedProperty/localInLambda.kt
 compiler/testData/codegen/boxInline/dontReify/arrayRead.kt
+compiler/testData/codegen/boxInline/dontReify/arrayWrite.kt
 compiler/testData/codegen/boxInline/dontReify/dispatchReceiver.kt
+compiler/testData/codegen/boxInline/dontReify/extensionReceiver.kt
 compiler/testData/codegen/boxInline/dontReify/lambdaParameter.kt
 compiler/testData/codegen/boxInline/dontReify/localObjectProperty.kt
 compiler/testData/codegen/boxInline/dontReify/localVariable.kt
@@ -1182,6 +1186,7 @@ compiler/testData/codegen/boxInline/localFunInLambda/localDelegatedProperty.kt
 compiler/testData/codegen/boxInline/localFunInLambda/localDelegatedPropertyUsedInsideAnonymousObject.kt
 compiler/testData/codegen/boxInline/localFunInLambda/localFunInLambda.kt
 compiler/testData/codegen/boxInline/localFunInLambda/localFunInLambdaCapturesAnotherFun.kt
+compiler/testData/codegen/boxInline/localFunInLambda/localFunInLambdaCapturesOuterVariable.kt
 compiler/testData/codegen/boxInline/localFunInLambda/localFunInLambdaInsideAnonymousObject.kt
 compiler/testData/codegen/boxInline/localFunInLambda/localFunInLambdaNoInline.kt
 compiler/testData/codegen/boxInline/localFunInLambda/localFunInLambdaOutsideAnonymousObject.kt

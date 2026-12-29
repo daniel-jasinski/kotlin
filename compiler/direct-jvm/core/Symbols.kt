@@ -365,10 +365,12 @@ class Accessor(val base: String, val desc: String?, private val mangled: (() -> 
 
 /** A local variable, parameter or temporary. */
 class Local(val name: String, var type: Type, val isVar: Boolean) {
-    var reassigned = false
 
     /** Used by a method other than the one that declares it. */
     var crossed = false
+
+    /** The types of what closures assign to it, as far as the code is resolved. They can do so at any time. */
+    var raced: List<Type> = emptyList()
 
     /** A function parameter of an inline function that the body uses as a value. */
     var escapes = false
