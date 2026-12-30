@@ -236,6 +236,7 @@ class ProtoSource(
                 symbol.jvmName = held?.name ?: signature.name
                 symbol.jvmDesc = held?.desc ?: signature.desc
                 symbol.body = file.name
+                if (symbol.isInline) library.checkInlined(file)
                 (held ?: file.method(signature.name, signature.desc))?.let { m ->
                     annotate(symbol, m.annotations)
                     if (m.annotations.any { it.desc == static }) symbol.traits = Traits().also { it.static = true }
@@ -303,6 +304,7 @@ class ProtoSource(
                 symbol.body = file.name
             }
         }
+        if (symbol.isInline || p.hasSetterFlags() && Flags.IS_INLINE_ACCESSOR.get(p.setterFlags)) library.checkInlined(file)
         if (signature.hasSetter()) symbol.setter = Accessor(names.getString(signature.setter.name), names.getString(signature.setter.desc))
         for (a in listOfNotNull(symbol.getter, symbol.setter)) a.optIn = file.method(a.base, a.desc!!)?.annotations?.let(::optIn).orEmpty()
         val own = if (signature.hasSyntheticMethod()) file.method(names.getString(signature.syntheticMethod.name), names.getString(signature.syntheticMethod.desc)) else null

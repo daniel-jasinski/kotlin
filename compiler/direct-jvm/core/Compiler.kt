@@ -5,8 +5,8 @@ import java.nio.file.Path
 import java.util.concurrent.ConcurrentLinkedQueue
 import org.jetbrains.kotlin.parsing.DirectParser
 
-/** The class file version of Java 25. */
-private const val CLASS_VERSION = 69
+/** How much greater the version of a class file is than that of its Java. */
+internal const val CLASS_VERSIONS = 44
 
 /** More threads than this wait for each other's work more than they add. */
 private const val THREADS = 8
@@ -19,7 +19,7 @@ private const val THREADS = 8
 class DirectCompiler @JvmOverloads constructor(threads: Int = minOf(Runtime.getRuntime().availableProcessors(), THREADS)) {
     private val crew = Crew(threads)
     private val parsers = ConcurrentLinkedQueue<DirectParser>()
-    private val libraries = HashMap<List<Path>, Library>()
+    private val libraries = HashMap<Any, Library>()
 
     /** Forgets the libraries, for a classpath whose content can change. */
     fun forget() = libraries.clear()
@@ -38,27 +38,28 @@ class DirectCompiler @JvmOverloads constructor(threads: Int = minOf(Runtime.getR
         val trees = crew.map(kotlin.indices.toList(), { texts[it].length }) { parse(kotlin[it].toString(), texts[it]) }
         val declarations = java.map { JavaFile(Files.readString(it).removePrefix("\uFEFF")) }
         fun module(library: Library) = Module(moduleName, library, options, declarations).also { it.add(trees) }
-        var library = libraries.getOrPut(classpath) { library(classpath) }
+        val key = listOf(classpath, options.jdk, options.target)
+        var library = libraries.getOrPut(key) { library(classpath, options) }
         var module = module(library)
         // A library that an earlier module used can know such a class from there.
         if (module.hiding.any(library::uses)) {
-            library = library(classpath).also { libraries[classpath] = it }
+            library = library(classpath, options).also { libraries[key] = it }
             module = module(library)
         }
         module.resolveBodies(crew)
-        val classes = ModuleEmitter(module, CLASS_VERSION).emit(crew)
+        val classes = ModuleEmitter(module, options.target + CLASS_VERSIONS).emit(crew)
         // Whatever names it in the library means the class there, so that there would be two of them.
         if (module.hiding.any(library::uses)) decline("class that a library has too")
         return classes
     }
 
-    private fun library(classpath: List<Path>): Library {
+    private fun library(classpath: List<Path>, options: Options): Library {
         val (standard, others) = classpath.partition { it.fileName.toString().startsWith("kotlin-stdlib") }
         if (standard.isEmpty()) decline("no standard library")
-        val platform = Builtins.platform(standard)
+        val platform = Builtins.platform(standard, options.jdk)
         // Without this class it is older than Kotlin 1.8.20 and lacks functions that the class files call.
         if (platform.classOrNull("kotlin/enums/EnumEntries") == null) decline("old standard library")
-        return Library(ClassPath(others, platform.path), platform)
+        return Library(ClassPath(others, platform.path), platform, options.target + CLASS_VERSIONS)
     }
 
     private fun parse(path: String, text: String): Ast {

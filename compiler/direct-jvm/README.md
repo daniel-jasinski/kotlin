@@ -1,9 +1,10 @@
 # Direct Kotlin/JVM experiment
 
 This is a standalone research compiler for a subset of Kotlin/JVM. Keep
-the standard Kotlin compiler for builds. The experiment has no fallback
-and can reject valid programs or accept invalid ones. It does not implement
-general compiler plugins, diagnostics or incremental compilation.
+the standard Kotlin compiler for builds: this one rejects many valid
+programs and can accept invalid ones. It does not implement compiler
+plugins, diagnostics or incremental compilation. "Gradle plugin" describes
+how a build tries it and falls back to the standard compiler.
 
 There are two compilers here. `core` is the one under development, and
 "The core compiler" describes it. The older one resolves with `src` and
@@ -23,22 +24,25 @@ Neither runs FIR or loads reference output during direct compilation.
 
 The compiler is a fast path beside K2, not a replacement. It refuses any
 program it is not sure about. K2 then compiles that program, and K2
-reports every diagnostic. The caller has to start K2. "Upstream soundness
-check" tests the rule for `core`. The older compiler does not follow it.
+reports every diagnostic. The caller has to start K2, as the Gradle
+plugin does. "Upstream soundness check" tests the rule for `core`. The
+older compiler does not follow it.
 
 ## The core compiler
 
 `DirectCompiler.compile` takes a classpath, a module name, sources and
 options, and returns the class files. It throws `Decline` with a reason
 when it does not support or cannot prove something. One such place
-declines the whole module. `Options` reads the arguments of the K2
-command line: `-opt-in`, `-Xlambdas`, `-Xsam-conversions`,
-`-Xassertions`, `-Xfriend-paths` and `-XXLanguage`, the last only for
-what Kotlin 2.5 has by default. It declines every other option, and a
-standard library from before Kotlin 1.8.20. Java files among the sources
-only tell their declarations, as with K2: the caller compiles them with
-`javac`. `DirectCompiler(threads)` takes the number of threads, at most
-8 by default. The steps are:
+declines the whole module. `Options` reads the arguments of the K2 command
+line: `-opt-in`, `-Xlambdas`, `-Xsam-conversions`, `-Xassertions`,
+`-Xfriend-paths`, `-jvm-target` from 11 to 25, `-jdk-home` for a JDK with
+modules, and `-XXLanguage`, the last only for what Kotlin 2.5 has by
+default. It declines every other option, and a standard library from
+before Kotlin 1.8.20. Without the two options for Java it writes class
+files for Java 25 and sees the JDK it runs on. Java files among the
+sources only tell their declarations, as with K2: the caller compiles them
+with `javac`. `DirectCompiler(threads)` takes the number of threads, at
+most 8 by default. The steps are:
 
 1. `Syntax.kt` packs the parsed files into arrays, and `Shape.kt` declines
    syntax that the compiler does not know.
@@ -141,9 +145,63 @@ A build can use the classes where K2's would go, with these limits:
   Java 11 or later too.
 * No compiler plugin runs. The caller must not use the compiler for a
   module that needs one: it would leave the plugin's work out in silence.
+* The compiler gives no warnings. K2 has some for many modules that this
+  compiler accepts, and they are lost.
 * The `transformJvm` step of atomicfu looks for the exact instructions of
   K2 and breaks these class files. Without the step the same code runs on
   the classes of the atomicfu library.
+
+## Gradle plugin
+
+`gradle-plugin` has a plugin that lets `core` try each Kotlin/JVM
+compilation of a build first. K2 compiles what it refuses, as if the
+plugin were not there, and reports the errors. Run `bash gradle.sh` from
+this directory to build the plugin into the Maven repository
+`build/repository` and to test it on the sample in `testData/gradle`.
+The test takes about two minutes and downloads what the local Gradle cache
+does not have. Kotlin 2.5.0 needs Gradle 8.14 or later. To use the
+plugin, add the repository to `pluginManagement` and declare both plugins
+in the root project, since they have to share a class loader:
+
+```kotlin
+plugins {
+    kotlin("jvm") version "2.5.0" apply false
+    id("org.jetbrains.kotlin.direct-jvm") version "0.1" apply false
+}
+```
+
+Then apply `org.jetbrains.kotlin.direct-jvm` to every project with the
+Kotlin/JVM plugin. A build ends with a line that counts the accepted
+compilations, and `--info` lists why K2 compiled the others. The property
+`-Pdirect.jvm=false` turns the plugin off.
+
+The action of the plugin runs before that of K2 and ends the task when the
+compiler accepts the module. Nothing is written until then. The plugin
+then deletes the incremental caches of K2, so K2 starts anew when it is
+the next to compile the module. The compiler runs in a process of its own
+for each Gradle daemon, with a heap of 2 GB at most. It takes one module at
+a time and ends after 30 idle minutes. It compiles the whole module after
+each change. When it refuses one, its time comes on top of that of K2.
+
+On a busy workstation with 20 cores the task for `core` itself, 24,600
+lines in one module, took 5 seconds in a new process and then 0.7 to
+1.3. K2 took a minute with a new daemon and then 15 seconds. After an edit
+to one file it took 0.5 to 0.7 seconds, and the incremental compilation of
+K2 0.7 to 1.0.
+
+K2 compiles without an attempt:
+
+* with another version of Kotlin than 2.5.0, whose rules the compiler
+  follows, or when Gradle runs on Java older than 17
+* a multiplatform project, scripts and the stubs of kapt
+* a module with a compiler plugin, even one that finds nothing to do there
+* a module of a project with the atomicfu plugin
+* when the task has another action. It can expect to run after the
+  compilation, and the end of the task would skip it
+* when the Java code of the project has another target, which K2's task
+  reports
+* with `-Werror`, `-progressive`, another `-jvm-default` or any other
+  option that the compiler does not follow
 
 ## Local check
 
@@ -219,6 +277,12 @@ outputs have to be equal byte for byte. The class files also run under
 full verification. It is the largest program in the checks that the
 compiler accepts as a whole, so a new source file in `core` can only use
 what the compiler supports.
+
+## Target check
+
+Run `bash targets.sh` from this directory to compile for Java 11, 17 and
+21 against a library for Java 21. Code that inlines from it has to be
+declined for an older target, as K2 rejects it.
 
 ## Thread check
 

@@ -49,7 +49,7 @@ class AliasSymbol(val id: String, val params: List<TypeParam>, expand: () -> Typ
  * compilations. The JDK and the standard library form the [parent] of every
  * other library, so that their symbols are the same objects everywhere.
  */
-open class Library(val path: ClassPath, private val parent: Library? = null) {
+open class Library(val path: ClassPath, private val parent: Library? = null, private val newest: Int = Int.MAX_VALUE) {
     private val classes = ConcurrentHashMap<String, Any>()
     private val packages = ConcurrentHashMap<String, PackageScope>()
     private val parts = HashMap<String, MutableList<Pair<String, String>>>()
@@ -77,6 +77,11 @@ open class Library(val path: ClassPath, private val parent: Library? = null) {
             if (parent != null && pack in parent.builtins) continue
             builtins[pack] = source.also { it.proto = proto.`package` }
         }
+    }
+
+    /** K2 does not copy code that is newer than the class files it writes. */
+    fun checkInlined(file: ClassFile) {
+        if (file.version > newest) decline("inline function for a newer JVM")
     }
 
     /** The library without the sources of a module, whose classes stay the same. */

@@ -15,8 +15,8 @@ import org.jetbrains.org.objectweb.asm.RecordComponentVisitor
 import org.jetbrains.org.objectweb.asm.TypePath
 import org.jetbrains.org.objectweb.asm.TypeReference
 
-/** The class files a compilation can see: jars and directories after those of [parent], or after the running JDK. */
-class ClassPath(entries: List<Path>, private val parent: ClassPath? = null) {
+/** The class files a compilation can see: jars and directories after those of [parent], or after the JDK, which is the running one without a [jdk]. */
+class ClassPath(entries: List<Path>, private val parent: ClassPath? = null, jdk: Path? = null) {
     companion object {
         /** The one name of a file or directory. */
         fun key(path: Path): Path = path.toAbsolutePath().normalize()
@@ -64,8 +64,12 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null) {
         override fun has(name: String): Boolean = name in files
     }
 
-    private object Jdk : Entry() {
-        private val fs = FileSystems.getFileSystem(URI("jrt:/"))
+    private class Jdk(home: Path?) : Entry() {
+        private val fs = when {
+            home == null || home == key(Path.of(System.getProperty("java.home"))) -> FileSystems.getFileSystem(URI("jrt:/"))
+            Files.exists(home.resolve("lib/modules")) -> FileSystems.newFileSystem(URI("jrt:/"), mapOf("java.home" to home.toString()))
+            else -> decline("JDK without modules")
+        }
         private val modules = HashMap<String, List<Path>>()
 
         init {
@@ -85,7 +89,7 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null) {
         private fun find(name: String): Path? = modules[name.substringBeforeLast('/', "")]?.map { it.resolve(name) }?.find { Files.exists(it) }
     }
 
-    private val entries: List<Entry> = entries.map { if (Files.isDirectory(it)) Dir(it) else Jar(it) } + if (parent == null) listOf(Jdk) else emptyList()
+    private val entries: List<Entry> = entries.map { if (Files.isDirectory(it)) Dir(it) else Jar(it) } + if (parent == null) listOf(Jdk(jdk)) else emptyList()
     private val keys = entries.map(::key)
     private val packages = HashSet<String>().apply {
         for (entry in this@ClassPath.entries) for (name in entry.packages) {
@@ -181,6 +185,8 @@ private const val ON_PARAMETER = 0x16
 
 /** A class file without its code. */
 class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION), ClassInfo {
+    /** The version of the class file. */
+    var version = 0
     override var access = 0
     override var name = ""
     override var signature: String? = null
@@ -203,6 +209,7 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION), ClassInfo
     val metadata: AnnotationData? get() = annotations.find { it.desc == "Lkotlin/Metadata;" }
 
     override fun visit(version: Int, access: Int, name: String, signature: String?, superName: String?, interfaces: Array<out String>?) {
+        this.version = version and 0xFFFF
         this.access = access
         this.name = name
         this.signature = signature

@@ -1,0 +1,169 @@
+package org.jetbrains.kotlin.direct.gradle
+
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
+import org.gradle.api.Action
+import org.gradle.api.Plugin
+import org.gradle.api.Project
+import org.gradle.api.Task
+import org.gradle.api.logging.Logging
+import org.gradle.api.provider.Provider
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+import org.gradle.api.tasks.StopExecutionException
+import org.jetbrains.kotlin.cli.common.arguments.K2JVMCompilerArguments
+import org.jetbrains.kotlin.compilerRunner.ArgumentUtils
+import org.jetbrains.kotlin.gradle.dsl.jvm.JvmTargetValidationMode
+import org.jetbrains.kotlin.gradle.plugin.getKotlinPluginVersion
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
+
+/** The compiler follows the rules of this version alone, and the plugin uses internals of its Gradle plugin. */
+private const val KOTLIN = "2.5.0"
+private const val LANGUAGE = "2.5"
+
+/** What K2 does with the bodies of interface members when nobody asks for anything else. */
+private const val JVM_DEFAULT = "enable"
+
+/** The oldest Java that the compiler runs on. */
+private const val JAVA = 17
+
+/** Lets the direct compiler try each Kotlin/JVM compilation of a project before K2. */
+class DirectJvmPlugin : Plugin<Project> {
+    override fun apply(project: Project) {
+        if (project.providers.gradleProperty("direct.jvm").orNull == "false") return
+        project.pluginManager.withPlugin("org.jetbrains.kotlin.jvm") {
+            val version = project.getKotlinPluginVersion()
+            if (version != KOTLIN) {
+                project.logger.warn("The direct JVM compiler needs Kotlin $KOTLIN, and $project has $version. K2 compiles it.")
+                return@withPlugin
+            }
+            val report = project.gradle.sharedServices.registerIfAbsent("directJvm", Report::class.java) {}
+            val rewritten = project.objects.property(Boolean::class.javaObjectType).convention(false)
+            for (id in listOf("org.jetbrains.kotlinx.atomicfu", "kotlinx-atomicfu")) project.pluginManager.withPlugin(id) { rewritten.set(true) }
+            project.tasks.withType(KotlinCompile::class.java).configureEach {
+                // The task for the stubs of kapt is one of these too, but writes no classes.
+                if (it.javaClass.superclass == KotlinCompile::class.java) {
+                    it.usesService(report)
+                    it.doFirst(DirectAttempt(report, rewritten))
+                }
+            }
+        }
+    }
+}
+
+/** Counts what the direct compiler accepted, and says so when the build ends. */
+abstract class Report : BuildService<BuildServiceParameters.None>, AutoCloseable {
+    private val refused = ConcurrentHashMap<String, String>()
+    private val accepted = ConcurrentHashMap.newKeySet<String>()
+
+    fun accept(task: String) { accepted.add(task) }
+    fun refuse(task: String, reason: String) { refused[task] = reason }
+
+    override fun close() {
+        val all = accepted.size + refused.size
+        if (all == 0) return
+        val logger = Logging.getLogger(Report::class.java)
+        logger.lifecycle("Direct JVM compiler: ${accepted.size} of $all Kotlin compilations" + if (refused.isEmpty()) "." else ", K2 the others. --info says why.")
+        for ((task, reason) in refused.toSortedMap()) logger.info("K2 compiled $task: $reason")
+    }
+}
+
+/**
+ * Compiles the module of a task and ends the task. When the compiler refuses
+ * it or fails, nothing has changed yet, and the action of K2 goes on.
+ */
+internal class DirectAttempt(private val report: Provider<Report>, private val rewritten: Provider<Boolean>) : Action<Task> {
+    override fun execute(task: Task) {
+        task as KotlinCompile
+        if (task.sources.isEmpty) return
+        try {
+            attempt(task)
+        } catch (e: Refusal) {
+            report.get().refuse(task.path, e.message!!)
+            return
+        } catch (e: Exception) {
+            task.logger.info("The direct JVM compiler failed", e)
+            report.get().refuse(task.path, "failure: " + e.toString().lineSequence().first())
+            return
+        }
+        report.get().accept(task.path)
+        throw StopExecutionException("the direct JVM compiler compiled the module")
+    }
+
+    private fun attempt(task: KotlinCompile) {
+        val staged = task.temporaryDir.resolve("direct")
+        staged.deleteRecursively()
+        CompilerProcess.compile(request(task, staged))
+        // Without its caches K2 starts anew when it is the one to compile next.
+        for (state in listOf(task.taskBuildCacheableOutputDirectory, task.taskBuildLocalStateDirectory)) empty(state.get().asFile)
+        val destination = task.destinationDirectory.get().asFile
+        empty(destination)
+        staged.listFiles()!!.forEach { Files.move(it.toPath(), destination.toPath().resolve(it.name)) }
+        staged.delete()
+    }
+
+    private fun empty(directory: File) {
+        directory.mkdirs()
+        for (file in directory.listFiles()!!) if (!file.deleteRecursively()) error("$file cannot be deleted")
+    }
+
+    private fun request(task: KotlinCompile, output: File): Request {
+        if (Runtime.version().feature() < JAVA) refuse("Gradle runs on Java older than $JAVA")
+        if (task.multiPlatformEnabled.get()) refuse("multiplatform")
+        if (!task.scriptSources.isEmpty) refuse("scripts")
+        if (rewritten.get()) refuse("atomicfu, which looks for the instructions of K2")
+        // They can expect to run after the compilation, and the end of the task would skip them.
+        if (task.actions.size > 2) refuse("other actions on the task")
+        val compiler = task.defaultCompilerClasspath.files
+        if (task.kotlinCompilerVersion.orNull?.toString() != KOTLIN || compiler.none { it.name == "kotlin-compiler-embeddable-$KOTLIN.jar" }) refuse("other version of the compiler")
+
+        val arguments = task.createCompilerArguments()
+        val target = arguments.jvmTarget ?: refuse("no JVM target")
+        // K2's action reports it.
+        val java = task.associatedJavaCompileTaskTargetCompatibility.orNull
+        if (task.jvmTargetValidationMode.get() == JvmTargetValidationMode.ERROR && java != null && java != target) refuse("different target of the Java code")
+        // Only the plugins for scripts are there in every build.
+        arguments.pluginClasspaths.map { File(it).name }.find { jar -> scripting.none { jar.startsWith(it) } }?.let { refuse("compiler plugin $it") }
+        if (arguments.pluginOptions.isNotEmpty()) refuse("options of a compiler plugin")
+
+        val options = arrayListOf("-jvm-target=$target", "-jdk-home=${task.defaultKotlinJavaToolchain.get().buildJvm.get().javaHome}")
+        arguments.optIn.mapTo(options) { "-opt-in=$it" }
+        options.add("-Xfriend-paths=" + arguments.friendPaths.joinToString(","))
+        val classpath = arguments.classpath.orEmpty().split(File.pathSeparator).filter { it.isNotEmpty() }
+        val module = arguments.moduleName ?: refuse("no module name")
+        val (flags, sources) = arguments.freeArgs.partition { it.startsWith("-") }
+        // Such an argument belongs to the option before it.
+        sources.find { !it.endsWith(".kt") && !it.endsWith(".java") }?.let { refuse("argument $it") }
+        // The compiler gives no warnings. All that is left after this is for it to follow or to refuse.
+        val default = K2JVMCompilerArguments()
+        arguments.jvmTarget = default.jvmTarget
+        arguments.pluginClasspaths = default.pluginClasspaths
+        arguments.pluginOptions = default.pluginOptions
+        arguments.optIn = default.optIn
+        arguments.friendPaths = default.friendPaths
+        arguments.classpath = default.classpath
+        arguments.moduleName = default.moduleName
+        arguments.destination = default.destination
+        arguments.noStdlib = default.noStdlib
+        arguments.noReflect = default.noReflect
+        arguments.suppressWarnings = default.suppressWarnings
+        arguments.verbose = default.verbose
+        arguments.extraWarnings = default.extraWarnings
+        arguments.allowNoSourceFiles = default.allowNoSourceFiles
+        if (arguments.languageVersion == LANGUAGE) arguments.languageVersion = default.languageVersion
+        if (arguments.apiVersion == LANGUAGE) arguments.apiVersion = default.apiVersion
+        if (arguments.jvmDefaultStable == JVM_DEFAULT) arguments.jvmDefaultStable = default.jvmDefaultStable
+        arguments.freeArgs = emptyList()
+        options += ArgumentUtils.convertArgumentsToStringList(arguments)
+        options += flags - "-jvm-default=$JVM_DEFAULT"
+        return Request(compiler.map { it.path }, classpath, module, sources, options, output.path)
+    }
+
+    private val scripting get() = listOf("kotlin-scripting-", "kotlin-script-runtime-", "kotlin-stdlib-", "kotlin-reflect-", "kotlinx-coroutines-core-", "annotations-")
+}
+
+/** Why K2 has to compile a module. */
+internal class Refusal(message: String) : Exception(message)
+
+internal fun refuse(reason: String): Nothing = throw Refusal(reason)
