@@ -1,0 +1,7 @@
+// K2: argument type mismatch: actual type is 'Any', but 'String?' was expected.
+val l = listOf(1)
+inline fun <N, R : Any> Iterable<N>.mn(transform: (N) -> R?): List<R> = TODO()
+fun m(x: String?) {}
+fun f() {
+for (x in l.mn { null.also { println(1) } ?: null }) m(x)
+}

@@ -444,7 +444,7 @@ class Infer {
     }
 
     private fun starSays(p: TypeParam, upper: Type): Boolean =
-        if (upper == Builtins.anyOrNull) p.bounds.all { it == upper } else p.bounds.any { it == upper || mentionsParam(it) { true } }
+        if (upper is InterType) false else if (upper == Builtins.anyOrNull) p.bounds.all { it == upper } else p.bounds.any { it == upper || mentionsParam(it) { true } }
 
     /** Replaces captured types by the nearest type that can be written. */
     fun approximate(t: Type, up: Boolean): Type {

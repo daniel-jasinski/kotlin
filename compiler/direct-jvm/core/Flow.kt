@@ -75,6 +75,9 @@ class Flow(
         return Flow(common, assigned intersect other.assigned, touched + other.touched, false, all, both)
     }
 
+    /** The start of a function that stands here, which its callers reach. */
+    fun alive() = if (dead) Flow(facts, assigned, touched, false, written, implied) else this
+
     /** The same facts with another record of assignments. */
     fun withAssignments(from: Flow) = Flow(facts, from.assigned, from.touched, dead, from.written, implied)
 

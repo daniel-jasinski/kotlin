@@ -1,0 +1,8 @@
+// K2: variable 't' must be initialized.
+val l = listOf(1)
+fun <T> g(x: () -> T): T = x()
+inline fun <T> ig(x: () -> T): T = x()
+inline fun <T> cg(crossinline x: () -> T): T { val f = { x() }; return f() }
+inline fun <T> ng(noinline x: () -> T): T = x()
+val t: Int = object { val z = t }.z
+val w: Int = 1

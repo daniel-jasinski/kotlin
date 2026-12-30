@@ -437,6 +437,9 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     private fun invokes(values: List<Expr>): List<Candidate> = values.flatMap { invokeOn(it, null) }
 
+    /** The literal before the last `?.`, which is an `Int` there. */
+    protected var safeLiteral: Expr? = null
+
     /** Calls through a value. A function type with receiver can also take the receiver before the dot. */
     protected fun invokeOn(value: Expr, receiver: Expr?): List<Candidate> {
         val t = infer.zonk(value.type)
@@ -445,6 +448,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             return memberFunctions(value, "invoke").filter { it.fn.isOperator }.map { Candidate(it.fn, it.owner, it.dispatch, null, invoke = true) }
         }
         val type = memberTypes(t).firstOrNull { it.ext } ?: return emptyList()
+        // Before a dot a literal has the type that it has alone.
+        infer.zonk(receiver.type).let { r -> if (r is LitType && !(receiver.real is Const && receiver !== safeLiteral && type.args[type.contexts].type.isClass("kotlin/Long") && !r.unsigned) && !infer.check { infer.sub(r.default(), type.args[type.contexts].type) }) return emptyList() }
         val call = memberFunctions(value, "invoke").firstOrNull() ?: return emptyList()
         return listOf(ReceiverInvoke.of(call, type, receiver))
     }

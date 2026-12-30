@@ -60,7 +60,7 @@ object Tables {
     private val tables: Map<String, () -> Sequence<Pair<String, String>>> = linkedMapOf(
         "modifiers" to ::modifiers, "pairs" to ::pairs, "annotations" to ::annotations, "properties" to ::properties,
         "functions" to ::functions, "classes" to ::classes, "operators" to ::operators, "conversions" to ::conversions,
-        "visibility" to ::visibility,
+        "visibility" to ::visibility, "reads" to ::reads, "receivers" to ::receivers, "unreachable" to ::unreachable,
     )
 
     // ---- declarations ----
@@ -149,7 +149,58 @@ object Tables {
                 yield("" to p.replace("%", v + d).replace("#", u + f.replace("*", use)))
     }
 
+    // ---- order of the code ----
+
+    private fun reads() = sequence {
+        val helpers = "val l = listOf(1)\nfun <T> g(x: () -> T): T = x()\ninline fun <T> ig(x: () -> T): T = x()\ninline fun <T> cg(crossinline x: () -> T): T { val f = { x() }; return f() }\ninline fun <T> ng(noinline x: () -> T): T = x()\n"
+        val uses = listOf(
+            "%", "l.map { % }.size", "g { % }", "ig { % }", "cg { % }", "ng { % }", "run { % }", "with(1) { % }", "{ % }()", "object { val z = % }.z", "object { fun z() = % }.z()", "(fun(): Int { return % })()", "if (l.isEmpty()) % else 1",
+            "l.map { ig { % } }.size", "g { l.map { % }.size }", "g { run { % } }", "run { g { % } }", "try { % } finally { }", "when (%) { 1 -> 2; else -> 3 }", "ig { object { val z = % }.z }", "l.sumOf { % + it }", "\"\$%\".length", "l[%]", "(% as Any).hashCode()",
+        )
+        for (use in uses) {
+            for (name in listOf("t", "w")) for (kind in listOf("val", "var")) for (last in listOf("val w: Int = 1", "val w: Int by lazy { 1 }", "val w: Int get() = 1", "var w: Int = 1", "lateinit var w: String", "const val w = 1"))
+                for (holder in listOf("%", "class A {\n%\n}", "object A {\n%\n}", "class A { companion object {\n%\n} }", "enum class A { X;\n%\n}")) yield("" to helpers + holder.fill("$kind t: Int = ${use.replace("%", name)}\n$last"))
+            for (declared in listOf("val w: Int", "var w: Int")) for (before in listOf("", "w = 1;", "if (l.isEmpty()) w = 1;", "run { w = 1 };", "try { w = 1 } catch (e: Exception) { };", "while (l.isEmpty()) { w = 1 };", "when (l.size) { 1 -> w = 1; else -> w = 2 };", "if (l.isEmpty()) w = 1 else return;")) {
+                val code = "$before ${use.replace("%", "w")}"
+                yield("" to helpers + "fun f() {\n$declared\n$code\n}")
+                yield("" to helpers + "fun f() {\n$declared\n$code; w = 1\n}")
+                if ("return" !in before) for (after in listOf("", "; w = 1")) yield("" to helpers + "class A {\n$declared\ninit { $code$after }\n}")
+            }
+        }
+    }
+
+    private fun unreachable() = sequence {
+        val jumps = listOf("fun f(q: Int): String {\nreturn \"\"\n%\n}", "fun f(q: Int): String {\nthrow Exception()\n%\n}", "fun f(q: Int): String {\nwhile (true) { }\n%\n}", "fun f(q: Int): String {\nTODO()\n%\n}", "fun f(q: Int) {\nfor (i in 0..q) { continue\n%\n}\n}",
+            "fun f(q: Int) {\nwhile (true) { break\n%\n}\n}", "fun f(q: Int) {\nif (q > 0) return else throw Exception()\n%\n}", "fun f(q: Int) {\nrun { return\n%\n}\n}", "fun f(q: Int) {\ntry { return\n%\n} finally { println() }\n}", "fun f(q: Int) {\nlistOf(1).forEach { return@forEach\n%\n}\n}",
+            "class A(q: Int) { init { throw Exception()\n%\n} }", "val f = { q: Int -> throw Exception()\n%\n}", "suspend fun f(q: Int) {\nreturn\n%\n}", "fun f(q: Int) = when (q) { 1 -> { return\n%\n}\nelse -> { } }")
+        val rest = listOf(
+            "println()", "val x = 1", "var x = q; x++; println(x)", "val x: Int; x = 1; println(x)", "if (q > 0) println()", "if (q > 0) println() else println(1)", "for (i in 0..q) println(i)", "while (q > 1) println()", "do { println() } while (q > 1)", "try { println() } catch (e: Exception) { }",
+            "try { println() } finally { println(1) }", "when (q) { 1 -> println(); else -> println(2) }", "val b = { val x = 1 }; b()", "val b = { if (q > 0) println() }; b()", "val b = { x: Int -> x + q }; b(1)", "val b = fun(x: Int): Int { return x }; b(1)", "val b = fun() { }; b()", "fun b() { println() }; b()",
+            "fun b(x: Int): Int { if (x > 0) return 1; return 2 }; b(1)", "val o = object { fun b(x: Int): Int { if (x > 0) return 1; return 2 } }; o.b(1)", "class L { val x = { q } }; L()", "listOf(1).map { it + 1 }", "listOf(1).forEach { if (it > 0) println() }", "run { println() }", "val x = run { 1 }", "val x = if (q > 0) 1 else 2", "val x = q ?: 1",
+            "val s: String? = null; s?.length", "val s: String? = null; s!!.length", "\"\$q\"", "q == 1 && q > 2", "return", "throw Exception()", "val x by lazy { q }; println(x)", "val r = Runnable { println() }; r.run()", "val x = ::println", "val (a, b) = 1 to 2", "var x = 1; x += q; val y = x", "synchronized(Any()) { println() }", "TODO()",
+        )
+        for (jump in jumps) for (a in rest) { yield("" to jump.replace("%", a)); for (b in listOf("println()", "if (q > 0) println()", "val b2 = { val x = 1 }; b2()")) yield("" to jump.replace("%", "$a\n$b")) }
+    }
+
     // ---- types ----
+
+    private fun receivers() = sequence {
+        val uses = listOf(
+            "var %.p: Int\nget() = 1\nset(v) {}" to listOf("*.p", "*.p = 1", "*.p += 1", "*.p++", "*?.p", "with(*) { p }", "(*).p", "(if (q) * else *).p", "(*)::p", "*.let { it.p }", "(try { * } finally { }).p", "* .p.p"),
+            "fun %.g(x: Int = 1) = x" to listOf("*.g()", "*?.g()", "*.g(2)", "(*).g()", "(if (q) * else *).g()", "with(*) { g() }", "(*)::g", "*.run { g() }"),
+            "infix fun %.g(x: Int) = x" to listOf("* g 1", "(*) g 1", "* g 1 g 1"), "operator fun %.invoke(x: String) = 1" to listOf("(*)(\"\")", "*.invoke(\"\")"), "operator fun %.get(x: String) = 1" to listOf("*[\"\"]", "(*)[\"\"]"),
+            "operator fun %.plus(x: List<Int>) = 1" to listOf("* + listOf(1)", "(*).plus(listOf(1))"), "operator fun %.not() = 1" to listOf("!*"), "operator fun %.contains(x: String) = true" to listOf("\"\" in *"), "operator fun %.iterator() = listOf(1).iterator()" to listOf("for (i in *) { }"),
+            "operator fun %.getValue(a: Any?, b: Any?) = 1" to listOf("val x by *"), "val b: %.() -> Int = { 1 }" to listOf("*.b()", "*?.b()", "b(*)", "(*).b()", "with(*) { b() }", "(if (q) * else *).b()"), "val b: %.(%) -> Int = { 1 }" to listOf("*.b(*)", "b(*, *)", "*?.b(*)"),
+            "class M { val %.p: Int get() = 1; fun t(q: Boolean) { # } }" to listOf("*.p", "*?.p"), "fun <T : %> T.g() = this" to listOf("*.g()", "*?.g()"), "context(c: %) fun g() = 1" to listOf("with(*) { g() }", "context(*) { g() }"),
+        )
+        val literals = listOf("1", "-1", "1L", "1u", "3000000000", "1.0", "1f", "'c'", "\"s\"", "null", "true", "{ 1 }", "1 + 1", "0x1F", "listOf(1)")
+        for ((d, all) in uses) for (use in all) for (t in listOf("Byte", "Short", "Int", "Long", "UInt", "ULong", "Float", "Double", "Number", "Comparable<Int>", "Char", "String", "Any", "Any?", "Int?", "Long?", "Boolean", "() -> Int", "List<Int>", "List<Long>", "Nothing?")) for (a in literals) {
+            val type = if ("->" in t || t.endsWith("?")) "($t)" else t
+            val code = use.replace("*", a)
+            yield("" to if ("#" in d) d.replace("%", type).replace("#", code) else d.replace("%", type) + "\nfun t(q: Boolean) { $code }")
+        }
+    }
+
 
     private val types = listOf(
         "Byte", "Short", "Int", "Long", "Float", "Double", "Char", "UByte", "UInt", "ULong", "Boolean", "String", "Int?", "Long?", "String?", "Any", "Any?", "Number", "Unit", "Nothing?", "List<Int>", "List<Any>", "MutableList<Int>",

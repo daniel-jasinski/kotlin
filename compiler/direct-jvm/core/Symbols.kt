@@ -170,7 +170,7 @@ internal fun substOf(t: ClassType): Subst =
     })
 
 private fun capture(arg: Arg, param: TypeParam, t: ClassType): CapturedType {
-    val declared = param.bounds.firstNotNullOfOrNull { bound(it, t) }
+    val declared = param.bounds.mapNotNull { bound(it, t) }.let { if (it.size > 1 && it.all { b -> b is ClassType }) InterType(it) else it.firstOrNull() }
     val upper = when (arg.variance) {
         Variance.OUT -> arg.type
         else -> declared ?: Builtins.anyOrNull
@@ -481,6 +481,9 @@ class Local(val name: String, var type: Type, val isVar: Boolean) {
 
     /** The types of what closures assign to it, as far as the code is resolved. They can do so at any time. */
     var raced: List<Type> = emptyList()
+
+    /** Whether the last assignment never came to an end, after which K2 takes the variable for Nothing. */
+    var never = false
 
     /** A function parameter of an inline function that the body uses as a value. */
     var escapes = false

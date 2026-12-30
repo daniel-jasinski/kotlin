@@ -108,6 +108,12 @@ class Checks(private val module: Module) {
         if (m.any { it !in visibilities && it != KW_ANNOTATION } || c.isLocal || c.superEntries.isNotEmpty() || ast.has(c.node, TYPE_PARAMETER_LIST)) decline("form of an annotation class")
         ast.each(ast.child(c.node, CLASS_BODY)) { if (ast.kind(it) != CLASS && ast.kind(it) != OBJECT_DECLARATION) decline("member of an annotation class") }
         if (c.primaryNode >= 0 && ast.has(c.primaryNode, MODIFIER_LIST) && ast.children(ast.child(c.primaryNode, MODIFIER_LIST), ANNOTATION_ENTRY).isEmpty()) decline("constructor visibility")
+        // A parameter hides what else has its name, also in the values of other parameters.
+        val names = c.primary!!.params.map { it.name }
+        for (p in c.primaryParams) if (ast.has(p, EQ)) for (i in ast.last(p) until ast.next(p)) {
+            val parent = ast.parent(i)
+            if (ast.kind(i) == REFERENCE_EXPRESSION && ast.name(i) in names && !(ast.kind(parent) == DOT_QUALIFIED_EXPRESSION && ast.first(parent) != i)) decline("value with the name of a parameter")
+        }
         for ((i, p) in c.primary!!.params.withIndex()) {
             if (!ast.has(c.primaryParams[i], KW_VAL) || annotationParameter.any { ast.has(ast.child(c.primaryParams[i], MODIFIER_LIST), it) }) decline("parameter of an annotation class")
             if (ast.children(ast.child(c.primaryParams[i], MODIFIER_LIST), ANNOTATION_ENTRY).any { annotationName(ast, it) in setOf("Synchronized", "Throws") }) decline("JVM annotation in an annotation class")
@@ -365,6 +371,8 @@ class Checks(private val module: Module) {
                 if (f.isStatic || f.visibility == Visibility.PRIVATE && a !== c || f.origin == Origin.JAVA && !source && sources.isEmpty()) continue
                 val family = c.allFunctions(name).firstOrNull { it.symbol === f || overrides(it.symbol, substOf(it.owner), f, view) } ?: continue
                 put(f.binaryName(), raw(f.desc()), family.symbol, source)
+                // K2 also counts the inherited function as it looks in this class.
+                if (source && a.isInterface && !c.isInterface && f.modality != Modality.ABSTRACT && !f.isSuspend && f.typeParams.isEmpty() && f.inputs.any { it !is ClassType }) put(f.binaryName(), f.inputs.joinToString("", "(", ")") { raw(descOf(view(it))) } + raw(f.desc()).substringAfter(')'), family.symbol, true)
                 if (f.traits?.overloads == true) for (w in shorter(f)) put(f.binaryName(), raw(w.desc()), f, source)
                 if (source && name !in objectMethods) sources.add(f.binaryName())
             }
