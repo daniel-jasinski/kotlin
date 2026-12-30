@@ -212,7 +212,9 @@ K2 compiles without an attempt:
 * with another version of Kotlin than 2.5.0, whose rules the compiler
   follows, or when Gradle runs on Java older than 17
 * a multiplatform project, scripts and the stubs of kapt
-* a module with a compiler plugin, even one that finds nothing to do there
+* a module with a compiler plugin, even one that finds nothing to do there.
+  KSP is none: it generates sources in a task before the compilation, and
+  K2 finds no plugin in the file that KSP adds to the task
 * a module of a project with the atomicfu plugin
 * when the task has another action. It can expect to run after the
   compilation, and the end of the task would skip it

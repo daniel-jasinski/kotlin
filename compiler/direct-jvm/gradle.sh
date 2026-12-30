@@ -122,6 +122,17 @@ echo 'extensions.configure<org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExten
 build not explicit '^e: .*Library.kt:[0-9]' '^K2 compiled :lib:compileKotlin: public declaration without a visibility' --
 edit '$d' lib/build.gradle.kts
 
+# KSP puts a file without a plugin on the class path for plugins. K2 finds a plugin only by a service.
+mkdir -p services/META-INF/services
+jar cf lib/nothing.jar -C ../classes META-INF/gradle-plugins
+echo '# none' > services/META-INF/services/org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
+jar cf lib/plugin.jar -C services META-INF
+echo 'dependencies { "kotlinCompilerPluginClasspath"(files("nothing.jar")) }' >> lib/build.gradle.kts
+build nothing '^Direct JVM compiler: 2 of 2 ' '^tests pass' --
+edit 's/nothing.jar/plugin.jar/' lib/build.gradle.kts
+build plugin '^K2 compiled :lib:compileKotlin: compiler plugin plugin.jar' '^tests pass' --
+edit '$d' lib/build.gradle.kts
+
 build disabled '^4!5!6!$' -- -Pdirect.jvm=false
 ! grep -q "Direct JVM" ../disabled.log
 echo "PASS all builds of the sample"

@@ -3,6 +3,7 @@ package org.jetbrains.kotlin.direct.gradle
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.ZipFile
 import org.gradle.api.Action
 import org.gradle.api.Plugin
 import org.gradle.api.Project
@@ -24,6 +25,9 @@ private const val LANGUAGE = "2.5"
 
 /** The oldest Java that the compiler runs on. */
 private const val JAVA = 17
+
+private const val SERVICES = "META-INF/services/"
+private const val PLUGIN = "org.jetbrains.kotlin.compiler.plugin."
 
 /** Lets the direct compiler try each Kotlin/JVM compilation of a project before K2. */
 class DirectJvmPlugin : Plugin<Project> {
@@ -121,7 +125,7 @@ internal class DirectAttempt(private val report: Provider<Report>, private val r
         val java = task.associatedJavaCompileTaskTargetCompatibility.orNull
         if (task.jvmTargetValidationMode.get() == JvmTargetValidationMode.ERROR && java != null && java != target) refuse("different target of the Java code")
         // Only the plugins for scripts are there in every build.
-        arguments.pluginClasspaths.map { File(it).name }.find { jar -> scripting.none { jar.startsWith(it) } }?.let { refuse("compiler plugin $it") }
+        arguments.pluginClasspaths.map(::File).find { jar -> scripting.none { jar.name.startsWith(it) } && isPlugin(jar) }?.let { refuse("compiler plugin ${it.name}") }
         if (arguments.pluginOptions.isNotEmpty()) refuse("options of a compiler plugin")
 
         val options = arrayListOf("-jvm-target=$target", "-jdk-home=${task.defaultKotlinJavaToolchain.get().buildJvm.get().javaHome}")
@@ -155,6 +159,16 @@ internal class DirectAttempt(private val report: Provider<Report>, private val r
         for (argument in ArgumentUtils.convertArgumentsToStringList(arguments)) if (argument.startsWith("-")) options += argument else options += "${options.removeLast()}=$argument"
         options += flags
         return Request(compiler.map { it.path }, classpath, module, sources, options, output.path)
+    }
+
+    /**
+     * Whether K2 finds a plugin in a file: it looks for services and for nothing
+     * else. KSP has a file without any here, and does its work in a task before.
+     */
+    private fun isPlugin(file: File): Boolean = when {
+        file.isDirectory -> File(file, SERVICES).listFiles().orEmpty().any { it.name.startsWith(PLUGIN) }
+        file.isFile -> ZipFile(file).use { jar -> jar.entries().asSequence().any { it.name.startsWith(SERVICES + PLUGIN) } }
+        else -> false
     }
 
     private val scripting get() = listOf("kotlin-scripting-", "kotlin-script-runtime-", "kotlin-stdlib-", "kotlin-reflect-", "kotlinx-coroutines-core-", "annotations-")
