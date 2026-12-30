@@ -82,6 +82,13 @@ internal class DirectInput(
         for (mode in directives[ASSERTIONS_MODE]) add("-Xassertions=${mode.description}")
         for (scheme in directives[LAMBDAS]) add("-Xlambdas=${scheme.description}")
         for (scheme in directives[SAM_CONVERSIONS]) add("-Xsam-conversions=${scheme.description}")
+        for (mode in directives[LanguageSettingsDirectives.JVM_DEFAULT_MODE]) if (mode != JvmDefaultMode.DISABLE) add("-jvm-default=${mode.description}")
+        for (mode in directives[LanguageSettingsDirectives.EXPLICIT_API_MODE]) add("-Xexplicit-api=${mode.state}")
+        for (mode in directives[LanguageSettingsDirectives.RETURN_VALUE_CHECKER_MODE]) add("-Xreturn-value-checker=${mode.state}")
+        if (LanguageSettingsDirectives.PROGRESSIVE_MODE in directives) add("-progressive")
+        if (LanguageSettingsDirectives.DISABLE_PARAM_ASSERTIONS in directives) add("-Xno-param-assertions")
+        if (LanguageSettingsDirectives.DISABLE_CALL_ASSERTIONS in directives) add("-Xno-call-assertions")
+        addAll(System.getProperty("direct.jvm.options", "").split(' ').filter { it.isNotEmpty() })
     }
 }
 
@@ -90,7 +97,7 @@ internal class DirectInput(
  * the direct compiler writes. Most tests cannot tell, and still test the rest.
  */
 internal fun wantsOtherShape(module: TestModule): Boolean =
-    module.directives[LanguageSettingsDirectives.JVM_DEFAULT_MODE].any { it != JvmDefaultMode.ENABLE } ||
+    module.directives[LanguageSettingsDirectives.JVM_DEFAULT_MODE].any { it == JvmDefaultMode.DISABLE } ||
         LanguageSettingsDirectives.PARAMETERS_METADATA in module.directives ||
         LanguageSettingsDirectives.NO_UNIFIED_NULL_CHECKS in module.directives
 

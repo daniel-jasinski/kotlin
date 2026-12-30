@@ -49,7 +49,7 @@ class AliasSymbol(val id: String, val params: List<TypeParam>, expand: () -> Typ
  * compilations. The JDK and the standard library form the [parent] of every
  * other library, so that their symbols are the same objects everywhere.
  */
-open class Library(val path: ClassPath, private val parent: Library? = null, private val newest: Int = Int.MAX_VALUE) {
+open class Library(val path: ClassPath, private val parent: Library? = null, private val newest: Int = Int.MAX_VALUE, val progressive: Boolean = false, val strictJsr305: Boolean = false) {
     private val classes = ConcurrentHashMap<String, Any>()
     private val packages = ConcurrentHashMap<String, PackageScope>()
     private val parts = HashMap<String, MutableList<Pair<String, String>>>()
@@ -226,6 +226,17 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
     }
 
     private val migrating = ConcurrentHashMap<String, Boolean>()
+    private val qualifiers = ConcurrentHashMap<String, Boolean>()
+
+    /** Whether an annotation is made of those of JSR 305: it gives one of them another name, or is about all types in a declaration. */
+    private fun isQualifier(name: String): Boolean = qualifiers.getOrPut(name) {
+        classFile(name)?.annotations.orEmpty().any { it.desc == "Ljavax/annotation/meta/TypeQualifierNickname;" || it.desc == "Ljavax/annotation/meta/TypeQualifierDefault;" }
+    }
+
+    /** Refuses annotations that would decide what is null when those of JSR 305 are strict. */
+    fun checkQualifiers(annotations: List<AnnotationData>) {
+        if (strictJsr305 && annotations.any { isQualifier(it.name) }) decline("strict annotation of JSR 305")
+    }
 
     /** Whether an annotation says that no type in a declaration admits null, or false if it takes that back. Null for any other annotation. */
     open fun marksDefaults(name: String): Boolean? = when {

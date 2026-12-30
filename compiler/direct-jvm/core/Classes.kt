@@ -303,10 +303,13 @@ internal class FileEmitter(private val whole: ModuleEmitter, private val file: S
         a = a or Opcodes.ACC_SUPER
         val open = c.kind == ClassKind.ENUM && c.entryClasses.isNotEmpty()
         if (c.modality == Modality.FINAL && !open) a = a or FINAL
-        if (c.modality == Modality.ABSTRACT || c.modality == Modality.SEALED || open && c.allDeclaredFunctions.any { it.modality == Modality.ABSTRACT } || open && c.allDeclaredProperties.any { it.modality == Modality.ABSTRACT }) a = a or Opcodes.ACC_ABSTRACT
+        if (c.modality == Modality.ABSTRACT || c.modality == Modality.SEALED || open && leaves(c)) a = a or Opcodes.ACC_ABSTRACT
         if (c.kind == ClassKind.ENUM) a = a or Opcodes.ACC_ENUM
         return a
     }
+
+    /** Whether an enum leaves a member to its entries. */
+    private fun leaves(c: SourceClass): Boolean = c.ancestry.keys.any { a -> a.memberNames.any { n -> (c.allFunctions(n) + c.allProperties(n)).any { it.symbol.modality == Modality.ABSTRACT } } }
 
     private fun sourceClass(c: SourceClass) {
         val gen = open(c.jvmName, c.file, c, access(c), superName(c), interfaces(c))
@@ -1126,6 +1129,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
     fun refusesNull(desc: String, t: Type): Boolean = !isPrimitive(raw(desc)) && !admitsNull(t) && t !is FlexType && !(isMarked(desc) && holdsNull(t.classType!!.symbol))
 
     fun check(g: MethodGen, slot: Int, name: String) {
+        if (!module.module.options.checksParameters) return
         g.load(OBJECT, slot)
         g.mv.visitLdcInsn(name)
         g.static("kotlin/jvm/internal/Intrinsics", "checkNotNullParameter", "(${OBJECT}Ljava/lang/String;)V")
@@ -1669,7 +1673,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         if (p.hasField && p.fieldOwner == name) field(p)
         p.delegateField?.let { if (it.fieldOwner == name) field(it) }
         accessors(p)
-        if (p.annotated && !isInterface) annotationsOf(p)
+        if (p.annotated && (!isInterface || !module.module.compatible(p.owner as SourceClass))) annotationsOf(p)
     }
 
     /** An empty method that carries the annotations of a property. */

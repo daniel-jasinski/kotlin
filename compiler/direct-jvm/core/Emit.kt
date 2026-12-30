@@ -318,7 +318,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             }
             is Const -> const(e, to)
             is SetLocal -> { setLocal(e); coerce(NONE, to) }
-            is SetProp -> { setProp(e); coerce(NONE, to) }
+            is SetProp -> { unchecked(e.receiver); setProp(e); coerce(NONE, to) }
             is SetField -> {
                 val by = caller(e.prop, e.prop.setterVisibility, e.dispatch)
                 if (instance(e.dispatch, e.prop.fieldStatic) != null) gen(e.dispatch!!, "L${by?.jvmName ?: e.prop.fieldOwner};")
@@ -393,11 +393,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     fun arg(e: Expr, t: Type, phys: String, declared: Type = t) {
         val wanted = settled(t)
         val x = e.real
-        val strict = !isBare(phys) && !admitsNull(wanted) && wanted !is FlexType && (declared === t || !admitsNull(declared))
+        val strict = out.module.options.checksResults && x !== receiver && !isBare(phys) && !admitsNull(wanted) && wanted !is FlexType && (declared === t || !admitsNull(declared))
         if (strict && (x is If && x.asked || x is Try && x.asked || x is Block && x.body.lastOrNull()?.real.let { it is If && it.asked || it is Try && it.asked }) && foreign(x)) { inside = t; return gen(e, phys) }
         val checked = strict && settled(e.type) is FlexType
         // The value of Java is checked in its box.
-        if (isPrimitive(phys) && wanted !is FlexType && !admitsNull(wanted) && settled(e.type) is FlexType) codeOf(x)?.let { text ->
+        if (isPrimitive(phys) && wanted !is FlexType && !admitsNull(wanted) && settled(e.type) is FlexType && out.module.options.checksResults && x !== receiver) codeOf(x)?.let { text ->
             gen(e, boxed(phys))
             checkResult(text)
             return coerce(boxed(phys), phys)
@@ -428,6 +428,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     /** Checks the result of a method on top of the stack, which stays there. */
     fun checkResult(text: String) {
+        if (!out.module.options.checksResults) return
         op(Opcodes.DUP)
         refuseNull(text)
     }
@@ -511,20 +512,24 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         else -> op(Opcodes.ACONST_NULL)
     }
 
+    /** The receiver of the extension that is being called, if no code has to refuse a null there. */
+    private var receiver: Expr? = null
+    private fun unchecked(e: Expr?) { if (!out.module.options.checksReceivers) receiver = e?.real }
+
     /** Evaluates an operation and returns the JVM type of what it left, or null when it cannot complete. */
     private fun value(e: Expr): String? = when (e) {
         is GetLocal -> getLocal(e.local).also { if (e.local.lateinit) lateinitCheck(e.local.name) }
         is ThisRef -> self(e.owner)
         is SuperRef -> self(e.owner)
         is ObjectRef -> objectRef(e.symbol)
-        is GetProp -> getProp(e)
+        is GetProp -> { unchecked(e.receiver); getProp(e) }
         is GetField -> {
             val by = caller(e.prop, e.prop.visibility, e.dispatch)
             if (instance(e.dispatch, e.prop.fieldStatic) != null) gen(e.dispatch!!, "L${by?.jvmName ?: e.prop.fieldOwner};")
             field(e.prop, false, by)
             fieldDesc(e.prop)
         }
-        is Call -> call(e)
+        is Call -> { unchecked(e.receiver); call(e) }
         is New -> new(e)
         is ArrayOf -> arrayOf(e)
         is Cast -> cast(e)

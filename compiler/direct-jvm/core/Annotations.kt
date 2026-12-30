@@ -54,6 +54,19 @@ internal const val JVM_WILDCARD = "kotlin/jvm/JvmWildcard"
 internal const val SUPPRESS_WILDCARDS = "kotlin/jvm/JvmSuppressWildcards"
 private val wildcards = setOf(JVM_WILDCARD, SUPPRESS_WILDCARDS)
 
+/** They give an interface or a class the other one of the two ways to compile bodies of interface members. */
+private const val COMPATIBLE = "kotlin/jvm/JvmDefaultWithCompatibility"
+private const val INCOMPATIBLE = "kotlin/jvm/JvmDefaultWithoutCompatibility"
+
+/** Whether code from before JVM defaults finds the bodies of interface members in a class beside the interface, and in the classes that inherit them. */
+internal fun Module.compatible(c: SourceClass): Boolean = c.otherDefaults != options.compatible
+
+/** Whether an annotation of the class asks for the other way. */
+internal fun Module.otherDefaults(file: SourceFile, node: Int, scope: Scope): Boolean {
+    val ast = file.ast
+    return ast.children(ast.child(node, MODIFIER_LIST), ANNOTATION_ENTRY).any { annotationName(ast, it).startsWith("JvmDefaultWith") && annotationClass(file, it, scope)?.id == (if (options.compatible) INCOMPATIBLE else COMPATIBLE) }
+}
+
 internal const val SUBCLASS_OPT_IN = "kotlin/SubclassOptInRequired"
 
 /** What the declaration of an opt-in marker may not list, and the places where the compiler takes one. */
@@ -365,6 +378,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
 
     private fun allowed(c: ClassSymbol) {
         val pack = c.pack
+        if (c.id == (if (module.options.compatible) INCOMPATIBLE else COMPATIBLE)) return
         if (module.markerLevel(c) != null) return
         if ((pack == "kotlin" || pack.startsWith("kotlin/")) && c.id !in meta && c.id !in copying && c.id != PUBLISHED && c.id != SUBCLASS_OPT_IN && c.id !in wildcards && c.id != "kotlin/IgnorableReturnValue" && pack != "kotlin/test") decline("annotation ${c.name}")
         if (pack.startsWith("java/lang") && c.id !in javaMeta || c.name in nullnessNotes) decline("annotation ${c.name}")

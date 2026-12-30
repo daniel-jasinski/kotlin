@@ -8,7 +8,7 @@ import java.util.concurrent.ConcurrentHashMap
  * mean classes of the Kotlin sources as well. Everything in the library stays
  * the same symbol as without them.
  */
-class JavaSources(private val module: Module, private val library: Library, files: List<JavaFile>) : Library(ClassPath(emptyList(), library.path), library) {
+class JavaSources(private val module: Module, private val library: Library, files: List<JavaFile>) : Library(ClassPath(emptyList(), library.path), library, progressive = library.progressive, strictJsr305 = library.strictJsr305) {
     override val base: Library get() = library
     private val declarations = HashMap<String, JavaDeclaration>()
     private val ids = HashMap<String, String>()

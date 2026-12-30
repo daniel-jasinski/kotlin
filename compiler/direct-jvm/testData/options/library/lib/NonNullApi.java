@@ -1,0 +1,1 @@
+package lib; import java.lang.annotation.*; import javax.annotation.*; import javax.annotation.meta.*; @Nonnull @TypeQualifierDefault({ElementType.METHOD, ElementType.PARAMETER}) @Retention(RetentionPolicy.RUNTIME) public @interface NonNullApi {}

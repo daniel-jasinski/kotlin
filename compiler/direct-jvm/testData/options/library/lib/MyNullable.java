@@ -1,0 +1,1 @@
+package lib; import java.lang.annotation.*; import javax.annotation.*; import javax.annotation.meta.*; @Nonnull(when = When.MAYBE) @TypeQualifierNickname @Retention(RetentionPolicy.RUNTIME) public @interface MyNullable {}

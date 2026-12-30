@@ -22,9 +22,6 @@ import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 private const val KOTLIN = "2.5.0"
 private const val LANGUAGE = "2.5"
 
-/** What K2 does with the bodies of interface members when nobody asks for anything else. */
-private const val JVM_DEFAULT = "enable"
-
 /** The oldest Java that the compiler runs on. */
 private const val JAVA = 17
 
@@ -153,10 +150,10 @@ internal class DirectAttempt(private val report: Provider<Report>, private val r
         arguments.allowNoSourceFiles = default.allowNoSourceFiles
         if (arguments.languageVersion == LANGUAGE) arguments.languageVersion = default.languageVersion
         if (arguments.apiVersion == LANGUAGE) arguments.apiVersion = default.apiVersion
-        if (arguments.jvmDefaultStable == JVM_DEFAULT) arguments.jvmDefaultStable = default.jvmDefaultStable
         arguments.freeArgs = emptyList()
-        options += ArgumentUtils.convertArgumentsToStringList(arguments)
-        options += flags - "-jvm-default=$JVM_DEFAULT"
+        // A value can come as an argument of its own.
+        for (argument in ArgumentUtils.convertArgumentsToStringList(arguments)) if (argument.startsWith("-")) options += argument else options += "${options.removeLast()}=$argument"
+        options += flags
         return Request(compiler.map { it.path }, classpath, module, sources, options, output.path)
     }
 

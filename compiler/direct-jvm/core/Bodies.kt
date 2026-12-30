@@ -3721,6 +3721,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun propertyReference(p: PropertySymbol, r: Named, subst: Subst, wanted: Type?): Expr? {
         if (p.isStatic || p.javaGetter != null || p.contexts > 0) decline("property reference form")
+        if (module.options.progressive && p.name == "javaClass" && p.jvmOwner == "kotlin/jvm/JvmClassMappingKt") decline("reference to javaClass")
         val inputs = listOfNotNull(r.self)
         val mutable = p.isVar && canSee(p, r.bound, p.setterVisibility)
         val id = "kotlin/reflect/K" + (if (mutable) "Mutable" else "") + "Property${inputs.size}"

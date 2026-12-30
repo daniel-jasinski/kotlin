@@ -54,6 +54,7 @@ class SourceClass(
     }
 
     override val published: Boolean by lazy(LazyThreadSafetyMode.NONE) { module.published(file, node, outside) }
+    val otherDefaults: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) { node >= 0 && module.otherDefaults(file, node, outside) }
     override val optIn: List<String> by lazy(LazyThreadSafetyMode.NONE) { module.markers(file, node, outside) + outer?.optIn.orEmpty() }
     override val subclassOptIn: List<String> by lazy(LazyThreadSafetyMode.NONE) { module.subclassMarkers(file, node, outside) }
 
@@ -374,7 +375,8 @@ class SourceClass(
         }
         val copy = synthetic("copy", self, fields.map { Param(it.name, it.type, default = true, vararg = null) }, "data:copy")
         // Everyone sees the copy of a hidden constructor, unless the class asks for the rule of later versions.
-        if (ast.children(ast.child(node, MODIFIER_LIST), ANNOTATION_ENTRY).any { module.annotationClass(file, it, outside)?.id == "kotlin/ConsistentCopyVisibility" }) copy.visibility = primary!!.visibility
+        val asks = ast.children(ast.child(node, MODIFIER_LIST), ANNOTATION_ENTRY).mapNotNull { module.annotationClass(file, it, outside)?.id }
+        if ("kotlin/ConsistentCopyVisibility" in asks || module.options.hidesCopies && "kotlin/ExposedCopyVisibility" !in asks) copy.visibility = primary!!.visibility
         if (copy.visibility == Visibility.INTERNAL) copy.jvmName = "copy\$" + sanitize(module.name)
         add(copy)
     }

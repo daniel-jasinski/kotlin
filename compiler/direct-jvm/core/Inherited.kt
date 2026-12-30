@@ -224,10 +224,16 @@ private fun ClassGen.guards(g: MethodGen, m: Method) {
 /** Repeats the inherited interface methods that have a body, so that older code and Java see them in the class. */
 internal fun ClassGen.defaultMethods(c: SourceClass) {
     val parent = superclass(c)
+    val compatible = module.module.compatible(c)
     for (name in names(c)) for (m in members(c, name)) {
         val s = m.symbol
         if (!compiledDefault(s) || s in adopted || fromDelegates.any { it.name == name && same(it, s, m.owner) }) continue
         if (parent != null && parent.ancestry.containsKey(s.owner!!) && members(parent, name).any { it.symbol === s }) continue
+        if (!compatible && methods(s).none { elsewhere(s, it) }) {
+            // The superclass can have a method that calls the body of another interface.
+            if (parent != null && members(parent, name).any { o -> compiledDefault(o.symbol) && methods(o.symbol).any { elsewhere(o.symbol, it) } }) decline("body of an interface in place of an inherited one")
+            continue
+        }
         val copy = copyInto(c, s, m.owner)
         annotate(copy, s)
         adopted[s] = copy
@@ -266,6 +272,7 @@ internal fun ClassGen.inheritedMethod(c: ClassSymbol, s: CallableSymbol, setter:
     if (!compiledDefault(s)) return null
     val k = generateSequence(c) { superclass(it) }.lastOrNull { it.ancestry.containsKey(s.owner!!) } ?: return null
     val view = k.ancestry.getValue(s.owner!!)
+    if (k is SourceClass && !module.module.compatible(k) && methods(s).none { elsewhere(s, it) }) return null
     if (k is SourceClass) return methods(copyInto(k, s, view)).firstOrNull { it.setter == setter }?.let { it.name to it.desc }
     val name = methods(s).firstOrNull { it.setter == setter }?.name ?: return null
     val subst = substOf(view)
@@ -282,21 +289,24 @@ private fun ClassGen.elsewhere(s: CallableSymbol, m: Method): Boolean =
 internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClass) {
     private val out: ClassGen by lazy(LazyThreadSafetyMode.NONE) { gen.module.defaultImpls(gen) }
 
+    /** Without compatibility only the bodies that an older compiler put into such a class need one here. */
+    private val compatible = gen.module.module.compatible(c)
+
     fun write() {
         // The members of an annotation have no code, but what stands on them needs a place.
         if (c.kind == ClassKind.ANNOTATION) { for (p in c.allDeclaredProperties) if (p.annotated) out.annotationsOf(p); return }
-        for (f in c.allDeclaredFunctions) {
+        if (compatible) for (f in c.allDeclaredFunctions) {
             if (f.visibility == Visibility.PRIVATE) continue
             if (f.modality != Modality.ABSTRACT) for (m in methods(f)) add(m, m)
             if (f.params.any { it.default }) forward(f.binaryName() + "\$default", gen.module.defaultDesc(f))
         }
-        for (p in c.allDeclaredProperties) {
+        if (compatible) for (p in c.allDeclaredProperties) {
             if (p.modality != Modality.ABSTRACT && p.visibility != Visibility.PRIVATE) for (m in methods(p)) if (!m.setter || p.setterVisibility != Visibility.PRIVATE) add(m, m)
             if (p.annotated) out.annotationsOf(p)
         }
         for (name in names(c)) for (m in members(c, name)) {
             val s = m.symbol
-            if (s.owner === c || !compiledDefault(s)) continue
+            if (s.owner === c || !compiledDefault(s) || !compatible && methods(s).none { gen.elsewhere(s, it) }) continue
             val copy = copyInto(c, s, m.owner)
             gen.annotate(copy, s)
             for ((own, target) in methods(copy).zip(methods(s))) add(own, target)
@@ -377,6 +387,8 @@ internal fun ClassGen.mutators(c: SourceClass): List<String> {
         if (named.any { it.symbol.visibility == Visibility.INTERNAL && it.symbol.params.size == copy.params.size }) decline("internal member with the name of one of a Java collection")
         val own = named.filter { has(c, it, copy) }
         if (own.isNotEmpty()) {
+            // The class inherits a body from the interface as it is.
+            if (own.all { m -> compiledDefault(m.symbol) && m.symbol !in adopted && methods(m.symbol).any { it.name == copy.jvmName && raw(it.desc) == raw(f.desc()) } }) continue
             if (superclass(c).let { k -> k == null || readOnlyViews(k).isEmpty() || own.none { it.symbol.owner!! in k.ancestry } }) needed.add((if (f.name == "removeAt") "remove" else copy.jvmName) + raw(f.desc()))
             continue
         }
@@ -519,6 +531,8 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
         val shapes = ArrayList<Method>()
         for ((a, v) in c.ancestry) {
             if (a === s.owner && !(own && a !== c)) continue
+            // An interface has the bridges of its own bodies.
+            if (!own && compiledDefault(s) && s.owner!!.ancestry.containsKey(a)) continue
             for (o in if (s is FunctionSymbol) a.functions(s.name) else a.properties(s.name)) {
                 if (o === s || o.visibility == Visibility.PRIVATE || o.isStatic || !covers(s, view, o, v)) continue
                 methods(o).firstOrNull { it.setter == m.setter }?.let { shapes.add(it) }

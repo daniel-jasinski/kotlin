@@ -33,16 +33,33 @@ older compiler does not follow it.
 `DirectCompiler.compile` takes a classpath, a module name, sources and
 options, and returns the class files. It throws `Decline` with a reason
 when it does not support or cannot prove something. One such place
-declines the whole module. `Options` reads the arguments of the K2 command
-line: `-opt-in`, `-Xlambdas`, `-Xsam-conversions`, `-Xassertions`,
-`-Xfriend-paths`, `-jvm-target` from 11 to 25, `-jdk-home` for a JDK with
-modules, and `-XXLanguage`, the last only for what Kotlin 2.5 has by
-default. It declines every other option, and a standard library from
-before Kotlin 1.8.20. Without the two options for Java it writes class
-files for Java 25 and sees the JDK it runs on. Java files among the
-sources only tell their declarations, as with K2: the caller compiles them
-with `javac`. `DirectCompiler(threads)` takes the number of threads, at
-most 8 by default. The steps are:
+declines the whole module. Java files among the sources only tell their
+declarations, as with K2: the caller compiles them with `javac`. The
+compiler declines a standard library from before Kotlin 1.8.20.
+`DirectCompiler(threads)` takes the number of threads, at most 8 by
+default.
+
+`Options` reads the arguments of the K2 command line and declines each
+one that it does not follow:
+
+* `-jvm-target` from 11 to 25, `-Xjdk-release` for the same version, and
+  `-jdk-home` for a JDK with modules. Without them the compiler writes
+  class files for Java 25 and sees the JDK it runs on.
+* `-jvm-default` with `enable` or `no-compatibility`, `-Xlambdas`,
+  `-Xsam-conversions`, `-Xassertions`, and `-Xno-param-assertions` with
+  its two siblings for calls and receivers.
+* `-progressive`, `-Xexplicit-api`, `-Xreturn-value-checker`,
+  `-Xconsistent-data-class-copy-visibility` and `-Xjsr305`. With
+  `-Xjsr305=strict` it declines a library whose annotations have a
+  nickname or a default of JSR 305.
+* `-opt-in` and `-Xfriend-paths`.
+* `-XXLanguage` and the options that are other names for language
+  features, only for what the language has anyway or only warns about.
+* Options that only change warnings. The compiler gives none, so the
+  warnings of an accepted module are lost. `-Werror` and an error level
+  for a warning are declined for this reason.
+
+The steps are:
 
 1. `Syntax.kt` packs the parsed files into arrays, and `Shape.kt` declines
    syntax that the compiler does not know.
@@ -200,8 +217,10 @@ K2 compiles without an attempt:
   compilation, and the end of the task would skip it
 * when the Java code of the project has another target, which K2's task
   reports
-* with `-Werror`, `-progressive`, another `-jvm-default` or any other
-  option that the compiler does not follow
+* with an option that the compiler does not follow, such as `-Werror`,
+  `-java-parameters` or `-jvm-default=disable`, with a target older than
+  Java 11, or with an older language or API version. "The core compiler"
+  lists what it follows
 
 ## Local check
 
@@ -372,6 +391,15 @@ and the `.kotlin_module` file have to be equal for all that is not
 private or synthetic. The name of the module has a character that no
 file name can have. Running code seldom notices such a difference, so a
 defect of this kind needs a fixture here and not a box test.
+
+## Option check
+
+Run `bash options.sh` from this directory to compare both compilers under
+options. It makes the comparison of the header check for the sources in
+`testData/options` and runs what they compile to. The files in
+`testData/options/rules` have small programs under the options in the
+first line, and each says whether both compilers have to accept it. The
+direct compiler has to accept a refused one without the options.
 
 ## Upstream consumer check
 

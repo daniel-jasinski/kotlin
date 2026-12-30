@@ -533,17 +533,19 @@ object Builtins {
         private set
     private var source: List<Path> = emptyList()
     private var jdk: Path? = null
+    private var release: Int? = null
 
     /** The JDK and the standard library, which every other library builds on. */
     @Synchronized
-    fun platform(standard: List<Path>, jdk: Path?): Library {
+    fun platform(standard: List<Path>, jdk: Path?, release: Int?): Library {
         if (source.isEmpty()) {
-            library = Library(ClassPath(standard, jdk = jdk))
+            library = Library(ClassPath(standard, jdk = jdk, release = release))
             source = standard
             this.jdk = jdk
+            this.release = release
         }
         if (source != standard) decline("another standard library")
-        if (this.jdk != jdk) decline("another JDK")
+        if (this.jdk != jdk || this.release != release) decline("another JDK")
         return library
     }
 

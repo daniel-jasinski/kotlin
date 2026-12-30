@@ -179,7 +179,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         s.returnStatus?.let { return it }
         if (s is FunctionSymbol && s.notes.any { it.id == "kotlin/IgnorableReturnValue" || it.id == "com/google/errorprone/annotations/CanIgnoreReturnValue" }) return ProtoBuf.ReturnValueStatus.EXPLICITLY_IGNORABLE
         val c = s.owner
-        if (c == null || !s.isOverride && s.origin != Origin.JAVA) return ProtoBuf.ReturnValueStatus.UNSPECIFIED
+        if (c == null || !s.isOverride && s.origin != Origin.JAVA) return if (s.origin == Origin.SOURCE && emitter.module.options.mustUse) ProtoBuf.ReturnValueStatus.MUST_USE else ProtoBuf.ReturnValueStatus.UNSPECIFIED
         for (parent in c.supertypes) {
             val above = if (s is FunctionSymbol) parent.symbol.allFunctions(s.name).firstOrNull { overrides(s, Subst.NONE, it.symbol, substOf(substOf(parent)(it.owner) as ClassType)) }
             else parent.symbol.allProperties(s.name).firstOrNull { overridesProperty(s as PropertySymbol, Subst.NONE, it.symbol, substOf(substOf(parent)(it.owner) as ClassType)) }
@@ -256,7 +256,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
             append(')').append(plainDesc(f.result) ?: "?")
         }
         if (name != f.name || plain != raw(desc)) result.setExtension(JvmProtoBuf.methodSignature, method(name.takeIf { it != f.name }, desc.takeIf { raw(it) != plain }))
-        if (checksFunctions(f)) result.addVersionRequirement(VersionRequirementUtils.writeVersionRequirement(1, 3, 50, ProtoBuf.VersionRequirement.VersionKind.COMPILER_VERSION, requirements))
+        if (emitter.module.options.checksParameters && checksFunctions(f)) result.addVersionRequirement(VersionRequirementUtils.writeVersionRequirement(1, 3, 50, ProtoBuf.VersionRequirement.VersionKind.COMPILER_VERSION, requirements))
         for (n in notes(f)) result.addAnnotation(annotation(n))
         return result
     }
@@ -322,7 +322,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
 
     private fun Level.constructor(f: FunctionSymbol, desc: String): ProtoBuf.Constructor.Builder {
         val result = ProtoBuf.Constructor.newBuilder()
-        val flags = Flags.getConstructorFlags(f.notes.isNotEmpty(), visibility(f.visibility), !f.primary, true, ProtoBuf.ReturnValueStatus.UNSPECIFIED)
+        val flags = Flags.getConstructorFlags(f.notes.isNotEmpty(), visibility(f.visibility), !f.primary, true, status(f))
         if (flags != result.flags) result.flags = flags
         val local = inner(emptyList())
         for (p in f.params) result.addValueParameter(local.valueParam(p))
@@ -370,10 +370,10 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         for (c in local.contexts(p.contextParams)) result.addContextParameter(c)
         if (!isLocal) signature(p)?.let { result.setExtension(JvmProtoBuf.propertySignature, it) }
         if (p.jvmField && (p.owner as? SourceClass)?.let { it.companionObject && it.outer!!.isInterface } == true) result.setExtension(JvmProtoBuf.flags, JvmFlags.getPropertyFlags(true))
-        for (n in notes) result.addAnnotation(annotation(n))
-        if (p.jvmField) result.addBackingFieldAnnotation(annotation(jvmField))
         for (n in p.getterNotes) result.addGetterAnnotation(annotation(n))
         for (n in p.setterNotes) result.addSetterAnnotation(annotation(n))
+        for (n in notes) result.addAnnotation(annotation(n))
+        if (p.jvmField) result.addBackingFieldAnnotation(annotation(jvmField))
         for (n in p.fieldNotes) result.addBackingFieldAnnotation(annotation(n))
         for (n in p.delegateField?.fieldNotes.orEmpty()) result.addDelegateFieldAnnotation(annotation(n))
         return result
@@ -459,7 +459,8 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         if (flags != result.flags) result.flags = flags
         result.fqName = classId(c)
         for (p in c.declaredParams) result.addTypeParameter(level.param(p))
-        for (t in c.supertypes) if (!c.implicitAny || t !== c.supertypes[0] || c.supertypes.size == 1) result.addSupertype(level.type(t))
+        val supertypes = if (c.kind == ClassKind.ENUM) c.supertypes.sortedBy { it.symbol.id == "kotlin/Enum" } else c.supertypes
+        for (t in supertypes) if (!c.implicitAny || t !== c.supertypes[0] || c.supertypes.size == 1) result.addSupertype(level.type(t))
         if (!nameless) for (f in c.constructors) result.addConstructor(level.constructor(f, emitter.constructorDesc(f)))
         val members = ArrayList<CallableSymbol>(c.allDeclaredFunctions.size + c.allDeclaredProperties.size + c.entries.size)
         for (f in c.allDeclaredFunctions) if (f.node >= 0) members.add(f)
@@ -487,7 +488,11 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
             result.addAnnotation(annotation(jvmInline))
         }
         for (n in c.notes) result.addAnnotation(annotation(n))
-        if (c.kind == ClassKind.INTERFACE) result.setExtension(JvmProtoBuf.jvmClassFlags, JvmFlags.getClassFlags(true, true))
+        if (c.kind == ClassKind.INTERFACE) {
+            // Older compilers would look for the bodies in another class.
+            if (!emitter.module.options.compatible) result.addVersionRequirement(VersionRequirementUtils.writeVersionRequirement(1, 4, 0, ProtoBuf.VersionRequirement.VersionKind.COMPILER_VERSION, requirements))
+            result.setExtension(JvmProtoBuf.jvmClassFlags, JvmFlags.getClassFlags(true, emitter.module.compatible(c)))
+        }
         types.serialize()?.let { result.typeTable = it }
         requirements.serialize()?.let { result.versionRequirementTable = it }
         return result.build()

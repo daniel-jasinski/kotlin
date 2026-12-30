@@ -1357,7 +1357,6 @@ compiler/testData/codegen/box/compileKotlinAgainstKotlin/jvm8/defaults/enable/su
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/jvm8/defaults/enable/superPropAccessFromInterface.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/jvm8/defaults/enable/superPropAccessFromInterface2.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/jvm8/defaults/interop/enableAgainstNoCompatibility.kt
-compiler/testData/codegen/box/compileKotlinAgainstKotlin/jvm8/defaults/interop/likeMemberClash.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/jvm8/defaults/interop/likeSpecialization.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/jvm8/defaults/interop/newAndOldSchemes2.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/jvm8/defaults/interop/newAndOldSchemes2Compatibility.kt
@@ -6852,6 +6851,7 @@ compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/inlinedConstants.kt
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/internalOpenLateinit_defaultModule.kt
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/internalOpenLateinit_nonDefaultModule.kt
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/intersectionOverrideProperies.kt
+compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/jvm8/defaults/callStackTrace.kt
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/jvm8/defaults/enable/callStackTrace.kt
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/jvm8/defaults/enable/delegationBy/simple.kt
 compiler/testData/codegen/boxJvm/compileKotlinAgainstKotlin/jvm8/defaults/enable/delegationBy/simpleProperty.kt
@@ -7637,7 +7637,6 @@ compiler/testData/codegen/boxJvm/jvm8/defaults/defaultCompatibilityBridges/enabl
 compiler/testData/codegen/boxJvm/jvm8/defaults/defaultCompatibilityBridges/extensions.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/defaultCompatibilityBridges/genericSubstitution.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/defaultCompatibilityBridges/intermediateInterfaces.kt
-compiler/testData/codegen/boxJvm/jvm8/defaults/defaultCompatibilityBridges/noCompatibility.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/defaultCompatibilityBridges/superCallWithGenericSubstitution.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/defaultCompatibilityBridges/superCallWithGenericSubstitutionAcrossModule.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/delegationBy/javaDefaultMethod.kt
@@ -7672,6 +7671,9 @@ compiler/testData/codegen/boxJvm/jvm8/defaults/enable/inlineProperty.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/interfaceExtension.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/kt11969.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/kt12466_superCallKJK.kt
+compiler/testData/codegen/boxJvm/jvm8/defaults/enable/kt14243.kt
+compiler/testData/codegen/boxJvm/jvm8/defaults/enable/kt14243_2.kt
+compiler/testData/codegen/boxJvm/jvm8/defaults/enable/kt14243_prop.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/kt40920.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/kt42674.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/multiModuleClassInheritanceWithSuperCall.kt
@@ -7686,6 +7688,7 @@ compiler/testData/codegen/boxJvm/jvm8/defaults/enable/simpleFunction.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/superCall.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/superCallWithGenericSpecialization.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/enable/suspendFunction.kt
+compiler/testData/codegen/boxJvm/jvm8/defaults/kt26360.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/accessor.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/accessorFromCompanion.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/bridge.kt
@@ -7699,6 +7702,7 @@ compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/bridgeWithPropert
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/bridgeWithProperties3.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/callableReference.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/capturedSuperCall.kt
+compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/defaultArgs.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/defaultArgsViaAnonymousObject.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/delegationBy/simple.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/delegationBy/simpleProperty.kt
@@ -7729,6 +7733,12 @@ compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/specialization/ba
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/superCallWithGenericSpecialization.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/suspendFunction.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/suspendSuperCall.kt
+compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/withCompatibility/defaultArgs.kt
+compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/withCompatibility/differentCases.kt
+compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/withCompatibility/javaInheritance.kt
+compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/withCompatibility/propertyAnnotation.kt
+compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/withCompatibility/simple.kt
+compiler/testData/codegen/boxJvm/jvm8/defaults/noCompatibility/withCompatibility/suspend.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/nonDefaultInheritance/diamondWithJava.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/nonDefaultInheritance/simple.kt
 compiler/testData/codegen/boxJvm/jvm8/defaults/nonDefaultInheritance/specialization.kt

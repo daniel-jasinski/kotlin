@@ -15,11 +15,14 @@ import org.jetbrains.org.objectweb.asm.RecordComponentVisitor
 import org.jetbrains.org.objectweb.asm.TypePath
 import org.jetbrains.org.objectweb.asm.TypeReference
 
-/** The class files a compilation can see: jars and directories after those of [parent], or after the JDK, which is the running one without a [jdk]. */
-class ClassPath(entries: List<Path>, private val parent: ClassPath? = null, jdk: Path? = null) {
+/** The class files a compilation can see: jars and directories after those of [parent], or after the JDK, which is the running one without a [jdk]. With a [release] it has only what Java of that version had. */
+class ClassPath(entries: List<Path>, private val parent: ClassPath? = null, jdk: Path? = null, release: Int? = null) {
     companion object {
         /** The one name of a file or directory. */
         fun key(path: Path): Path = path.toAbsolutePath().normalize()
+
+        /** Whether the language is told of a package of the JDK. */
+        private fun isShown(pack: String) = pack.startsWith("java") || pack.startsWith("org/w3c") || pack.startsWith("org/xml") || pack.startsWith("jdk")
     }
 
     private abstract class Entry {
@@ -76,7 +79,7 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null, jdk:
             Files.newDirectoryStream(fs.getPath("/packages")).use { dirs ->
                 for (dir in dirs) {
                     val name = dir.fileName.toString().replace('.', '/')
-                    if (!name.startsWith("java") && !name.startsWith("org/w3c") && !name.startsWith("org/xml") && !name.startsWith("jdk")) continue
+                    if (!isShown(name)) continue
                     Files.newDirectoryStream(dir).use { owners -> modules[name] = owners.map { fs.getPath("/modules", it.fileName.toString()) } }
                 }
             }
@@ -89,7 +92,43 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null, jdk:
         private fun find(name: String): Path? = modules[name.substringBeforeLast('/', "")]?.map { it.resolve(name) }?.find { Files.exists(it) }
     }
 
-    private val entries: List<Entry> = entries.map { if (Files.isDirectory(it)) Dir(it) else Jar(it) } + if (parent == null) listOf(Jdk(jdk)) else emptyList()
+    /**
+     * The API of an older Java, which a JDK keeps in `ct.sym`. A directory at
+     * the top of it has a letter or digit for each version that it belongs to.
+     */
+    private class OldJdk(home: Path, release: Int) : Entry() {
+        private val zip = home.resolve("lib/ct.sym").let { if (Files.exists(it)) ZipFile(it.toFile()) else decline("JDK without the API of Java $release") }
+        private val files = HashMap<String, String>()
+        override val packages = HashSet<String>()
+        override val resources: List<String> get() = emptyList()
+
+        init {
+            val version = release.toString(Character.MAX_RADIX).uppercase()
+            for (entry in zip.entries()) {
+                val (versions, _, name) = entry.name.split('/', limit = 3).takeIf { it.size == 3 } ?: continue
+                if (version !in versions || '-' in versions || !name.endsWith(".sig")) continue
+                val pack = name.substringBeforeLast('/', "")
+                if (!isShown(pack)) continue
+                packages.add(pack)
+                files[name.removeSuffix(".sig") + ".class"] = entry.name
+            }
+            if (files.isEmpty()) decline("JDK without the API of Java $release")
+        }
+
+        override fun read(name: String): ByteArray? = files[name]?.let { file -> zip.getInputStream(zip.getEntry(file)).use { it.readAllBytes() } }
+        override fun has(name: String): Boolean = name in files
+    }
+
+    /** The classes of the JDK. For its own version it has more of them than the API. */
+    private fun java(jdk: Path?, release: Int?): Entry {
+        if (release == null) return Jdk(jdk)
+        val home = jdk ?: key(Path.of(System.getProperty("java.home")))
+        val own = home.resolve("release").takeIf { Files.exists(it) }?.let { Files.readAllLines(it) }.orEmpty().find { it.startsWith("JAVA_VERSION=") }
+            ?.substringAfter('"')?.takeWhile { it.isDigit() } ?: decline("JDK of unknown version")
+        return if (own == release.toString()) Jdk(jdk) else OldJdk(home, release)
+    }
+
+    private val entries: List<Entry> = entries.map { if (Files.isDirectory(it)) Dir(it) else Jar(it) } + if (parent == null) listOf(java(jdk, release)) else emptyList()
     private val keys = entries.map(::key)
     private val packages = HashSet<String>().apply {
         for (entry in this@ClassPath.entries) for (name in entry.packages) {

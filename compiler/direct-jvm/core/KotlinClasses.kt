@@ -171,7 +171,7 @@ class ProtoSource(
     /** Annotations that change how a call resolves. */
     private val static = "Lkotlin/jvm/JvmStatic;"
 
-    private fun annotate(symbol: CallableSymbol, annotations: List<AnnotationData>) {
+    fun annotate(symbol: CallableSymbol, annotations: List<AnnotationData>) {
         for (a in annotations) when (a.desc) {
             "Lkotlin/Deprecated;" -> when (a.values["level"]) {
                 "HIDDEN" -> symbol.hidden = true
@@ -472,6 +472,9 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
                 it.fieldOwner = jvmName
                 it.jvmOwner = jvmName
                 it.enumEntry = this
+                val notes = source.file?.fields?.find { f -> f.name == entry }?.annotations.orEmpty()
+                // Until a later version, K2 only warns about a deprecated entry of a library.
+                source.annotate(it, if (library.progressive) notes else notes.filter { n -> !n.name.startsWith("kotlin/Deprecated") })
             }
         }
     }

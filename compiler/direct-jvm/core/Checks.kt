@@ -26,6 +26,24 @@ class Checks(private val module: Module) {
         return seen
     }
 
+    // ---- explicit API ----
+
+    /** Refuses a declaration that other modules see but that does not say who can see it, if the module has to. Returns whether they see it. */
+    private fun explicit(ast: Ast, n: Int, visibility: Visibility, published: Boolean, c: SourceClass?, said: Boolean = false): Boolean {
+        if (!module.options.explicitApi || c?.isLocal == true || c?.anonymous == true) return false
+        val around = if (c == null) Seen.EVERYBODY else effective(c)
+        if (!around.isApi || !around.of(if (published && visibility == Visibility.INTERNAL) Visibility.PUBLIC else visibility, c).isApi) return false
+        val list = ast.child(n, MODIFIER_LIST)
+        if (!said && visibilities.none { ast.has(list, it) }) decline("public declaration without a visibility")
+        return true
+    }
+
+    /** Refuses a function or property for other modules that leaves its type to the compiler. */
+    private fun explicitType(ast: Ast, n: Int) {
+        val colon = ast.child(n, COLON)
+        if (colon < 0) decline("public declaration without a type")
+    }
+
     // ---- classes ----
 
     fun header(c: SourceClass) {
@@ -33,6 +51,9 @@ class Checks(private val module: Module) {
         val m = if (c.kind == ClassKind.ENUM_ENTRY) emptySet() else modifiers(ast, c.node, classModifiers)
         // Descriptors with such a name could not be taken apart.
         if ('(' in c.jvmName || ')' in c.jvmName) decline("parenthesis in a class name")
+        if (module.options.progressive && KW_INLINE in m) decline("inline class")
+        if (!c.isLocal && !c.anonymous && c.kind != ClassKind.ENUM_ENTRY) explicit(ast, c.node, c.visibility, c.published, c.outer as SourceClass?)
+        for (f in c.constructors) if (!f.primary && !c.isLocal) explicit(ast, f.node, f.visibility, f.published, c)
         cycle(c)
         expansive(c)
         finite(c)
@@ -693,6 +714,7 @@ class Checks(private val module: Module) {
         if (a.target is ParamType) decline("alias of a type parameter")
         bounds(a.target)
         val owner = a.owner as SourceClass?
+        a.file?.let { explicit(it.ast, a.node, a.visibility, false, owner) }
         if (owner?.nameless != true) exposure(a.target, seen(a.visibility, owner), "alias", owner)
         if (a.target.classType?.symbol?.kind == ClassKind.ANNOTATION) decline("alias of an annotation")
     }
@@ -737,6 +759,7 @@ class Checks(private val module: Module) {
         val c = f.owner as SourceClass?
         val m = modifiers(ast, f.node, functionModifiers)
         val hasBody = ast.has(f.node, BLOCK) || ast.has(f.node, EQ)
+        if (explicit(ast, f.node, f.visibility, f.published, c, KW_OVERRIDE in m) && ast.has(f.node, EQ)) explicitType(ast, f.node)
         if (c == null && m.any { it in inheritance || it == KW_OVERRIDE || it == KW_PROTECTED }) decline("top-level modifier")
         member(c, m, f, hasBody)
         if (!hasBody && f.modality != Modality.ABSTRACT) decline("function without a body")
@@ -892,6 +915,8 @@ class Checks(private val module: Module) {
     fun property(p: PropertySymbol) {
         val ast = p.file!!.ast
         val c = p.owner as SourceClass?
+        val quiet = c != null && (c.data || c.kind == ClassKind.ANNOTATION) || ast.has(ast.child(p.node, MODIFIER_LIST), KW_OVERRIDE)
+        if (explicit(ast, p.node, p.visibility, p.published, c, quiet) && p.param == null) explicitType(ast, p.node)
         val static = p.notes.any { it.id == "kotlin/jvm/JvmStatic" }
         if (static) { if (p.isConst || p.jvmField) decline("static field") else shared(p, c, p.visibility) }
         p.getter?.traits?.let { traits(it, p, c) }
@@ -1005,6 +1030,9 @@ class Checks(private val module: Module) {
 internal class Seen(private val internal: Boolean, val hidden: Boolean, private val within: List<ClassSymbol>) {
     /** Whether whoever sees a declaration with [other] sees this one too. */
     fun covers(other: Seen): Boolean = other.hidden || !hidden && (!internal || other.internal) && within.all { c -> other.within.any { it.ancestry.containsKey(c) } }
+
+    /** Whether other modules can use it. */
+    val isApi: Boolean get() = !internal && !hidden
 
     fun of(v: Visibility, owner: ClassSymbol?): Seen = when (v) {
         Visibility.PUBLIC -> this

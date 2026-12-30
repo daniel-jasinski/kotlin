@@ -350,6 +350,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     /** The type of a declaration with these annotations. Those of the [inside] of its type at the [index] can stand in front of it too. */
     private fun declared(type: Type, annotations: List<AnnotationData>?, inside: List<TypeNote>, index: Int, strict: Boolean): Type {
         if (type !is FlexType) return type
+        annotations?.let(library::checkQualifiers)
         // In front of an array, an annotation of types is about the elements.
         val isArray = type.classType?.symbol?.id.let { it == "kotlin/Array" || it in primitiveArrays }
         val outside = annotations.orEmpty().filter { !isArray || !library.marksTypes(it.name) }
@@ -388,6 +389,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
 
     /** Refuses what annotations say at places that this compiler does not look at. */
     private fun check(inside: List<TypeNote>) {
+        if (library.strictJsr305) library.checkQualifiers(inside.map { it.note })
         for (n in inside) if (('.' in n.path || n.index < 0 && n.index - Int.MIN_VALUE < 256 && (nullnessOf(n.note) != NullabilityQualifier.NOT_NULL || n.note.name in placed)) && (nullnessOf(n.note) != null || nullness[n.note.name] is MutabilityQualifier)) decline("annotation inside a Java type")
     }
 
@@ -398,7 +400,10 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
 
     /** Whether the [annotations] of a declaration say that its types do not admit null, or what is said [around] it. */
     private inline fun strict(annotations: List<AnnotationData>, around: () -> Boolean): Boolean {
+        library.checkQualifiers(annotations)
         val says = annotations.mapNotNullTo(HashSet()) { library.marksDefaults(it.name) }
+        // What is around an annotation can still say something of its own in the terms of JSR 305.
+        if (library.strictJsr305 && says.isNotEmpty() && around() && true in says) return true
         if (says.size > 1 || false in says) decline("Java code that takes back what it says about null")
         return if (says.isEmpty()) around() else true
     }

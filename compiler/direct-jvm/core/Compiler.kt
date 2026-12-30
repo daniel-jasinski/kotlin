@@ -38,7 +38,7 @@ class DirectCompiler @JvmOverloads constructor(threads: Int = minOf(Runtime.getR
         val trees = crew.map(kotlin.indices.toList(), { texts[it].length }) { parse(kotlin[it].toString(), texts[it]) }
         val declarations = java.map { JavaFile(Files.readString(it).removePrefix("\uFEFF")) }
         fun module(library: Library) = Module(moduleName, library, options, declarations).also { it.add(trees) }
-        val key = listOf(classpath, options.jdk, options.target)
+        val key = listOf(classpath, options.jdk, options.release, options.target, options.progressive, options.strictJsr305)
         var library = libraries.getOrPut(key) { library(classpath, options) }
         var module = module(library)
         // A library that an earlier module used can know such a class from there.
@@ -56,10 +56,10 @@ class DirectCompiler @JvmOverloads constructor(threads: Int = minOf(Runtime.getR
     private fun library(classpath: List<Path>, options: Options): Library {
         val (standard, others) = classpath.partition { it.fileName.toString().startsWith("kotlin-stdlib") }
         if (standard.isEmpty()) decline("no standard library")
-        val platform = Builtins.platform(standard, options.jdk)
+        val platform = Builtins.platform(standard, options.jdk, options.release)
         // Without this class it is older than Kotlin 1.8.20 and lacks functions that the class files call.
         if (platform.classOrNull("kotlin/enums/EnumEntries") == null) decline("old standard library")
-        return Library(ClassPath(others, platform.path), platform, options.target + CLASS_VERSIONS)
+        return Library(ClassPath(others, platform.path), platform, options.target + CLASS_VERSIONS, options.progressive, options.strictJsr305)
     }
 
     private fun parse(path: String, text: String): Ast {

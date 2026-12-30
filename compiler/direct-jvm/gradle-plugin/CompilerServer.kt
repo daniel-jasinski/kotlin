@@ -51,7 +51,7 @@ private class Compilers(private val jar: String) {
 
     fun of(request: Request): (Request) -> String? {
         val library = request.classpath.filter { File(it).name.startsWith("kotlin-stdlib") }.flatMap { listOf(it, File(it).length().toString(), File(it).lastModified().toString()) }
-        val jdk = request.options.filter { it.startsWith("-jdk-home=") }
+        val jdk = request.options.filter { it.startsWith("-jdk-home=") || it.startsWith("-Xjdk-release=") }
         return loaded.getOrPut(library + jdk + request.compiler) {
             val urls = (listOf(jar) + request.compiler).map { File(it).toURI().toURL() }
             val loader = URLClassLoader(urls.toTypedArray(), ClassLoader.getPlatformClassLoader())

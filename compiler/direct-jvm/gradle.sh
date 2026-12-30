@@ -106,6 +106,22 @@ edit 's/append(action(i + 3))/append(action(i + 4))/' $library
 build not target 'Inconsistent JVM[- ][Tt]arget' '^K2 compiled :lib:compileKotlin: different target of the Java code' --
 edit '$d' lib/build.gradle.kts
 
+# The compiler follows common options, and what they ask for sends a module to K2 like any other error.
+echo 'extensions.configure<org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension> {
+    compilerOptions {
+        progressiveMode = true
+        jvmDefault = org.jetbrains.kotlin.gradle.dsl.JvmDefaultMode.NO_COMPATIBILITY
+        freeCompilerArgs.addAll("-Xjdk-release=17", "-Xconsistent-data-class-copy-visibility", "-Xexpect-actual-classes")
+    }
+}' >> lib/build.gradle.kts
+echo '
+interface Bodies { fun body() = 1 }' >> $library
+build options '^Direct JVM compiler: 3 of 3 ' '^4!5!6!$' '^tests pass' --
+test -e lib/build/classes/kotlin/main/sample/Bodies.class -a ! -e 'lib/build/classes/kotlin/main/sample/Bodies$DefaultImpls.class'
+echo 'extensions.configure<org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension> { explicitApi() }' >> lib/build.gradle.kts
+build not explicit '^e: .*Library.kt:[0-9]' '^K2 compiled :lib:compileKotlin: public declaration without a visibility' --
+edit '$d' lib/build.gradle.kts
+
 build disabled '^4!5!6!$' -- -Pdirect.jvm=false
 ! grep -q "Direct JVM" ../disabled.log
 echo "PASS all builds of the sample"
