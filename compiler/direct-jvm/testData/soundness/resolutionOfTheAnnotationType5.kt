@@ -1,0 +1,3 @@
+// K2: resolution of the annotation type is ambiguous between 'P.Deprecated' and the compiler-required annotation 'Deprecated'. Specify a fully ...
+open class P { class Deprecated }
+class C : P() { @Deprecated("x") fun f() = 1 }

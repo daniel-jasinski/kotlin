@@ -155,6 +155,9 @@ compiler/direct-jvm/testData/box/realCode/shapes129.kt
 compiler/direct-jvm/testData/box/realCode/shapes13.kt
 compiler/direct-jvm/testData/box/realCode/shapes130.kt
 compiler/direct-jvm/testData/box/realCode/shapes131.kt
+compiler/direct-jvm/testData/box/realCode/shapes132.kt
+compiler/direct-jvm/testData/box/realCode/shapes133.kt
+compiler/direct-jvm/testData/box/realCode/shapes134.kt
 compiler/direct-jvm/testData/box/realCode/shapes14.kt
 compiler/direct-jvm/testData/box/realCode/shapes17.kt
 compiler/direct-jvm/testData/box/realCode/shapes18.kt

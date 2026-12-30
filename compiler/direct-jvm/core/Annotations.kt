@@ -16,10 +16,10 @@ class AnnotationRules(val targets: Set<String>, val retention: String)
 private val defaultTargets = setOf("CLASS", "PROPERTY", "FIELD", "LOCAL_VARIABLE", "VALUE_PARAMETER", "CONSTRUCTOR", "FUNCTION", "PROPERTY_GETTER", "PROPERTY_SETTER")
 
 /** K2 looks for these before it resolves anything else. */
-private val required = setOf("Target", "SinceKotlin", "WasExperimental", "DeprecatedSinceKotlin", "JvmRecord", "JvmExposeBoxed")
+internal val required = setOf("Target", "SinceKotlin", "WasExperimental", "DeprecatedSinceKotlin", "JvmRecord", "JvmExposeBoxed")
 
 /** Annotations the compiler gives a meaning to, or that say nothing about the output. Their arguments are checked by name. */
-private val known = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated", "JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline")
+internal val known = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated", "JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline")
 
 /** Those of an annotation class that say how to use it. */
 private val meta = setOf("kotlin/annotation/Target", "kotlin/annotation/Retention", "kotlin/annotation/MustBeDocumented", "kotlin/RequiresOptIn", "kotlin/DslMarker")

@@ -24,26 +24,34 @@ object Tables {
         val next = AtomicInteger()
         val totals = ConcurrentHashMap<String, AtomicInteger>()
         val found = ConcurrentHashMap<Int, String>()
-        fun work() {
+        val accepted = ConcurrentHashMap<Int, String>()
+        fun result(i: Int, what: String) { totals.computeIfAbsent("${programs[i].first}: $what") { AtomicInteger() }.incrementAndGet() }
+        fun report(i: Int, error: String) { found[i] = programs[i].let { (table, name, text) -> "$error\t$table $name\t${text.trim().replace("\n", "\\n")}" } }
+        fun crew(work: () -> Unit) = List(args[2].toInt()) { Thread(null, work, "tables", 16L shl 20).also { it.start() } }.forEach { it.join() }
+        crew {
             val direct = DirectCompiler(1)
             while (true) {
                 val i = next.getAndIncrement()
-                if (i >= programs.size) return
-                val (table, name, text) = programs[i]
-                val program = listOf("main.kt" to text)
+                if (i >= programs.size) break
                 val classes = HashMap<String, ByteArray>()
-                fun result(what: String) { totals.computeIfAbsent("$table: $what") { AtomicInteger() }.incrementAndGet() }
-                fun report(error: String) { found[i] = "$error\t$table $name\t${text.trim().replace("\n", "\\n")}" }
-                val declined = ours(direct, classpath, program, classes)
-                if (declined != null) { if (declined.startsWith("CRASH")) { result("crash"); report(declined) } else result("declined"); continue }
-                val error = k2(classpath, program)
-                if (error == ExitCode.INTERNAL_ERROR.toString()) { result("K2 crashed"); continue }
-                if (error != null) { result("WRONGLY ACCEPTED"); report(error); continue }
-                result("accepted by both")
-                broken(classes, library)?.let { result("BROKEN CLASS"); report(it) }
+                val declined = ours(direct, classpath, listOf("main.kt" to programs[i].third), classes)
+                if (declined == null) accepted[i] = broken(classes, library).orEmpty()
+                else if (declined.startsWith("CRASH")) { result(i, "crash"); report(i, declined) } else result(i, "declined")
             }
         }
-        List(args[2].toInt()) { Thread(null, ::work, "tables", 16L shl 20).also { it.start() } }.forEach { it.join() }
+        val batches = accepted.keys.sorted().chunked(BATCH)
+        next.set(0)
+        crew {
+            while (true) {
+                val batch = batches.getOrNull(next.getAndIncrement()) ?: break
+                judge(classpath, batch.map { i -> Accepted("$i", emptyList(), listOf("main.kt" to programs[i].third), accepted.getValue(i).ifEmpty { null }) { it } }) { m, error ->
+                    val i = m.id.toInt()
+                    if (error == ExitCode.INTERNAL_ERROR.toString()) result(i, "K2 crashed")
+                    else if (error != null) { result(i, "WRONGLY ACCEPTED"); report(i, error) }
+                    else { result(i, "accepted by both"); m.broken?.let { result(i, "BROKEN CLASS"); report(i, it) } }
+                }
+            }
+        }
         File(args[1]).writeText(found.toSortedMap().values.joinToString("") { it + "\n" })
         for ((what, n) in totals.toSortedMap()) println("$what=$n")
         Runtime.getRuntime().halt(if (found.isEmpty()) 0 else 1)
@@ -52,6 +60,7 @@ object Tables {
     private val tables: Map<String, () -> Sequence<Pair<String, String>>> = linkedMapOf(
         "modifiers" to ::modifiers, "pairs" to ::pairs, "annotations" to ::annotations, "properties" to ::properties,
         "functions" to ::functions, "classes" to ::classes, "operators" to ::operators, "conversions" to ::conversions,
+        "visibility" to ::visibility,
     )
 
     // ---- declarations ----
@@ -121,6 +130,23 @@ object Tables {
             "class C : % { override fun f() {} }", "class C : % { fun f() {} }", "interface I\nclass C : I, %", "class C : %, P", "class C : % { fun g() = super.f() }", "class C : % { fun g() = super.toString() }",
         )
         for (a in parents) for (b in children) for (call in listOf("P", "P()", "P(1)", "P by TODO()", "P<Int>()", "P<Int>", "P?")) yield("" to a + "\n" + b.fill(call))
+    }
+
+    private fun visibility() = sequence {
+        // Each declaration with what uses it.
+        val declarations = listOf(
+            "fun h() = 1" to listOf("h()", "::h"), "val h = 1" to listOf("h", "::h"), "var h = 1" to listOf("h = 2", "h++", "h += 1"), "val h: Int get() = 1" to listOf("h"), "const val h = 1" to listOf("h"),
+            "val Int.h get() = 1" to listOf("1.h", "with(1) { h }"), "var Int.h: Int\nget() = 1\nset(v) {}" to listOf("1.h = 2"), "fun Int.h() = 1" to listOf("1.h()"), "val h by lazy { 1 }" to listOf("h"), "val h = { 1 }" to listOf("h()"),
+            "class H" to listOf("H()", "H::class", "::H", "val x: H? = null", "g() is H", "listOf<H>()"), "object H { val x = 1 }" to listOf("H", "H.x"), "typealias H = Exception" to listOf("H()"), "enum class H { E }" to listOf("H.E", "H.entries"),
+            "class H { companion object { val x = 1 } }" to listOf("H.x", "H"), "interface H" to listOf("object : H {}"), "inline fun h() = 1" to listOf("h()"), "fun h(x: Int = 1) = x" to listOf("h()"), "infix fun Int.h(x: Int) = x" to listOf("1 h 2"),
+        )
+        val holders = listOf("%\nfun g(): Any = 1\n#", "%\nfun g(): Any = 1\nclass U {\n#\n}") +
+            listOf("class A", "internal class A", "private class A", "object A", "interface A", "open class A").map { "fun g(): Any = 1\n$it {\n%\n#\n}" } +
+            listOf("fun g(): Any = 1\nopen class A {\n%\n}\nclass U : A() {\n#\n}", "fun g(): Any = 1\nclass U {\ncompanion object {\n%\n}\n#\n}", "fun g(): Any = 1\nclass A {\n%\nclass U {\n#\n}\n}", "fun g(): Any = 1\nclass A {\n%\ninner class U {\n#\n}\n}")
+        val forms = listOf("fun u() { * }", "fun u() { run { * } }", "fun u(b: () -> Unit) { object { fun q() { * } } }", "fun u(b: () -> Unit = { * }) { b() }", "fun u() { val z = { * } }", "val u: Int get() { *; return 1 }", "fun <reified T> u() { * }")
+        for (p in holders) for (v in listOf("", "internal ", "private ", "protected ", "@PublishedApi internal ")) for ((d, uses) in declarations) for (use in uses)
+            for (u in listOf("inline ", "internal inline ", "private inline ", "protected inline ", "@PublishedApi internal inline ")) for (f in if (u == "inline ") forms else forms.take(2))
+                yield("" to p.replace("%", v + d).replace("#", u + f.replace("*", use)))
     }
 
     // ---- types ----

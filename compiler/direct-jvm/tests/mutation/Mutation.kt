@@ -35,14 +35,22 @@ fun main(args: Array<String>) {
     val found = ConcurrentHashMap<String, String>()
     fun work() {
         val direct = DirectCompiler()
+        val waiting = ArrayList<Accepted>()
+        fun judge(all: List<Accepted>) = judge(classpath, all) { m, error ->
+            if (error == null) {
+                count("accepted by both")
+                m.broken?.let { count("BROKEN CLASS"); found[m.id] = m.report(it) }
+            } else if (error == ExitCode.INTERNAL_ERROR.toString()) count("K2 crashed")
+            else if (k2(classpath, m.base) != null) count("base rejected by K2")
+            else { count("WRONGLY ACCEPTED"); found[m.id] = m.report(error) }
+        }
         while (true) {
             val i = next.getAndIncrement()
-            if (i >= tests.size) return
+            if (i >= tests.size) { judge(waiting); return }
             val parts = split(File(tests[i])) ?: continue
             val random = Random(seed * 1_000_003 + tests[i].hashCode())
             if (ours(direct, classpath, parts) != null) { count("base declined"); continue }
             val seen = HashSet<String>()
-            var valid: Boolean? = null
             repeat(count) {
                 val at = random.nextInt(parts.size)
                 val (rule, text) = mutate(parts[at].second, random) ?: return@repeat
@@ -52,17 +60,8 @@ fun main(args: Array<String>) {
                 val classes = HashMap<String, ByteArray>()
                 val declined = ours(direct, classpath, mutant, classes)
                 if (declined != null) { count(if (declined.startsWith("CRASH")) "crash" else "declined"); if (declined.startsWith("CRASH")) found["$i.$it"] = report(tests[i], rule, declined, parts[at].second, text); return@repeat }
-                val error = k2(classpath, mutant)
-                if (error == null) {
-                    count("accepted by both")
-                    broken(classes, library)?.let { count("BROKEN CLASS"); found["$i.$it"] = report(tests[i], rule, it, parts[at].second, text) }
-                    return@repeat
-                }
-                if (error == ExitCode.INTERNAL_ERROR.toString()) { count("K2 crashed"); return@repeat }
-                if (valid == null) valid = k2(classpath, parts) == null
-                if (valid == false) { count("base rejected by K2"); return@repeat }
-                count("WRONGLY ACCEPTED")
-                found["$i.$it"] = report(tests[i], rule, error, parts[at].second, text)
+                waiting.add(Accepted("$i.$it", parts, mutant, broken(classes, library)) { error -> report(tests[i], rule, error, parts[at].second, text) })
+                if (waiting.size == BATCH) { judge(waiting); waiting.clear() }
             }
         }
     }
@@ -70,6 +69,32 @@ fun main(args: Array<String>) {
     File(args[4]).writeText(found.toSortedMap().values.sorted().joinToString("") { it + "\n" })
     println(totals.toSortedMap())
     Runtime.getRuntime().halt(0)
+}
+
+internal const val BATCH = 20
+
+/** A changed program that the direct compiler accepts. */
+internal class Accepted(val id: String, val base: List<Pair<String, String>>, val parts: List<Pair<String, String>>, val broken: String?, val report: (String) -> String) {
+    /** The program in a package of its own, or null where that could change what it means. */
+    fun packed(n: Int): Pair<String, String>? {
+        val text = parts.singleOrNull()?.second?.takeIf { "@file" !in it } ?: return null
+        val own = header.find(text) ?: return "p$n.kt" to "package p$n\n$text"
+        return "p$n.kt" to text.replaceRange(own.range, "package p$n.${own.groupValues[1]}")
+    }
+}
+
+private val header = Regex("^package +([\\w.]+)", RegexOption.MULTILINE)
+
+/** Asks K2 about programs. Those that it finds nothing wrong with together are right, so it takes a group apart only for an error. */
+internal fun judge(classpath: List<Path>, all: List<Accepted>, result: (Accepted, String?) -> Unit) {
+    val (packed, alone) = all.withIndex().map { (n, m) -> m to m.packed(n) }.partition { it.second != null }
+    for ((m, _) in alone) result(m, k2(classpath, m.parts))
+    fun check(some: List<Pair<Accepted, Pair<String, String>?>>) {
+        if (some.size < 2) { for ((m, _) in some) result(m, k2(classpath, m.parts)) }
+        else if (k2(classpath, some.map { it.second!! }) == null) for ((m, _) in some) result(m, null)
+        else { check(some.take(some.size / 2)); check(some.drop(some.size / 2)) }
+    }
+    check(packed)
 }
 
 private fun report(test: String, rule: String, error: String, before: String, after: String): String {
@@ -149,7 +174,7 @@ internal fun k2(classpath: List<Path>, parts: List<Pair<String, String>>): Strin
             "-classpath", classpath.joinToString(File.pathSeparator), "-d", folder.resolve("out").toString(), *sources.map { s -> s.toString() }.toTypedArray(),
         )
     }
-    if (code == ExitCode.OK) null else messages.toString().lineSequence().firstOrNull { "error: " in it }?.substringAfter("error: ")?.take(200) ?: code.toString()
+    if (code == ExitCode.OK) null else if ("Couldn't transform method node" in messages.toString()) ExitCode.INTERNAL_ERROR.toString() else messages.toString().lineSequence().firstOrNull { "error: " in it }?.substringAfter("error: ")?.take(200) ?: code.toString()
 }
 
 // ---- changes ----

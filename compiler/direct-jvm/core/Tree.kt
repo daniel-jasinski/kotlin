@@ -305,3 +305,29 @@ internal inline fun Frame.children(visit: (Expr) -> Unit) {
     for (d in defaults.values) visit(d)
     body?.let(visit)
 }
+
+/** How far the code of an inline function can be copied, as a [width] and as the declarations that limit it. */
+class Reach(val width: Int, val effective: Effective) {
+    /** Whether something can be less visible than the function. */
+    val limited: Boolean get() = width > 0 || effective.level > 0
+
+    companion object {
+        /** Code that nothing copies. */
+        val FREE = Reach(0, Effective.CLASS)
+    }
+}
+
+/** What limits the use of a declaration, itself or through the classes around it: a class (0) or a file (1), else the module and the [holders] of protected ones. */
+class Effective(val level: Int, private val internal: Boolean, private val holders: Set<ClassSymbol>) {
+    fun within(o: Effective): Effective = if (level < 2 || o.level < 2) (if (level < o.level) this else o) else Effective(2, internal || o.internal, holders + o.holders)
+
+    /** Whether everything that can use [o] can use this. */
+    fun covers(o: Effective): Boolean = o.level < level || o.level == level && (level < 2 || (!internal || o.internal) && holders.all { h -> o.holders.any { it === h || it.ancestry.containsKey(h) } })
+
+    companion object {
+        val PUBLIC = Effective(2, false, emptySet())
+        val INTERNAL = Effective(2, true, emptySet())
+        val FILE = Effective(1, false, emptySet())
+        val CLASS = Effective(0, false, emptySet())
+    }
+}

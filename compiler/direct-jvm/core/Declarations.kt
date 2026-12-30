@@ -23,7 +23,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
     private val annotations = Annotations(module, ::resolver)
 
     /** The flow at the place a local class is declared, and the names assigned in the code around it. */
-    private class Place(val flow: Flow, val names: Set<String>, val pending: List<(Any) -> Boolean>, val reach: Int)
+    private class Place(val flow: Flow, val names: Set<String>, val pending: List<(Any) -> Boolean>, val reach: Reach)
     private val places = HashMap<SourceClass, Place>()
 
     /** The classes whose constructors and initializers are resolved. */
@@ -101,7 +101,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
         place(frame.owner)?.let {
             r.currentFlow = it.flow
             r.foreign = it.names
-            if (it.reach > 0) r.guarded = it.reach
+            if (it.reach.limited) r.guarded = it.reach
         }
         return r
     }
@@ -484,7 +484,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
         return c
     }
 
-    fun resolveLocal(c: SourceClass, flow: Flow, names: Set<String>, pending: List<(Any) -> Boolean>, reach: Int) {
+    fun resolveLocal(c: SourceClass, flow: Flow, names: Set<String>, pending: List<(Any) -> Boolean>, reach: Reach) {
         places[c] = Place(flow, names, pending, reach)
         checks.header(c)
         val all = c.within

@@ -581,6 +581,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             if (ast.has(ast.child(it, MODIFIER_LIST), ANNOTATION_ENTRY)) decline("type parameter annotation")
             var modifiers = 0
             ast.each(ast.child(it, MODIFIER_LIST)) { m -> if (++modifiers > 1 || ast.kind(m) != (if (ast.kind(n) == CLASS) KW_IN else KW_REIFIED) && (ast.kind(n) != CLASS || ast.kind(m) != KW_OUT)) decline("type parameter modifier") }
+            if (ast.name(it).let { name -> (name in required || name in known) && ast.annotations.any { a -> annotationName(ast, a) == name } }) decline("annotation name taken")
             TypeParam(ast.name(it), variance, ast.modifier(it, KW_REIFIED))
         }
         if (params.mapTo(HashSet()) { it.name }.size != params.size) decline("redeclaration")

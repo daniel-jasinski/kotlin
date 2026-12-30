@@ -1,0 +1,6 @@
+// K2: the signature of 'constructor(): A.H' contains 'protected (in A)' type 'A.H', but is accessed from 'internal' inline declaration.
+fun g(): Any = 1
+class A {
+protected class H
+internal inline fun u() { H() }
+}

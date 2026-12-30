@@ -1028,6 +1028,12 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     /** Whether the type is one that the body of a lambda still has to determine. */
     protected fun building(t: Type): Boolean = infer.zonk(t).let { it is VarType && it.v in builders }
 
+    /** The variables of the builders around the innermost one. */
+    private var outside: Set<InferVar> = emptySet()
+
+    /** Whether values of an inner and an outer builder meet in one call. K2 settles the two in an order of its own. */
+    protected fun mixed(types: List<Type>): Boolean = outside.isNotEmpty() && types.map { variables(infer.zonk(it)) }.let { all -> all.any { t -> t.any { it in outside } } && all.any { t -> t.any { it in builders && it !in outside } } }
+
     /** The variables of finished calls that wait for the end of the lambda around them. */
     private val kept = HashSet<InferVar>()
 
@@ -1064,6 +1070,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val lambdas = ready.map { postponed[it] }
         while (postponed.size > firstLambda) postponed.removeLast()
         val before = HashSet(builders)
+        val around = outside
+        outside = before
         for (p in lambdas) {
             val inputs = functionType(infer.zonk(p.wanted), null)!!.args.dropLast(1)
             if (inputs.any { it.variance != Variance.INV || infer.zonk(it.type) is VarType }) decline("not enough information to infer a type")
@@ -1074,6 +1082,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             builds++
             analyze(p)
         }
+        outside = around
         // The variables that calls in the body left open now belong to this call.
         if (before.isEmpty()) kept.clear()
         builders.clear()
