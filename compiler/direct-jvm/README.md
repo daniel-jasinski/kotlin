@@ -148,6 +148,7 @@ but not its exact bytes. The known differences are:
 * Metadata leaves out the annotations that Java code writes on a type when
   Kotlin code infers that type.
 * Metadata can bound the inferred type of a Java collection another way.
+* Metadata can name the alias of an inferred type where K2 has only the type.
 * The synthetic method for the defaults of a local function can have another
   number in its name.
 * An inline function that makes a class of its own is called when no lambda

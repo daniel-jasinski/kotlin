@@ -369,6 +369,7 @@ class SourceClass(
             val f = synthetic("component${i + 1}", p.type, emptyList(), "data:component$i")
             f.isOperator = true
             f.visibility = propertyList[i].visibility
+            if (f.visibility == Visibility.INTERNAL) f.jvmName = f.name + "\$" + sanitize(module.name)
             f.isOverride = supertypes.any { t -> t.symbol.allFunctions(f.name).any { it.symbol.params.isEmpty() && it.symbol.receiver == null && it.symbol.visibility != Visibility.PRIVATE } }
             if (functionTable["component${i + 1}"]?.any { it.params.isEmpty() } == true) decline("conflicting overloads")
             add(f)

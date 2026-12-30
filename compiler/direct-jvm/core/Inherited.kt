@@ -136,6 +136,14 @@ private fun ClassGen.throws(m: Method): List<String> = when (val s = m.symbol) {
     else -> module.classFile(s.owner!!.jvmName)?.method(m.name, raw(m.desc))?.throws.orEmpty()
 }
 
+/** A method that stands for an inherited body names the same exceptions. */
+private fun ClassGen.declareThrows(copy: CallableSymbol, s: CallableSymbol) {
+    for (m in methods(s)) {
+        val thrown = Traits().also { it.throws = throws(m) }.takeIf { it.throws.isNotEmpty() } ?: continue
+        if (copy is FunctionSymbol) copy.traits = thrown else (copy as PropertySymbol).let { if (m.setter) it.setter else it.getter }?.traits = thrown
+    }
+}
+
 private fun visibility(m: Method): Int = when ((if (m.setter) (m.symbol as PropertySymbol).setterVisibility else m.symbol.visibility)) {
     Visibility.PROTECTED -> Opcodes.ACC_PROTECTED
     else -> PUBLIC
@@ -236,6 +244,7 @@ internal fun ClassGen.defaultMethods(c: SourceClass) {
         }
         val copy = copyInto(c, s, m.owner)
         annotate(copy, s)
+        declareThrows(copy, s)
         adopted[s] = copy
         val from = c.supertypes.first { it.symbol.isInterface && it.symbol.ancestry.containsKey(s.owner!!) }.symbol
         for ((own, target) in methods(copy).zip(methods(s))) {
@@ -309,6 +318,7 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
             if (s.owner === c || !compiledDefault(s) || !compatible && methods(s).none { gen.elsewhere(s, it) }) continue
             val copy = copyInto(c, s, m.owner)
             gen.annotate(copy, s)
+            gen.declareThrows(copy, s)
             for ((own, target) in methods(copy).zip(methods(s))) add(own, target)
         }
     }
@@ -335,7 +345,7 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
         val inner = gen.headerOf(own)
         // A library of an older mode has nothing but such a method itself, so the one here is not old either.
         val header = Header(gen.staticSignature(c, s, own.setter), inner.result, listOf(if (c.isLocal || s.isHidden) null else NOT_NULL) + inner.params, if (there) inner.notes else inner.notes + Note("java/lang/Deprecated", true, emptyList()), deprecated = !there, hidden = s.isHidden,
-            paramNotes = if (inner.paramNotes.isEmpty()) emptyList() else listOf(emptyList<Note>()) + inner.paramNotes)
+            paramNotes = if (inner.paramNotes.isEmpty()) emptyList() else listOf(emptyList<Note>()) + inner.paramNotes, throws = inner.throws?.asList().orEmpty())
         out.method(PUBLIC or STATIC or varargs(s), own.name, full, null, header = header) { g ->
             gen.atClass(g)
             if (there) {
@@ -586,7 +596,7 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
             if (!own && parent != null && parent.ancestry.containsKey(s.owner!!) && shapes.any { it.name == shape.name && it.desc == shape.desc && parent.ancestry.containsKey(it.symbol.owner!!) }) continue
             if (shape.name + shape.desc in blocked || shape.name == name && shape.desc == desc || gen.declares(shape.name, shape.desc)) continue
             if (shape.symbol.modality == Modality.FINAL || closed(shape)) continue
-            lead(PUBLIC or SYNTHETIC or BRIDGE, shape.name, shape.desc, name, desc, null, null, noted, gen.throws(shape).ifEmpty { throws })
+            lead(PUBLIC or SYNTHETIC or BRIDGE, shape.name, shape.desc, name, desc, null, null, noted, if (shape.symbol.origin == Origin.JAVA) throws else gen.throws(shape).ifEmpty { throws })
         }
     }
 
