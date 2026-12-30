@@ -394,16 +394,17 @@ A random change rarely meets a rule that concerns one modifier in one
 place. Run `bash tables.sh` from this directory to compile every
 combination of a few choices instead: each modifier and annotation on
 each declaration in each place, forms of properties, functions and
-classes, operators on operands of all types, and values where another
-type is asked for. K2 judges the programs that the compiler accepts, and
-the JVM verifies their classes.
+classes, operators on operands of all types, values where another type
+is asked for, the ways a block can end, and things of one name in the
+scopes around a place. K2 judges the programs that the compiler accepts,
+and the JVM verifies their classes.
 
 ```bash
 bash tables.sh modifiers classes
 ```
 
 The arguments are the names of tables, which `tests/mutation/Tables.kt`
-lists. Without a name the script takes all of them, about 250,000
+lists. Without a name the script takes all of them, about 420,000
 programs. `WORKERS` sets the number of threads, 4 by default. The run
 fails when it finds a program that K2 rejects, that crashes the compiler
 or that has a class the JVM refuses. A rule of the language that depends

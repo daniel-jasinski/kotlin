@@ -407,6 +407,8 @@ private fun ClassGen.has(c: SourceClass, m: Member<FunctionSymbol>, stub: Functi
 internal fun ClassGen.toArray(c: SourceClass) {
     fun collection(k: ClassSymbol) = k.ancestry.keys.any { it.id == "kotlin/collections/Collection" }
     if (collection(c) && declared(c, "toArray").any { it.visibility != Visibility.PUBLIC }) decline("toArray that is not public")
+    // Only the form of Java overrides that of Java.
+    if (collection(c) && declared(c, "toArray").any { f -> f is FunctionSymbol && f.params.size == 1 && f.desc() == "([$OBJECT)[$OBJECT" && (f.typeParams.size != 1 || listOf(f.params[0].type, f.result).any { t -> t.classType?.args?.singleOrNull().let { it == null || it.variance == Variance.IN || (it.type as? ParamType)?.param !== f.typeParams[0] } }) }) decline("toArray of another form")
     if (!collection(c) || generateSequence(superclass(c)) { superclass(it) }.any(::collection)) return
     val runtime = "kotlin/jvm/internal/CollectionToArray"
     if (!declares("toArray", "([$OBJECT)[$OBJECT")) method(PUBLIC, "toArray", "([$OBJECT)[$OBJECT", null, header = Header("<T:$OBJECT>([TT;)[TT;", null, emptyList())) { g ->

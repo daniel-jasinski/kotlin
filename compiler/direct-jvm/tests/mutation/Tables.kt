@@ -60,7 +60,7 @@ object Tables {
     private val tables: Map<String, () -> Sequence<Pair<String, String>>> = linkedMapOf(
         "modifiers" to ::modifiers, "pairs" to ::pairs, "annotations" to ::annotations, "properties" to ::properties,
         "functions" to ::functions, "classes" to ::classes, "operators" to ::operators, "conversions" to ::conversions,
-        "visibility" to ::visibility, "reads" to ::reads, "receivers" to ::receivers, "unreachable" to ::unreachable,
+        "visibility" to ::visibility, "reads" to ::reads, "receivers" to ::receivers, "unreachable" to ::unreachable, "inference" to ::inference, "builders" to ::builders, "endings" to ::endings, "names" to ::names, "labels" to ::labels,
     )
 
     // ---- declarations ----
@@ -213,6 +213,69 @@ object Tables {
     private class Operand(val type: String?, val literal: String?) {
         fun declare(name: String) = type?.let { "$name: $it" }
         fun use(name: String) = literal ?: name
+    }
+
+    private fun inference() = sequence {
+        // Generic calls whose values can be null or never exist.
+        val helpers = "fun <T> id(x: T): T = x\nfun <T : Any> nn(x: T?): T = x!!\nfun <T : Any> opt(x: T): T? = x\nfun <T> sel(x: T, y: T): T = x\nfun <T> mk(): T = TODO()\nfun <T : Any> mkn(): T? = null\nfun <T> r(f: () -> T): T = f()\nfun <T : Any> rn(f: () -> T?): T? = f()\nfun <T : CharSequence> cs(x: T?): T = x!!\nfun <A, B> ap(x: A, f: (A) -> B): B = f(x)\nfun <T> li(x: T): List<T> = listOf(x)\nfun <T> ot(x: List<T>): T = x[0]\nfun u(x: Any?) {}\n"
+        val values = listOf("null", "1", "\"\"", "a", "b", "n", "nn", "TODO()", "mk()", "mkn()", "Unit", "return", "{ 1 }", "throw Exception()", "a ?: null", "a ?: return", "a?.length", "listOf<Nothing>()", "if (q) null else a", "if (q) 1 else null")
+        val calls = listOf("id(%)", "nn(%)", "opt(%)", "sel(%, null)", "sel(%, 1)", "sel(b, %)", "r { % }", "rn { % }", "cs(%)", "ap(%) { it }", "ap(1) { % }", "ot(li(%))", "% ?: b", "b ?: %", "id(%) ?: b", "nn(id(%))", "id(r { % })", "r { id(%) }", "rn { id(%) }", "r { if (q) % else null }", "rn { if (q) null else % }",
+            "run { % }", "%.let { it }", "%?.let { it }", "a?.let { % }", "id(%)!!", "listOf(%)[0]", "mapOf(1 to %)[1]", "try { % } catch (e: Exception) { null }", "when { q -> %; else -> mk() }", "li(%).firstOrNull()", "sel(id(%), mk())", "r { r { % } }", "%.also { }", "id(%).also { u(it) }")
+        val uses = listOf("%", "val x = %", "val x: String = %", "val x: String? = %", "val x: Any = %", "val x: Int? = %", "val x: Nothing? = %", "u(%)", "return %", "val x = %\nu(x)", "val x = %\nx.hashCode()", "(%).toString()", "val x = %\nx?.length", "val x: Unit = %")
+        for (use in uses) for (call in calls) for (v in values) yield("" to helpers + "fun f(q: Boolean, a: String?, b: String, n: Nothing?, nn: Nothing) {\n" + use.replace("%", call.replace("%", v)) + "\n}")
+    }
+
+    private fun builders() = sequence {
+        // Calls whose types only the body of a lambda tells.
+        val shapes = listOf("class C<T> {", "class C<in T> {", "class C<out T> {", "class C<T : Any> {", "class C<T : CharSequence> {")
+        val calls = listOf("fun <T> mk(f: C<T>.() -> Unit): T = TODO()", "fun <T> mk(f: (C<T>) -> Unit): T = TODO()", "fun <T> mk(f: C<T>.() -> Unit): C<T> = TODO()", "fun <T> mk(f: C<T>.() -> Unit) {}", "fun <T> mk(f: C<T>.(T) -> Unit): T = TODO()", "fun <T> mk(f: C<T>.() -> T): T = TODO()", "fun <T> mk(f: C<in T>.() -> Unit): T = TODO()", "fun <T : CharSequence> mk(f: C<T>.() -> Unit): T = TODO()")
+        val parts = listOf("", "put(\"\")", "put(1)", "put(null)", "put(\"\"); put(1)", "put(get())", "get()", "get().length", "put(\"\"); get().length", "u(this)", "u(self)", "s(self)", "a(self)", "g(self)", "s(self); get().length", "self as C<String>; s(self)", "s(self as C<String>)", "s(self as C<String>); s(self)",
+            "class L { val z: C<String> get() = this@mk }", "object { val z: C<String> = this@mk }", "val z = object { fun f() { s(this@mk) } }", "val l = { put(\"\") }", "val l = { put(\"\") }; l()", "run { put(\"\") }", "if (q) put(\"\")", "if (q) put(\"\") else put(1)", "val z = self; s(z)", "val z = get(); put(z)", "val z: String = get()", "val z: Int = get(); put(\"\")", "val z = get(); z.hashCode()", "put(\"\"); val z = get(); z.length",
+            "x = \"\"", "x = x", "val z = x", "x = \"\"; x.length", "put(mk { put(\"\") })", "mk { put(\"\") }", "put(listOf(\"\"))", "put { 1 }", "put(TODO())", "for (i in 1..2) put(\"\")", "when { q -> put(\"\") }", "ext()", "exts()", "s(self); put(1)", "put(\"\") ; a(self)", "(self as? C<String>)?.put(\"\")", "if (self is C<String>) put(\"\")", "id(self).put(\"\")", "id(self)", "s(id(self))", "with(self) { put(\"\") }", "self.apply { put(\"\") }", "try { put(\"\") } finally {}", "put(\"\") to 1", "::put", "this::get")
+        val uses = listOf("mk { % }", "val r = mk { % }", "val r: String = mk { % }", "val r: Any? = mk { % }", "return mk { % }", "u(mk { % })", "val r = mk<String> { % }", "val r = id(mk { % })", "val r = run { mk { % } }", "val r = if (q) mk { % } else null")
+        for (c in shapes) for (m in calls) {
+            val input = c.startsWith("class C<in")
+            val output = c.startsWith("class C<out")
+            val members = (if (input) "" else "\nfun get(): T = TODO()") + (if (output) "" else "\nfun put(t: T) {}") + (if (input || output) "" else "\nvar x: T = TODO()")
+            val bound = c.substringAfter("T", "").substringBefore(">").let { if (it.isEmpty()) "T" else "T$it" }
+            val helpers = "\n}\nfun u(x: Any?) {}\nfun s(x: C<String>) {}\nfun a(x: C<*>) {}\nfun <$bound> g(x: C<T>): T = TODO()\nfun <T> id(x: T): T = x\nfun <$bound> C<T>.ext() {}\nfun C<String>.exts() {}\n"
+            for (use in uses) for (p in parts) {
+                val named = m.contains("(C<T>)")
+                if (named && Regex("\\bthis\\b").containsMatchIn(p)) continue
+                val body = if (named) "self -> " + Regex("\\b(put|get|ext|exts|x)(?=\\(| \\{|\\.| =|$)").replace(p) { r -> if (p.getOrNull(r.range.first - 1) == '.' || p.getOrNull(r.range.first - 1) == ':') r.value else "self." + r.value } else "val self = this; $p"
+                yield("" to c + members + helpers + m + "\nfun f(q: Boolean) {\n" + use.replace("%", body) + "\n}")
+            }
+        }
+    }
+
+    private fun endings() = sequence {
+        // What a block gives that ends in some way, where something is wanted of it.
+        val helpers = "fun u(x: Any?) {}\nfun i(x: Any?): Int = 1\nfun n(): Nothing = TODO()\nfun <T> r(f: () -> T): T = f()\nfun <T> id(x: T): T = x\nfun g(f: () -> String) {}\nfun h(f: () -> Unit) {}\nfun a(f: () -> Any?) {}\ninline fun <T> k(f: () -> T): T = f()\n"
+        val ends = listOf("u(1)", "u(n())", "i(n())", "n()", "u(return)", "throw Exception()", "while (true) {}", "while (q) {}", "do {} while (true)", "do { n() } while (q)", "for (z in 1..2) {}", "for (z in n() as List<Int>) {}", "val z = 1", "val z: Int = n()", "var z = 1; z = n()", "v = 2", "v = n()", "v += n() as Int", "w[0] = n()", "w[0] = 1", "v++", "w[n()] = 1",
+            "if (q) n()", "if (q) 1", "if (n()) 1 else 2", "if (n()) 1", "if (q) n() else n()", "if (q) u(n()) else n()", "if (q) \"\" else n()", "if (q) n() else u(1)", "if (q) \"\" else u(n())", "if (q) \"\" else while (true) {}", "when { q -> n() }", "when { q -> n(); else -> n() }", "when { q -> \"\"; else -> u(n()) }", "when (n()) { else -> \"\" }",
+            "try { n() } finally {}", "try { \"\" } finally { n() }", "try { u(n()) } finally {}", "try { n() } catch (e: Exception) { \"\" }", "try { \"\" } catch (e: Exception) { u(n()) }", "try { while (true) {} } finally {}", "\"\"", "1", "null", "", "class L", "fun l() {}", "fun l() = 1", "typealias X = Int", "u(1); \"\"", "n() ?: 1", "s ?: n()", "s ?: u(n())", "s?.let { n() }", "s?.let { u(n()) }", "s!!", "s", "return", "run { n() }", "run { u(n()) }", "k { return }", "k { u(return) }", "{ n() }", "fun(): String { n() }", "fun() { n() }", "q && n()", "q || n()", "!n()", "n() == 1", "n() is Int", "n() as String", "\"\${n()}\"", "v = 1; n()", "(n())", "n()::class", "listOf(n())", "s.also { u(it) }", "object { init { n() } }", "x@ while (true) { break@x }", "while (true) { if (q) break }")
+        val uses = listOf("val x: String = r { % }", "val x: String = k { % }", "val x: Unit = r { % }", "val x = r { % }", "val x: Any? = r { % }", "val x = k { % }", "val x: () -> String = { % }", "val x: () -> Unit = { % }", "val x = { % }", "g { % }", "h { % }", "a { % }", "r { % }", "k { % }", "u(r { % })", "u(k { % })", "r<String> { % }", "r<Unit> { % }", "val x: () -> String = fun(): String { % }", "val x = fun() { % }", "g(fun(): String { % })", "val x: String = if (q) { % } else \"\"", "val x = if (q) { % } else \"\"", "val x: String = try { % } finally {}", "val x = when { q -> { % } else -> 1 }", "val x: String = id(r { % })", "val x: String? = r { r { % } }", "if (q) { % }", "val x by lazy { % }", "val x: String = \"\".let { % }", "\"\".apply { % }")
+        for (use in uses) for (end in ends) yield("" to helpers + "fun f(q: Boolean, s: String?, w: Array<Int>) {\nvar v = 1\n" + use.replace("%", end) + "\n}")
+        for (end in ends) for (type in listOf("String", "Unit", "Any?", "Nothing")) yield("" to helpers + "fun f(q: Boolean, s: String?, w: Array<Int>): $type {\nvar v = 1\n$end\n}")
+    }
+
+    private fun labels() = sequence {
+        // Things of one name around each other, and what stands inside that means one of them.
+        val around = listOf("fun String.a() { % }", "class a { fun m() { % } }", "class a { inner class b { fun m() { % } } }", "class a { class b { fun m() { % } } }", "object a { fun m() { % } }", "fun f() { class a { fun m() { % } } }", "fun f() { \"\".a { % } }", "fun f() { \"\".apply a@ { % } }", "fun f() { a@ while (true) { % } }", "fun f() { a@ for (z in 1..2) { % } }", "class a { companion object { fun m() { % } } }", "val String.a: Int get() { %; return 1 }", "fun f() { 1.b { % } }", "fun a() { % }", "interface a { fun m() { % } }", "enum class a { X; fun m() { % } }")
+        val within = listOf("%", "\"\".a { % }", "1.a { % }", "1.b { % }", "class a { fun m() { % } }", "class b { fun a() { % } }", "class b { fun Int.a() { % } }", "fun Int.a() { % }", "fun a() { % }", "a@ while (true) { % }", "a@ do { % } while (true)", "1.apply a@ { % }", "object { fun a() { % } }", "object { fun Int.a() { % } }", "object { val z = run { % } }", "val l = a@ { % }", "val l = fun Int.() { % }", "run { % }", "run a@ { % }", "a@ run { % }")
+        val uses = listOf("this@a.hashCode()", "this@b.hashCode()", "this.hashCode()", "this@a.length", "this@a.inc()", "this@b.inc()", "this@a.m()", "return@a", "return@b", "return", "break@a", "continue@a", "break", "super@a.toString()", "super.toString()", "return@run", "return@m", "return@apply")
+        for (o in around) for (i in within) for (use in uses) yield("" to "inline fun <T> T.a(f: T.() -> Unit) { f() }\nfun <T> T.b(f: T.() -> Unit) { f() }\nopen class P {}\n".replace("inline fun <T> T.a", if (o.startsWith("fun a()")) "inline fun <T : Any> T.a" else "inline fun <T> T.a") + o.replace("%", i.replace("%", use)))
+    }
+
+    private fun names() = sequence {
+        // Things of one name in the scopes around a place, each of a type of its own, and what the name means there.
+        val outer = listOf("", "val b = T0()", "fun b() = T0()", "class b { companion object { val x = T0() }\nval y = T0() }", "object b { val x = T0() }", "val T9.b: T0 get() = T0()", "fun T9.b() = T0()", "enum class b { x }", "typealias b = T0", "var b: () -> T0 = { T0() }")
+        val inner = listOf("", "val b = T1()", "fun b() = T1()", "class b { val y = T1() }", "companion object { val b = T1() }", "companion object { fun b() = T1() }", "object b { val x = T1() }", "inner class b { val y = T1() }", "val T9.b: T1 get() = T1()", "private val b = T1()", "lateinit var b: T1", "val b by lazy { T1() }", "val b: T1 get() = T1()", "companion object b { val x = T1() }", "val b: () -> T1 = { T1() }")
+        val places = listOf("fun m() { % }", "fun m(b: T2) { % }", "fun m(a: Any? = run { % }, b: T2 = T2()) {}", "fun m(b: T2 = T2(), a: Any? = run { % }) {}", "fun m() { val b = T2(); % }", "fun m() { %; val b = T2() }", "fun m() { fun b() = T2(); % }", "fun m() { class b { val y = T2() }; % }", "init { % }", "val z = run { % }", "fun m() { for (b in listOf(T2())) { % } }", "fun m() { T2().let { b -> % } }", "fun m() { T3().run { % } }", "fun m() { object : S() { fun n() { % } } }", "fun m() { object { val b = T2(); fun n() { % } } }",
+            "fun <b> m() { % }", "fun m() { try {} catch (b: Exception) { % } }", "fun T3.m() { % }", "class N { fun m() { % } }", "inner class N { fun m() { % } }", "inner class N : S() { fun m() { % } }", "class N(b: T2) { init { % }\nfun m() {} }", "class N(b: T2) { fun m() { % } }", "class N(val b: T2) { fun m() { % } }", "class N(b: T2) { val q = run { % } }", "class N(b: T2) : P(run { % }) { }", "class N(a: Any? = run { % }, b: T2 = T2())", "class N(a: Any? = run { % }, val b: T2 = T2())", "class N : S() { constructor(b: T2) : super() { % } }", "val q: Any? get() { %; return 1 }", "var q: Any? = 1\nset(b) { % }", "companion object { fun m() { % } }", "fun m() { val b: Any = T2(); if (b is T4) { % } }", "fun m() { T9().run { % } }", "fun m() { run { val b = T2() }; % }", "fun m() { when (val b = T2()) { else -> { % } } }", "fun m() { val (b, c) = Pair(T2(), 1); % }")
+        val uses = listOf("t0(b)", "t1(b)", "t2(b)", "t3(b)", "t0(b())", "t1(b())", "t2(b())", "t0(b.x)", "t1(b.x)", "t0(b().y)", "t1(b().y)", "t2(b().y)", "u(::b)", "t0(b.b)", "val w: b? = null")
+        val helpers = "class T0\nclass T1\nclass T2\nclass T3 { val b = T3() }\ninterface T4\nclass T9\nopen class S { val b = T3() }\nopen class P(x: Any?)\nfun t0(x: T0) {}\nfun t1(x: T1) {}\nfun t2(x: T2) {}\nfun t3(x: T3) {}\nfun u(x: Any?) {}\n"
+        for (o in outer) for (i in inner) for (p in places) for (use in uses) yield("" to helpers + o + "\nclass H {\n" + i + "\n" + p.replace("%", use) + "\n}")
     }
 
     private fun operators() = sequence {

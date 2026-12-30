@@ -485,6 +485,9 @@ class Local(val name: String, var type: Type, val isVar: Boolean) {
     /** Whether the last assignment never came to an end, after which K2 takes the variable for Nothing. */
     var never = false
 
+    /** Whether it stands for a parameter that comes after the default value at hand. */
+    var ahead = false
+
     /** A function parameter of an inline function that the body uses as a value. */
     var escapes = false
     var lateinit = false

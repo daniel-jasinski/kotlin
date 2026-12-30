@@ -534,6 +534,7 @@ class Checks(private val module: Module) {
                 decline("inherited member hidden by another")
             }
             if (s is FunctionSymbol && !sameParams(s, substOf(m.owner), o.symbol as FunctionSymbol, substOf(o.owner))) decline("conflicting inherited members")
+            if (s is FunctionSymbol && s.isSuspend != (o.symbol as FunctionSymbol).isSuspend) decline("conflicting inherited members")
             if (o.symbol.modality != Modality.ABSTRACT) decline("several inherited implementations")
             if (s.modality != Modality.ABSTRACT && s.owner!!.isInterface) decline("several inherited implementations")
             // The member of the interface is then the one that calls see.

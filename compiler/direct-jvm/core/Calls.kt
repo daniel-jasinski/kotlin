@@ -110,8 +110,13 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             val subst = substOf(type)
             for (m in find(type.symbol, name)) {
                 if (m.symbol.hidden) continue
-                if (result.any { it.first === m.symbol }) continue
                 val found = m.symbol to subst(m.owner) as ClassType
+                val same = result.firstOrNull { it.first === m.symbol }
+                if (same != null) {
+                    val (a, b) = listOf(same, found).map { (s, o) -> substOf(o)(if (s is PropertySymbol) s.type else (s as FunctionSymbol).result) }
+                    if (a != b && !infer.check { infer.sub(a, b) } && !infer.check { infer.sub(b, a) }) decline("member of a class with two sets of arguments")
+                    continue
+                }
                 if (unseen) decline("member of an invisible class")
                 result.add(found)
             }
@@ -1032,6 +1037,9 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     /** Whether the type is one that the body of a lambda still has to determine. */
     protected fun building(t: Type): Boolean = infer.zonk(t).let { it is VarType && it.v in builders }
+
+    /** Whether the type has a part that the body of a lambda still has to determine. */
+    protected fun partOpen(t: Type): Boolean = builders.isNotEmpty() && variables(infer.zonk(t)).any { it in builders }
 
     /** The variables of the builders around the innermost one. */
     private var outside: Set<InferVar> = emptySet()

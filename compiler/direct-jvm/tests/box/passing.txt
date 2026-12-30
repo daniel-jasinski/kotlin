@@ -169,6 +169,12 @@ compiler/direct-jvm/testData/box/realCode/shapes144.kt
 compiler/direct-jvm/testData/box/realCode/shapes145.kt
 compiler/direct-jvm/testData/box/realCode/shapes146.kt
 compiler/direct-jvm/testData/box/realCode/shapes147.kt
+compiler/direct-jvm/testData/box/realCode/shapes148.kt
+compiler/direct-jvm/testData/box/realCode/shapes149.kt
+compiler/direct-jvm/testData/box/realCode/shapes150.kt
+compiler/direct-jvm/testData/box/realCode/shapes151.kt
+compiler/direct-jvm/testData/box/realCode/shapes152.kt
+compiler/direct-jvm/testData/box/realCode/shapes153.kt
 compiler/direct-jvm/testData/box/realCode/shapes17.kt
 compiler/direct-jvm/testData/box/realCode/shapes18.kt
 compiler/direct-jvm/testData/box/realCode/shapes19.kt
@@ -4449,6 +4455,8 @@ compiler/testData/codegen/box/localClasses/inExtensionFunction.kt
 compiler/testData/codegen/box/localClasses/inExtensionProperty.kt
 compiler/testData/codegen/box/localClasses/inLocalExtensionFunction.kt
 compiler/testData/codegen/box/localClasses/inLocalExtensionProperty.kt
+compiler/testData/codegen/box/localClasses/innerClassInLocalClass.kt
+compiler/testData/codegen/box/localClasses/innerOfLocalCaptureExtensionReceiver.kt
 compiler/testData/codegen/box/localClasses/kt10835.kt
 compiler/testData/codegen/box/localClasses/kt10835a.kt
 compiler/testData/codegen/box/localClasses/kt2700.kt
@@ -6806,7 +6814,6 @@ compiler/testData/codegen/boxJvm/constructorCall/kt49615a.kt
 compiler/testData/codegen/boxJvm/constructorCall/loopInInlineFun.kt
 compiler/testData/codegen/boxJvm/constructorCall/loopInInlineFunInSuperConstructorCall.kt
 compiler/testData/codegen/boxJvm/constructorCall/nestedConstructorCallWithJumpOutInConstructorArguments.kt
-compiler/testData/codegen/boxJvm/constructorCall/nonLocalReturnInConstructorArguments.kt
 compiler/testData/codegen/boxJvm/constructorCall/possiblyPoppedUnitializedValueInArguments.kt
 compiler/testData/codegen/boxJvm/constructorCall/regularConstructorCallEvaluationOrder.kt
 compiler/testData/codegen/boxJvm/constructorCall/tryCatchInConstructorCallEvaluationOrder.kt

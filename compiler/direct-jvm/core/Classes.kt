@@ -745,6 +745,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
 
     private fun declareField(access: Int, name: String, desc: String, signature: String?, value: Any?): FieldVisitor {
         declared[name + desc] = access
+        if (value is String && value.length > 21845 && value.toByteArray().size > 65535) decline("long string constant")
         return cw.visitField(access, name, desc, signature, value)
     }
 
