@@ -18,6 +18,8 @@ compiler/direct-jvm/testData/box/libraryBridges.kt
 compiler/direct-jvm/testData/box/libraryInlines.kt
 compiler/direct-jvm/testData/box/narrowJavaOverrides.kt
 compiler/direct-jvm/testData/box/nonNullDefaults.kt
+compiler/direct-jvm/testData/box/nullsForCopiedLambdas.kt
+compiler/direct-jvm/testData/box/nullsForDefaultLambdas.kt
 compiler/direct-jvm/testData/box/objectsInCopiedObjects.kt
 compiler/direct-jvm/testData/box/openCalls.kt
 compiler/direct-jvm/testData/box/protectedInline.kt
@@ -146,6 +148,7 @@ compiler/direct-jvm/testData/box/realCode/shapes95.kt
 compiler/direct-jvm/testData/box/realCode/shapes97.kt
 compiler/direct-jvm/testData/box/realCode/shapes99.kt
 compiler/direct-jvm/testData/box/reifiedCasts.kt
+compiler/direct-jvm/testData/box/reifiedValues.kt
 compiler/direct-jvm/testData/box/repeatedAnnotations.kt
 compiler/direct-jvm/testData/box/serializableLambdas.kt
 compiler/direct-jvm/testData/box/suspendInterfaces.kt

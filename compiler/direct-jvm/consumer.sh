@@ -4,5 +4,5 @@
 set -euo pipefail
 source "$(dirname "$0")/harness.sh"
 run_harness DirectBoxRunnerKt consumer-report.tsv "$root/tests/box/consumer.txt" \
-    "compiler/testData/codegen/box compiler/testData/codegen/boxInline" \
+    "compiler/testData/codegen/box compiler/testData/codegen/boxInline compiler/direct-jvm/testData/box" \
     "$@" --consumer --differs "$root/tests/box/differs.txt"

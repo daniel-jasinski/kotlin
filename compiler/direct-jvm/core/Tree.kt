@@ -116,6 +116,9 @@ class LambdaExpr(val frame: Frame, override var type: Type) : Expr() {
 
     /** The name its class has in K2, for one from the source. */
     var name: String? = null
+
+    /** Whether an inline function takes it. K2 copies its code then, and nothing checks what the lambda is given, even where it is an object here. */
+    var copied = false
 }
 
 /**

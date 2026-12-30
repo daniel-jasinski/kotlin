@@ -37,7 +37,8 @@ private fun text(value: Any?): String = when (value) {
 /** Compares the headers of the classes in two directories, except for the numbered classes of lambdas. */
 fun main(args: Array<String>) {
     val (expected, actual) = args.map { root ->
-        File(root).walk().filter { it.extension == "class" && !Regex("\\$\\d").containsMatchIn(it.name) }.associate { it.relativeTo(File(root)).path to headers(it) }
+        File(root).walk().filter { it.extension == "kotlin_module" || it.extension == "class" && !Regex("\\$\\d").containsMatchIn(it.name) }
+            .associate { it.relativeTo(File(root)).path to if (it.extension == "class") headers(it) else listOf("bytes ${it.readBytes().contentToString()}") }
     }
     var differences = 0
     for (name in (expected.keys + actual.keys).sorted()) {
@@ -49,6 +50,6 @@ fun main(args: Array<String>) {
         for (line in missing) println("  K2      $line")
         for (line in added) println("  direct  $line")
     }
-    println("classes=${expected.size} differences=$differences")
+    println("files=${expected.size} differences=$differences")
     exitProcess(if (differences == 0 && expected.isNotEmpty()) 0 else 1)
 }

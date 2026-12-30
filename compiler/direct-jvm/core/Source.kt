@@ -109,6 +109,9 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int) {
     }
 }
 
+/** The name with nothing in it that a file cannot have. Gradle names modules `project:module`. */
+internal fun fileName(name: String): String = buildString { for (c in name) append(if (c in "<>:\"/\\|?*") '_' else c) }
+
 internal fun sanitize(name: String): String = buildString { for (c in name) append(if (Character.isJavaIdentifierPart(c)) c else '_') }.let {
     if (it.isEmpty() || !Character.isJavaIdentifierStart(it[0])) "_$it" else it
 }

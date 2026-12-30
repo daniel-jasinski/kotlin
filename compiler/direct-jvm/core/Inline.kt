@@ -27,7 +27,10 @@ import org.jetbrains.org.objectweb.asm.tree.analysis.BasicValue
 import org.jetbrains.org.objectweb.asm.tree.analysis.Frame as AsmFrame
 
 /** How a call is expanded in place. [code] is the bytecode of a library function, null for one of the module. */
-internal class Plan(val inlined: BooleanArray, val code: InlineCode?)
+internal class Plan(val inlined: BooleanArray, val code: InlineCode?) {
+    /** The classes of omitted lambdas in [code]. K2 copies their code, and nothing checks what they are given then. */
+    var unchecked: Set<String> = emptySet()
+}
 
 /** A function parameter on the simulated stack or in a simulated local. */
 internal class ParamValue(val slot: Int) : BasicValue(AsmType.getObjectType("java/lang/Object")) {
@@ -95,6 +98,15 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
         val inside = start + 1..end - 2
         if (node.tryCatchBlocks.any { list.indexOf(it.start) in inside }) decline("try in a finally block of an inline function")
         return inside
+    }
+
+    /** The class of the lambda or reference that a `$default` method takes for the omitted parameter in [slot], or null if its default is something else. */
+    fun defaultClass(slot: Int): String? {
+        val list = node.instructions
+        val store = list.singleOrNull { it is VarInsnNode && it.opcode == Opcodes.ASTORE && it.`var` == slot } ?: return null
+        val value = generateSequence(store.previous) { it.previous }.first { it.opcode >= 0 && it.opcode != Opcodes.CHECKCAST }
+        val name = (value as? FieldInsnNode)?.owner ?: (value as? MethodInsnNode)?.takeIf { it.name == "<init>" }?.owner
+        return name?.takeIf { it in nameless }
     }
 
     private fun use(owner: String) {
@@ -178,6 +190,7 @@ internal class InlinePlans(private val module: Module) {
     fun plan(e: Call): Plan? {
         val f = e.fn
         if (!f.isInline || f.intrinsic != null) return null
+        for ((i, p) in f.params.withIndex()) copy(p, e.args[i])
         if (f.origin == Origin.SOURCE) return source(e, f)
         if (f.origin != Origin.KOTLIN) return null
         if (f.isTypeOf) return null
@@ -186,7 +199,9 @@ internal class InlinePlans(private val module: Module) {
         val lambdas = BooleanArray(f.params.size) { i -> candidate(f.params[i], e.args[i]) }
         val out = f.params.indices.any { (e.args[it]?.real as? LambdaExpr)?.frame?.returnsOut == true }
         val reified = f.typeParams.any { it.reified }
-        val must = f.inlineOnly || reified || out || handed(e)
+        // The object that the library has for an omitted lambda checks what it is given, but not the copy of its code in K2.
+        val unchecked = f.params.indices.filter { e.args[it] == null && f.params[it].default && inlines(f.params[it]) && refusesNull(f.params[it].type) }
+        val must = f.inlineOnly || reified || out || handed(e) || unchecked.isNotEmpty()
         checkReified(f, e.typeArgs)
         val defaults = f.params.indices.any { e.args[it] == null && f.params[it].vararg == null }
         val desc = f.desc()
@@ -210,7 +225,9 @@ internal class InlinePlans(private val module: Module) {
         }
         // Each copy of the code would need its own copy of the classes, and a call does as well.
         if (!must && lambdas.none { it } && (code!!.nameless.isNotEmpty() || f.isSuspend)) return null
-        return Plan(lambdas, code)
+        return Plan(lambdas, code).also { plan ->
+            plan.unchecked = unchecked.mapTo(HashSet()) { code!!.defaultClass(code.slots[it + shift]) ?: decline("default lambda of an inline library function") }
+        }
     }
 
     private fun defaultCode(f: FunctionSymbol, desc: String): InlineCode? =
@@ -227,8 +244,18 @@ internal class InlinePlans(private val module: Module) {
     /** Whether the call passes on a parameter that is itself expanded. K2 can only replace such a parameter where it is invoked. */
     private fun handed(e: Call): Boolean = e.args.any { a -> (a?.real as? GetLocal)?.local?.inlineable == true }
 
+    private fun inlines(p: Param): Boolean = !p.noinline && !p.type.nullable && p.type.classType?.symbol is FunctionClass
+
+    /** Whether a lambda of this type checks what it is given. One that can suspend never does. */
+    private fun refusesNull(t: Type): Boolean = t.classType!!.symbol.let { it is FunctionClass && !it.suspends } && t.classType!!.args.dropLast(1).any { !admitsNull(it.type) && !isBare(descOf(it.type)) }
+
+    private fun copy(p: Param, arg: Expr?) {
+        val x = arg?.real
+        if (x is LambdaExpr && x.sam == null && inlines(p)) x.copied = true
+    }
+
     private fun candidate(p: Param, arg: Expr?): Boolean {
-        if (p.noinline || p.type.nullable || p.type.classType?.symbol !is FunctionClass) return false
+        if (!inlines(p)) return false
         val x = arg?.real
         return x is LambdaExpr && x.sam == null || x is GetLocal && x.local.inlineable && !x.local.escapes
     }
@@ -281,7 +308,7 @@ internal class InlinePlans(private val module: Module) {
             null -> Unit
         }
         analyzed[frame] = false
-        for (d in frame.defaults.values) visit(d, false)
+        for ((l, d) in frame.defaults) { l.param?.let { copy(it, d) }; visit(d, false) }
         frame.body?.let { visit(it, false) }
         analyzed[frame] = true
     }

@@ -56,6 +56,8 @@ class DirectCompiler @JvmOverloads constructor(threads: Int = minOf(Runtime.getR
         val (standard, others) = classpath.partition { it.fileName.toString().startsWith("kotlin-stdlib") }
         if (standard.isEmpty()) decline("no standard library")
         val platform = Builtins.platform(standard)
+        // Without this class it is older than Kotlin 1.8.20 and lacks functions that the class files call.
+        if (platform.classOrNull("kotlin/enums/EnumEntries") == null) decline("old standard library")
         return Library(ClassPath(others, platform.path), platform)
     }
 

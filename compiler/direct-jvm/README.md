@@ -31,13 +31,14 @@ check" tests the rule for `core`. The older compiler does not follow it.
 `DirectCompiler.compile` takes a classpath, a module name, sources and
 options, and returns the class files. It throws `Decline` with a reason
 when it does not support or cannot prove something. One such place
-declines the whole module. `Options` reads the arguments of the K2 command
-line: `-opt-in`, `-Xlambdas`, `-Xsam-conversions`, `-Xassertions`,
-`-Xfriend-paths` and `-XXLanguage`, the last only for what Kotlin 2.5 has
-by default. It declines every other option. Java files among the
-sources only tell their declarations, as with K2: the caller compiles
-them with `javac`. `DirectCompiler(threads)` takes the
-number of threads, at most 8 by default. The steps are:
+declines the whole module. `Options` reads the arguments of the K2
+command line: `-opt-in`, `-Xlambdas`, `-Xsam-conversions`,
+`-Xassertions`, `-Xfriend-paths` and `-XXLanguage`, the last only for
+what Kotlin 2.5 has by default. It declines every other option, and a
+standard library from before Kotlin 1.8.20. Java files among the sources
+only tell their declarations, as with K2: the caller compiles them with
+`javac`. `DirectCompiler(threads)` takes the number of threads, at most
+8 by default. The steps are:
 
 1. `Syntax.kt` packs the parsed files into arrays, and `Shape.kt` declines
    syntax that the compiler does not know.
@@ -57,7 +58,8 @@ number of threads, at most 8 by default. The steps are:
 6. `Classes.kt`, `Inherited.kt`, `Emit.kt` and `Inline.kt` write the
    classes, and `Metadata.kt` and `Signatures.kt` describe them to Kotlin
    and Java. `Copies.kt` copies the classes in the body of a library's
-   inline function. `Suspend.kt` marks the suspension points of a
+   inline function, and drops the null checks of a lambda that the call
+   leaves out. `Suspend.kt` marks the suspension points of a
    coroutine as K2 does and gives the method to the transformer of K2,
    which makes the state machine. A reference to a suspend function has
    none: it hands its continuation over and returns what it gets.
@@ -131,6 +133,17 @@ but not its exact bytes. The known differences are:
   has to be expanded, so its library decides whether assertions are on.
 * A null that an unchecked cast hides in the type of a primitive can fail
   where K2 passes it on, or be passed on where K2 fails.
+
+A build can use the classes where K2's would go, with these limits:
+
+* The nests need Java 11, and so do class files with them. K2 does not
+  inline from a newer class file, so what uses the module has to target
+  Java 11 or later too.
+* No compiler plugin runs. The caller must not use the compiler for a
+  module that needs one: it would leave the plugin's work out in silence.
+* The `transformJvm` step of atomicfu looks for the exact instructions of
+  K2 and breaks these class files. Without the step the same code runs on
+  the classes of the atomicfu library.
 
 ## Local check
 
@@ -290,19 +303,21 @@ exception in place of the listing.
 Run `bash headers.sh` from this directory to compare what other code can
 see of a class. K2 compiles `testData/headers/library`, then K2 and the
 direct compiler each compile `testData/headers/user` against it. Flags,
-generic signatures, annotations, exceptions and the bytes of the metadata
-have to be equal for all that is not private or synthetic. Running code
-seldom notices such a difference, so a defect of this kind needs a fixture
-here and not a box test.
+generic signatures, annotations, exceptions, the bytes of the metadata
+and the `.kotlin_module` file have to be equal for all that is not
+private or synthetic. The name of the module has a character that no
+file name can have. Running code seldom notices such a difference, so a
+defect of this kind needs a fixture here and not a box test.
 
 ## Upstream consumer check
 
 Run `bash consumer.sh` from this directory to test that K2 can use the
 output as a library. The direct compiler compiles all modules of a test
-but the one with `box()`, and K2 compiles that one against the result. The
-check runs the tests in `codegen/box` and `codegen/boxInline` that have
-two or more modules or files. As in the upstream inline tests, the files
-of a single module are first split into a library and its user.
+but the one with `box()`, and K2 compiles that one against the result.
+The check runs the tests in `codegen/box`, `codegen/boxInline` and
+`testData/box` that have two or more modules or files. As in the
+upstream inline tests, the files of a single module are first split into
+a library and its user.
 
 The states, the options and the list work as for `box.sh`. The list is
 `tests/box/consumer.txt`. A test that fails also when K2 compiles every
@@ -326,10 +341,20 @@ follows these rules of the K2 inliner:
 * Markers stand around each copy of a `finally` block, and no dead code
   separates the block from the range it belongs to.
 * Private members are used through public `access$` methods.
+* A value that meets another, in a variable, a result or a branch, is cast
+  to the type they share even if it is a subtype. The inliner computes the
+  frames anew and takes the common class of two others for `Object`.
+* A lambda does not check its parameters for null if the inline function
+  can copy it, which includes a `crossinline` one. One for a `noinline`
+  parameter does.
 * `f$$forInline` holds the body of a suspend function `f` before it
   became a state machine. The suspend members of a class or lambda have
   such a copy too if the class captures an inline parameter. The copy in
   a class first names the class that keeps its state.
+
+In code that the direct compiler expands itself, a value of a reified type
+stays an object of any class until its user needs more, as in the code of
+K2. An unchecked cast can have put an `Integer` where the call says `Float`.
 
 ## Upstream soundness check
 

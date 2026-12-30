@@ -70,17 +70,23 @@ internal class Copied(val name: String, private val bytes: ByteArray) {
     /**
      * Writes the class to [to] with every class in [names] under its new name.
      * [types] has the signatures for the type parameters around it, and [operation] writes what depends on a reified one of them.
+     * A lambda that is not [checked] takes what it is given.
      */
-    fun write(to: ClassVisitor, target: Int, access: Int, names: Map<String, String>, types: Map<String, String>, operation: (MethodVisitor, Int, String, Int) -> Unit) {
+    fun write(to: ClassVisitor, target: Int, access: Int, checked: Boolean, names: Map<String, String>, types: Map<String, String>, operation: (MethodVisitor, Int, String, Int) -> Unit) {
         val own = object : ClassVisitor(API, to) {
             override fun visit(version: Int, a: Int, name: String, signature: String?, superName: String?, interfaces: Array<out String>?) = super.visit(target, access, name, signature, superName, interfaces)
             override fun visitOuterClass(owner: String, name: String?, descriptor: String?) {}
             override fun visitInnerClass(name: String, outerName: String?, innerName: String?, access: Int) { if (!isHelper(name) && name !in names.values) super.visitInnerClass(name, outerName, innerName, access) }
             override fun visitAnnotation(descriptor: String, visible: Boolean): AnnotationVisitor = Renamed(super.visitAnnotation(descriptor, visible), names)
             override fun visitMethod(access: Int, name: String, descriptor: String, signature: String?, exceptions: Array<out String>?): MethodVisitor? =
-                if (name.endsWith(FOR_INLINE)) null else super.visitMethod(access, name, descriptor, signature, exceptions)?.let { Reified(it, operation) }
+                if (name.endsWith(FOR_INLINE)) null else super.visitMethod(access, name, descriptor, signature, exceptions)?.let { Reified(if (checked) it else Unchecked(it), operation) }
         }
         ClassReader(bytes).accept(ClassRemapper(own, Names(names, types)), ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
+    }
+
+    private class Unchecked(to: MethodVisitor) : MethodVisitor(API, to) {
+        override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, isInterface: Boolean) =
+            if (owner == "kotlin/jvm/internal/Intrinsics" && name == "checkNotNullParameter") super.visitInsn(Opcodes.POP2) else super.visitMethodInsn(opcode, owner, name, descriptor, isInterface)
     }
 
     /** Replaces the marked operations on a type parameter by those on the type that the caller gives. */

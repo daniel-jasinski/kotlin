@@ -51,7 +51,7 @@ internal class ModuleEmitter(val module: Module, val version: Int) {
         val all = gens.values.toList()
         val result = LinkedHashMap<String, ByteArray>()
         for ((gen, bytes) in all zip crew.map(all, { it.declared.size }, ClassGen::finish)) result[gen.name + ".class"] = bytes
-        result["META-INF/${module.name}.kotlin_module"] = moduleFile(module.files.filter { it.isFacade }.map { it.facade })
+        result["META-INF/${fileName(module.name)}.kotlin_module"] = moduleFile(module.files.filter { it.isFacade }.map { it.facade })
         return result
     }
 
@@ -461,8 +461,8 @@ internal class FileEmitter(private val whole: ModuleEmitter, private val file: S
         return gen.name
     }
 
-    /** Copies the classes that the inline function [name] of the library makes, and gives the name of each copy. */
-    fun copies(classes: Set<String>, name: String, beside: ClassGen, from: MethodGen, types: Map<String, Type>, reified: Map<String, Type>): Map<String, String> {
+    /** Copies the classes that the inline function [name] of the library makes, and gives the name of each copy. Those in [unchecked] lose the checks of their parameters. */
+    fun copies(classes: Set<String>, unchecked: Set<String>, name: String, beside: ClassGen, from: MethodGen, types: Map<String, Type>, reified: Map<String, Type>): Map<String, String> {
         val names = LinkedHashMap<String, String>()
         val made = ArrayList<Pair<Copied, ClassGen>>()
         val base = beside.name + "$" + sanitize(from.plainName) + "$\$inlined$" + sanitize(name)
@@ -481,7 +481,7 @@ internal class FileEmitter(private val whole: ModuleEmitter, private val file: S
         for ((copied, gen) in made) {
             if (copied.superName in names) decline("class of an inline function has another as its parent")
             gen.inside(beside, from.name, from.desc)
-            copied.write(gen.cw, version, FINAL or Opcodes.ACC_SUPER or PUBLIC, names, signatures) { to, kind, p, opcode ->
+            copied.write(gen.cw, version, FINAL or Opcodes.ACC_SUPER or PUBLIC, copied.name !in unchecked, names, signatures) { to, kind, p, opcode ->
                 val t = reified[p.removeSuffix("?")]?.takeIf { it !is ParamType } ?: decline("class reification")
                 MethodGen(gen, to, from.env, 0, "()V", from.name).reifiedOperation(kind, if (p.endsWith("?")) t.with(true) else t, opcode)
             }
@@ -1113,6 +1113,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
 
     /** Checks what a functional interface passes to a lambda. */
     private fun checks(g: MethodGen, e: LambdaExpr, first: Int, descs: List<String>) {
+        if (e.copied) return
         var at = first
         for ((i, l) in e.frame.inputs.withIndex()) {
             val name = if (l === e.frame.receiver) "<this>" else if (l.name == "_") "<unused var>" else if (l.name == "\$destruct") "<destruct>" else l.name

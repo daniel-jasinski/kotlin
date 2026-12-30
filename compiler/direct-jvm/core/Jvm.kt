@@ -81,26 +81,26 @@ internal fun classesOf(t: Type): List<ClassSymbol> = when (t) {
     is LitType, is VarType -> emptyList()
 }
 
-/** The JVM type of a value. [reified] supplies the arguments of an inline function being expanded. */
-internal fun descOf(type: Type, reified: Subst = Subst.NONE): String {
-    val t = if (reified === Subst.NONE) settled(type) else reified(settled(type))
+/** The JVM type of a value. */
+internal fun descOf(type: Type): String {
+    val t = settled(type)
     return when (t) {
-        is ClassType -> classDesc(t, reified)
+        is ClassType -> classDesc(t)
         is ParamType -> {
             val bound = t.param.bounds.firstOrNull { it.let { b -> b is ClassType && !b.symbol.isInterface || b is ParamType } } ?: t.param.bounds.firstOrNull() ?: Builtins.anyOrNull
-            val desc = descOf(bound, reified)
+            val desc = descOf(bound)
             if (bound.classType?.symbol?.value == true) decline("type parameter bounded by a value class")
             if (t.nullable) boxed(desc) else desc
         }
-        is FlexType -> boxed(descOf(t.lower, reified))
-        is LitType -> descOf(t.default(), reified)
-        is CapturedType -> descOf(if (t.nullable) t.upper.with(true) else t.upper, reified)
-        is InterType -> descOf(t.parts.firstOrNull { p -> p.classType?.symbol?.isInterface == false } ?: t.parts[0], reified).let { if (t.nullable) boxed(it) else it }
+        is FlexType -> boxed(descOf(t.lower))
+        is LitType -> descOf(t.default())
+        is CapturedType -> descOf(if (t.nullable) t.upper.with(true) else t.upper)
+        is InterType -> descOf(t.parts.firstOrNull { p -> p.classType?.symbol?.isInterface == false } ?: t.parts[0]).let { if (t.nullable) boxed(it) else it }
         is VarType -> decline("type is not inferred")
     }
 }
 
-private fun classDesc(t: ClassType, reified: Subst): String {
+private fun classDesc(t: ClassType): String {
     val id = t.symbol.id
     val primitive = primitives[id]
     if (primitive != null) return if (t.nullable) "L${boxOf(primitive)};" else primitive
@@ -108,7 +108,7 @@ private fun classDesc(t: ClassType, reified: Subst): String {
     if (id == "kotlin/Array") {
         val a = t.args[0]
         if (a.variance == Variance.STAR || a.variance == Variance.IN) return "[$OBJECT"
-        return "[" + referenceDesc(a.type, reified)
+        return "[" + referenceDesc(a.type)
     }
     if (id == "kotlin/Nothing") return VOID
     if (t.symbol.value) {
@@ -135,9 +135,9 @@ internal val CallableSymbol.onValue: Boolean get() = owner?.value == true && !is
 internal fun PropertySymbol.isUnderlying(): Boolean = owner?.value == true && receiver == null && contexts == 0 && name == owner!!.underlyingName
 
 /** The type as a reference, boxed when it is a primitive. */
-internal fun referenceDesc(type: Type, reified: Subst = Subst.NONE): String = boxed(descOf(type, reified))
+internal fun referenceDesc(type: Type): String = boxed(descOf(type))
 
-internal fun slotDesc(type: Type, reified: Subst = Subst.NONE): String = descOf(type, reified).let { if (it == VOID) OBJECT else it }
+internal fun slotDesc(type: Type): String = descOf(type).let { if (it == VOID) OBJECT else it }
 
 internal fun returnDesc(type: Type): String = if (isUnit(settled(type))) NONE else descOf(type)
 internal fun isUnit(t: Type) = t is ClassType && !t.nullable && t.symbol === Builtins.unit.symbol

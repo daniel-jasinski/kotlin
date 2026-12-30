@@ -137,7 +137,7 @@ internal fun ClassGen.suspendLambda(e: LambdaExpr, b: Body, outer: ClassSymbol?,
     cw.visitField(0, "label", "I", null, null).visitEnd()
     // Parameters share the names of the fields that later keep variables.
     val counts = HashMap<AsmType, Int>()
-    val descs = params.map { slotDesc(it.type, from.types) }
+    val descs = params.map { slotDesc(it.type) }
     // One that no code needs is not kept over a suspension.
     val fields = descs.mapIndexed { n, d ->
         if (!params[n].used && (f.awaits || params[n].name.let { it == "_" || it.startsWith("$") })) return@mapIndexed null
@@ -200,7 +200,7 @@ internal fun ClassGen.suspendLambda(e: LambdaExpr, b: Body, outer: ClassSymbol?,
     val creates = params.size < 2
     val create = "(" + OBJECT.repeat(params.size) + CONTINUATION + ")" + CONTINUATION
     if (creates) method(public, "create", create, null) { g -> start(g, params.map { OBJECT }, params.size + 1); g.ret(OBJECT) }
-    val typed = params.map { referenceDesc(it.type, from.types) }
+    val typed = params.map { referenceDesc(it.type) }
     val invoke = "(" + typed.joinToString("") + CONTINUATION + ")" + OBJECT
     method(public, "invoke", invoke, null) { g ->
         if (creates) {

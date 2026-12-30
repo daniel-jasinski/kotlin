@@ -22,6 +22,7 @@ compiler/direct-jvm/testData/box/hidesLibraryClass.kt
 compiler/direct-jvm/testData/box/inferredTypeArguments.kt
 compiler/direct-jvm/testData/box/inlineDefaultLambdas.kt
 compiler/direct-jvm/testData/box/inlineProperties.kt
+compiler/direct-jvm/testData/box/inlinedJoins.kt
 compiler/direct-jvm/testData/box/inlinedReferences.kt
 compiler/direct-jvm/testData/box/javaCollections.kt
 compiler/direct-jvm/testData/box/javaNullChecks.kt
@@ -37,6 +38,8 @@ compiler/direct-jvm/testData/box/moduleOptIn.kt
 compiler/direct-jvm/testData/box/namedVarargs.kt
 compiler/direct-jvm/testData/box/narrowJavaOverrides.kt
 compiler/direct-jvm/testData/box/nonNullDefaults.kt
+compiler/direct-jvm/testData/box/nullsForCopiedLambdas.kt
+compiler/direct-jvm/testData/box/nullsForDefaultLambdas.kt
 compiler/direct-jvm/testData/box/openCalls.kt
 compiler/direct-jvm/testData/box/optInMarkers.kt
 compiler/direct-jvm/testData/box/overloadByLambdaResult.kt
@@ -264,6 +267,7 @@ compiler/direct-jvm/testData/box/realCode/shapes99.kt
 compiler/direct-jvm/testData/box/referencesAsArguments.kt
 compiler/direct-jvm/testData/box/referencesToLocalFunctions.kt
 compiler/direct-jvm/testData/box/reifiedCasts.kt
+compiler/direct-jvm/testData/box/reifiedValues.kt
 compiler/direct-jvm/testData/box/repeatedAnnotations.kt
 compiler/direct-jvm/testData/box/scopeMarkers.kt
 compiler/direct-jvm/testData/box/serializableLambdas.kt
@@ -520,6 +524,7 @@ compiler/testData/codegen/box/boxing/boxing6.kt
 compiler/testData/codegen/box/boxing/boxing7.kt
 compiler/testData/codegen/box/boxing/boxing8.kt
 compiler/testData/codegen/box/boxing/boxing9.kt
+compiler/testData/codegen/box/boxing/kt53100_casts.kt
 compiler/testData/codegen/box/boxing/kt84727.kt
 compiler/testData/codegen/box/boxing/kt84727_inline.kt
 compiler/testData/codegen/box/boxingOptimization/boxedBooleanIdentity.kt
