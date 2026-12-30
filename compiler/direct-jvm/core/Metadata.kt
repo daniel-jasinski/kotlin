@@ -227,7 +227,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
 
     /** A function parameter of an inline function can only be checked for null by compilers that know to skip the check. */
     private fun checksFunctions(f: FunctionSymbol): Boolean =
-        f.isInline && f.visibility != Visibility.PRIVATE && (f.params.any { isFunction(it.type) } || f.receiver?.let { isFunction(it) } == true)
+        f.isInline && !f.isSuspend && f.visibility != Visibility.PRIVATE && (f.params.any { isFunction(it.type) } || f.receiver?.let { isFunction(it) } == true)
 
     private fun isFunction(t: Type) = settled(t).classType?.symbol is FunctionClass
 
@@ -344,15 +344,14 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         val annotated = notes.isNotEmpty() || p.jvmField || held.isNotEmpty()
         val plain = Flags.getAccessorFlags(annotated, shown, modality, false, false, false)
         val isLocal = p.visibility == Visibility.LOCAL
-        val getter = if (localDelegate) plain else accessor(!isLocal && (p.customGetter || p.delegated) && p !in gen.fromDelegates, p.visibility, p.getterNotes, p.isInline)
+        val getter = if (localDelegate) plain else accessor(!isLocal && (p.customGetter || p.delegated), p.visibility, p.getterNotes, p.isInline)
         if (getter != plain) result.getterFlags = getter
         p.contract?.let { result.setGetterContract(local.contract(it, p.contexts, 0)) }
         if (p.isVar) {
-            val body = p.setterFrame?.takeIf { p.setterNode >= 0 }
-            val setter = if (localDelegate) plain else accessor(!isLocal && (body != null || p.delegated || p.setterParamNotes.isNotEmpty()), p.setterVisibility, p.setterNotes, p.setterInline)
+            val setter = if (localDelegate) plain else accessor(!isLocal && (p.customSetter != null || p.delegated || p.setterParamNotes.isNotEmpty()), p.setterVisibility, p.setterNotes, p.setterInline)
             if (setter != plain) result.setterFlags = setter
             if (Flags.IS_NOT_DEFAULT.get(setter)) {
-                val name = body?.params?.lastOrNull()?.name ?: if (p.delegated) "<set-?>" else "value"
+                val name = p.customSetter ?: if (p.delegated) "<set-?>" else "value"
                 result.setSetterValueParameter(local.inner(emptyList()).valueParam(Param(name, p.type).also { it.notes = p.setterParamNotes }))
             }
         }

@@ -120,7 +120,14 @@ but not its exact bytes. The known differences are:
 * With `-Xlambdas=class` the fields of captured values have no generic type.
 * Metadata leaves out the parameter names in the inferred type of a
   callable reference.
+* Metadata can have overloads that a class delegates in another order.
 * A `when` over an enum with an annotated condition has no `WhenMappings` class.
+* Metadata leaves out the annotations that Java code writes on a type when
+  Kotlin code infers that type.
+* An inline function that makes a class of its own is called when no lambda
+  has to be expanded, so its library decides whether assertions are on.
+* A null that an unchecked cast hides in the type of a primitive can fail
+  where K2 passes it on, or be passed on where K2 fails.
 
 ## Local check
 
@@ -275,6 +282,16 @@ before the facade runs is skipped: the test data can be newer than the
 as text, which finished class files do not support, so it prints that
 exception in place of the listing.
 
+## Header check
+
+Run `bash headers.sh` from this directory to compare what other code can
+see of a class. K2 compiles `testData/headers/library`, then K2 and the
+direct compiler each compile `testData/headers/user` against it. Flags,
+generic signatures, annotations, exceptions and the bytes of the metadata
+have to be equal for all that is not private or synthetic. Running code
+seldom notices such a difference, so a defect of this kind needs a fixture
+here and not a box test.
+
 ## Upstream consumer check
 
 Run `bash consumer.sh` from this directory to test that K2 can use the
@@ -288,6 +305,13 @@ The states, the options and the list work as for `box.sh`. The list is
 `tests/box/consumer.txt`. A test that fails also when K2 compiles every
 module counts as `SKIPPED`, because K2 or the framework is then the
 cause.
+
+`bash user.sh` is the same check the other way around: K2 compiles the
+libraries and the direct compiler the module with `box()`. It finds what
+the direct compiler gets wrong about class files that it did not write
+itself, above all when it copies the code of an inline function. It also
+runs the tests in `testData/box`. Its lists are `tests/box/user.txt` and
+`tests/box/user-differs.txt`.
 
 K2 copies the bytecode of an inline function, not a call, so such code
 follows these rules of the K2 inliner:

@@ -136,6 +136,14 @@ internal fun Module.markerLevel(c: ClassSymbol): String? {
     return if (warns) "WARNING" else "ERROR"
 }
 
+/** K2 lets no option opt in to a marker whose use is an error. */
+internal fun Module.checkOptions() {
+    for (name in options.optIn) {
+        val c = classifierByPath(name.replace('.', '/')) as? ClassSymbol ?: continue
+        if (FORBIDDEN in c.optIn && markerLevel(c) != null) decline("option to opt in to a deprecated marker")
+    }
+}
+
 /** Refuses a use at [n] unless the code around it has every marker the use needs. */
 internal fun Module.checkUse(file: SourceFile, n: Int, needs: Needs) {
     if (needs === Needs.none) return

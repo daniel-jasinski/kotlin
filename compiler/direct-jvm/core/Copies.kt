@@ -51,7 +51,11 @@ internal class Copied(val name: String, private val bytes: ByteArray) {
                     use(owner)
                 }
 
-                override fun visitFieldInsn(opcode: Int, owner: String, n: String, d: String) = use(owner)
+                override fun visitFieldInsn(opcode: Int, owner: String, n: String, d: String) {
+                    // They depend on the class of the caller and not on the one of the library.
+                    if (n == ASSERTIONS_DISABLED) decline("assertions in a class of an inline function")
+                    use(owner)
+                }
             }
         }, ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
     }

@@ -98,7 +98,7 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null) {
         entries.flatMap { entry -> entry.resources.filter { it.endsWith(suffix) }.mapNotNull { entry.read(it) } }
 }
 
-class ClassFileMethod(val access: Int, val name: String, val desc: String, val signature: String?) {
+class ClassFileMethod(val access: Int, val name: String, val desc: String, val signature: String?, val throws: List<String> = emptyList()) {
     val annotations = ArrayList<AnnotationData>(0)
     val paramAnnotations = HashMap<Int, ArrayList<AnnotationData>>(0)
     var names: List<String>? = null
@@ -234,7 +234,7 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION), ClassInfo
     }
 
     override fun visitMethod(access: Int, name: String, descriptor: String, signature: String?, exceptions: Array<out String>?): MethodVisitor {
-        val method = ClassFileMethod(access, name, descriptor, signature)
+        val method = ClassFileMethod(access, name, descriptor, signature, exceptions?.asList().orEmpty())
         methods.add(method)
         return object : MethodVisitor(Opcodes.API_VERSION) {
             override fun visitAnnotation(descriptor: String, visible: Boolean): AnnotationVisitor = AnnotationData(descriptor, visible).let { method.annotations.add(it); Values(it) }

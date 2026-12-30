@@ -84,11 +84,15 @@ class ProtoSource(
 
         private fun names(a: ProtoBuf.Annotation) = this@ProtoSource.names.getQualifiedClassName(a.id)
 
-        private fun arg(a: ProtoBuf.Type.Argument): Arg = when (a.projection) {
-            ProtoBuf.Type.Argument.Projection.STAR -> Arg(Variance.STAR, Builtins.anyOrNull)
-            ProtoBuf.Type.Argument.Projection.IN -> Arg(Variance.IN, type(a.type(table)!!))
-            ProtoBuf.Type.Argument.Projection.OUT -> Arg(Variance.OUT, type(a.type(table)!!))
-            else -> Arg(Variance.INV, type(a.type(table)!!))
+        /** The name that a function type gives a parameter. */
+        private fun name(p: ProtoBuf.Type): String? =
+            p.annotationList.firstOrNull { names(it) == "kotlin/ParameterName" }?.let { this@ProtoSource.names.getString(it.getArgument(0).value.stringValue) }
+
+        private fun arg(a: ProtoBuf.Type.Argument): Arg {
+            if (a.projection == ProtoBuf.Type.Argument.Projection.STAR) return Arg(Variance.STAR, Builtins.anyOrNull)
+            val type = a.type(table)!!
+            val variance = when (a.projection) { ProtoBuf.Type.Argument.Projection.IN -> Variance.IN; ProtoBuf.Type.Argument.Projection.OUT -> Variance.OUT; else -> Variance.INV }
+            return Arg(variance, type(type), name(type))
         }
     }
 
@@ -262,6 +266,7 @@ class ProtoSource(
         symbol.delegated = Flags.IS_DELEGATED.get(p.flags)
         symbol.setterVisibility = if (p.hasSetterFlags()) visibility(p.setterFlags) else symbol.visibility
         symbol.customGetter = p.hasGetterFlags() && Flags.IS_NOT_DEFAULT.get(p.getterFlags)
+        if (p.hasSetterFlags() && Flags.IS_NOT_DEFAULT.get(p.setterFlags)) symbol.customSetter = if (p.hasSetterValueParameter()) names.getString(p.setterValueParameter.name) else "value"
         if (p.hasGetterContract()) symbol.contracted = lazy(LazyThreadSafetyMode.PUBLICATION) { ContractLoader(table, symbol.contexts, symbol.contextParams.map { it.type }, symbol.receiver) { scope.type(it) }.load(p.getterContract) }
         symbol.jvmOwner = owner?.jvmName ?: facade
         if (file == null) {

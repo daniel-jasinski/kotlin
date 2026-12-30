@@ -224,7 +224,9 @@ internal class Annotations(private val module: Module, private val resolver: (So
         p.delegateField?.fieldNotes = of("delegate")
         p.getter?.traits?.throws = carried["get"].orEmpty().flatMap { it.throws }
         p.setter?.traits?.throws = carried["set"].orEmpty().flatMap { it.throws }
-        param?.notes = of("param")
+        if (param == null) return
+        param.notes = of("param")
+        if (owner!!.data) owner.allDeclaredFunctions.first { it.intrinsic == "data:copy" }.params[owner.primary!!.params.indexOf(param)].notes = param.notes
     }
 
     private val types = HashMap<Pair<Ast, Int>, TypeAnnotation>()

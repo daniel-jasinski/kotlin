@@ -1,0 +1,24 @@
+# Tests that differ when the direct compiler compiles the code that uses the output of K2. user.sh fails when a
+# test that is not here fails, or one that is passes. None of them shows a program that runs differently unless
+# it looks at class files, sets assertions for each class or breaks the type system with an unchecked cast.
+
+# Classes in the code of an inline function are used where they are and not made again for each call.
+compiler/testData/codegen/boxInline/anonymousObject/kt13133.kt
+compiler/testData/codegen/boxInline/anonymousObject/kt16193.kt
+compiler/testData/codegen/boxInline/anonymousObject/typeInfo.kt
+compiler/testData/codegen/boxInline/enclosingInfo/inlineChain.kt
+compiler/testData/codegen/boxInline/enclosingInfo/kt52417.kt
+compiler/testData/codegen/boxInline/enclosingInfo/objectInInlineFun.kt
+compiler/testData/codegen/boxInline/enclosingInfo/transformedConstructorWithAdditionalObject.kt
+compiler/testData/codegen/boxInline/signature/inProjectionSubstitution.kt
+compiler/testData/codegen/boxInline/signature/outProjectionSubstitution.kt
+compiler/testData/codegen/boxInline/signature/starProjectionSubstitution.kt
+
+# A call of an inline function that makes a class runs the code of the library, whose class then decides about assertions.
+compiler/testData/codegen/boxInline/assert/jvmCrossinlineLambda2.kt
+compiler/testData/codegen/boxInline/assert/jvmCrossinlineLambdaDeclarationSite.kt
+compiler/testData/codegen/boxInline/assert/jvmCrossinlineLambdaDeclarationSiteOnly.kt
+compiler/testData/codegen/boxInline/assert/jvmCrossinlineSAMDeclarationSite.kt
+
+# An unchecked cast hides a null in the type of a primitive.
+compiler/testData/codegen/boxInline/complex/kt44429.kt

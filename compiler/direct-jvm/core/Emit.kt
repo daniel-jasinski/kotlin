@@ -391,7 +391,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val strict = !isBare(phys) && !admitsNull(wanted) && wanted !is FlexType && (declared === t || !admitsNull(declared))
         if (strict && (x is If && x.asked || x is Try && x.asked || x is Block && x.body.lastOrNull()?.real.let { it is If && it.asked || it is Try && it.asked }) && foreign(x)) { inside = t; return gen(e, phys) }
         val checked = strict && kotlin(e.type) is FlexType
-        if (!isPrimitive(phys) && isPrimitive(desc(wanted)) && boxedByJava(e.real)) return gen(e, phys)
+        if (!isPrimitive(phys) && isPrimitive(desc(wanted)) && (boxedByJava(x) || x is Call && settled(x.fn.result) is ParamType)) return gen(e, phys)
         val own = if (isUnit(wanted)) UNIT else desc(wanted)
         if (!isPrimitive(phys) && (isPrimitive(own) || unboxedOf(own) != null || boxless(own).let { isMarked(it) && it != phys })) { gen(e, own); coerce(own, phys) }
         else gen(e, phys)
@@ -659,6 +659,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         if (p.jvmOwner == "kotlin/jvm/JvmClassMappingKt") mappedClass(e)?.let { return it }
         p.javaGetter?.let { return invoke(it, e.dispatch, null, emptyArray(), null, e.viaSuper, emptyList(), null) }
+        checkInlined(p)
         if (p.isEntryList) {
             val (holder, field) = out.entryList(p.owner!!, cls)
             mv.visitFieldInsn(Opcodes.GETSTATIC, holder, field, ENTRY_LIST)
@@ -708,6 +709,9 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         return d.substringAfter(')')
     }
+
+    /** Whether a property has no accessor to call. K2 puts the code of one with a reified type parameter in place. */
+    private fun checkInlined(p: PropertySymbol) { if (p.origin == Origin.KOTLIN && p.typeParams.any { it.reified }) decline("reified property of a library") }
 
     fun lateinitCheck(name: String) {
         val fine = Mark()
@@ -846,6 +850,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             pop(d.substringAfter(')'))
             return
         }
+        checkInlined(p)
         val setter = p.setter
         if (setter == null) {
             val by = caller(p, p.setterVisibility, e.dispatch)
@@ -1597,15 +1602,23 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             mv.visitLdcInsn("null cannot be cast to non-null type ${kotlinText(t)}")
             intrinsics("checkNotNull", "(${OBJECT}Ljava/lang/String;)V")
         }
-        if (mutable != null) {
-            val name = if (mutable == "MutableEntry") "MutableMapEntry" else mutable
-            static("kotlin/jvm/internal/TypeIntrinsics", "as$name", "($OBJECT)$d")
-        } else if (function != null && !function.reflective && !function.suspends) {
-            int(function.arity)
-            static("kotlin/jvm/internal/TypeIntrinsics", "beforeCheckcastToFunctionOfArity", "(${OBJECT}I)$OBJECT")
-            type(Opcodes.CHECKCAST, internalName(d))
-        } else if (d != OBJECT && own != d) type(Opcodes.CHECKCAST, internalName(d))
+        if (mutable != null || function != null || own != d) castObject(t)
         return d
+    }
+
+    /** Casts the object on the stack. Java cannot tell the collections of Kotlin or the arity of a function apart. */
+    private fun castObject(t: Type) {
+        val d = if (isUnit(t)) UNIT else reference(t)
+        val mutable = t.classType?.let { mutable(it.symbol.id) }
+        val function = t.classType?.symbol as? FunctionClass
+        if (mutable != null) static("kotlin/jvm/internal/TypeIntrinsics", "as" + if (mutable == "MutableEntry") "MutableMapEntry" else mutable, "($OBJECT)$d")
+        else {
+            if (function != null && !function.reflective && !function.suspends) {
+                int(function.arity)
+                static("kotlin/jvm/internal/TypeIntrinsics", "beforeCheckcastToFunctionOfArity", "(${OBJECT}I)$OBJECT")
+            }
+            if (d != OBJECT) type(Opcodes.CHECKCAST, internalName(d))
+        }
     }
 
     private fun kotlinText(t: Type): String = when (t) {
@@ -2503,7 +2516,6 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val node = code.node
         val labels = HashMap<LabelNode, Label>()
         fun label(n: LabelNode) = labels.getOrPut(n) { Mark() }
-        for (t in node.tryCatchBlocks) mv.visitTryCatchBlock(label(t.start), label(t.end), label(t.handler), t.type)
         val end = Mark()
         val count = node.instructions.size()
         val last = (count - 1 downTo 0).first { node.instructions[it].opcode >= 0 && code.frames[it] != null }
@@ -2526,6 +2538,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             }
             fun top(down: Int) = frame.getStack(frame.stackSize - 1 - down)
             fun gone(v: Any?) = v is ParamValue && v.slot in lambdas
+            if (kind == 6 && pending != null && insn.opcode == Opcodes.ACONST_NULL) {
+                if (env.vague || hidesElements(pending)) decline("typeOf of an array of a type parameter")
+                TypeOf(this).write(pending)
+                pending = null
+                continue
+            }
+            if (pending != null && insn !is TypeInsnNode && insn !is LdcInsnNode) decline("reified operation $kind")
             when (insn) {
                 is VarInsnNode -> {
                     if (insn.opcode == Opcodes.ALOAD && gone(frame.getLocal(insn.`var`))) continue
@@ -2593,7 +2612,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 }
                 is LdcInsnNode -> {
                     val t = pending
-                    if (t != null && insn.cst is AsmType) {
+                    if (t != null) {
+                        if (kind != 4 || insn.cst !is AsmType) decline("reified operation $kind")
                         pending = null
                         if (t is ParamType) decline("reified type parameter forwarded")
                         mv.visitLdcInsn(AsmType.getType(if (isUnit(t)) UNIT else reference(t)))
@@ -2611,6 +2631,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         if (pending != null) decline("reified marker")
         mv.visitLabel(end)
+        // The JVM takes the first block that fits, and those of the expanded lambdas are inside.
+        for (t in node.tryCatchBlocks) mv.visitTryCatchBlock(label(t.start), label(t.end), label(t.handler), t.type)
     }
 
     private fun stackDesc(t: AsmType): String = if (t.sort == AsmType.OBJECT || t.sort == AsmType.ARRAY) OBJECT else t.descriptor
@@ -2628,7 +2650,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                     mv.visitLdcInsn("null cannot be cast to non-null type ${kotlinText(t)}")
                     intrinsics("checkNotNull", "(${OBJECT}Ljava/lang/String;)V")
                 }
-                type(Opcodes.CHECKCAST, if (isUnit(t)) "kotlin/Unit" else internalName(reference(t)))
+                castObject(t)
             }
             3 -> if (admitsNull(t)) {
                 val some = Mark()

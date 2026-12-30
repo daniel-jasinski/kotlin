@@ -27,6 +27,10 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int) {
     var initFrame: Frame? = null
     val annotations = ast.child(0, FILE_ANNOTATION_LIST)
 
+    /** The annotations that the class for the file has. */
+    var notes: List<Note> = emptyList()
+        private set
+
     init {
         val directive = ast.child(0, PACKAGE_DIRECTIVE)
         pack = path(ast.last(directive)).joinToString("/")
@@ -47,7 +51,10 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int) {
         ast.each(annotations) { n ->
             if (ast.kind(n) != ANNOTATION_ENTRY) decline("file annotation list")
             when (val name = annotationName(ast, n)) {
-                "JvmName" -> custom = stringArgument(ast, n) ?: decline("file annotation argument")
+                "JvmName" -> {
+                    custom = stringArgument(ast, n) ?: decline("file annotation argument")
+                    notes = listOfNotNull(module.note(ast, name, n))
+                }
                 "Suppress", "OptIn" -> Unit
                 else -> decline("file annotation $name")
             }
@@ -265,6 +272,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         }
         for (file in files) file.declareClassifiers()
         java?.check()
+        checkOptions()
         for (file in files) file.declareCallables()
         for (file in files) {
             for (f in file.functions) functions.getOrPut(file.pack + "/" + f.name) { ArrayList(2) }.add(f)
@@ -869,6 +877,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         fun hasBody(a: Int) = a >= 0 && (ast.has(a, BLOCK) || ast.has(a, EQ))
         p.delegated = delegate >= 0
         p.customGetter = hasBody(getter)
+        if (hasBody(setter)) p.customSetter = ast.name(ast.child(ast.child(setter, VALUE_PARAMETER_LIST), VALUE_PARAMETER))
         p.visibility = visibility(ast, n)
         val initialized = ast.has(n, EQ)
         p.modality = modality(ast, n, owner, p.customGetter || hasBody(setter) || p.delegated)

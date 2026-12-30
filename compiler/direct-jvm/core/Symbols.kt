@@ -432,6 +432,9 @@ class PropertySymbol(name: String) : CallableSymbol(name) {
     var hasField = false
     var delegated = false
     var customGetter = false
+
+    /** The name of the parameter of a setter with a body. */
+    var customSetter: String? = null
     var enumEntry: ClassSymbol? = null
 
     /** Whether this is `entries` of an enum class without a method for it. The code that uses the list has to keep it. */

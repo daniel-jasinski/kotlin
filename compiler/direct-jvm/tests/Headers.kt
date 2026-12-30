@@ -1,0 +1,54 @@
+import java.io.File
+import kotlin.system.exitProcess
+import org.jetbrains.org.objectweb.asm.ClassReader
+import org.jetbrains.org.objectweb.asm.Opcodes
+import org.jetbrains.org.objectweb.asm.tree.AnnotationNode
+import org.jetbrains.org.objectweb.asm.tree.ClassNode
+import org.jetbrains.org.objectweb.asm.tree.MethodNode
+
+/** What other code can see of a class: its metadata and all that is not private or made for the class itself. */
+private fun headers(file: File): List<String> {
+    val c = ClassNode()
+    ClassReader(file.readBytes()).accept(c, ClassReader.SKIP_CODE)
+    val lines = ArrayList<String>()
+    lines.add("class ${c.access} ${c.signature} ${c.superName} ${c.interfaces}")
+    val (metadata, notes) = c.visibleAnnotations.orEmpty().partition { it.desc == "Lkotlin/Metadata;" }
+    lines.add("annotations ${text(notes)} ${text(c.invisibleAnnotations)}")
+    for (m in metadata) for ((name, value) in m.values.chunked(2)) lines.add("metadata $name ${text(value).map { if (it < ' ') "\\${it.code}" else "$it" }.joinToString("")}")
+    for (f in c.fields) if (f.access and (Opcodes.ACC_PRIVATE or Opcodes.ACC_SYNTHETIC) == 0)
+        lines.add("field ${f.access} ${f.name} ${f.desc} ${f.signature} ${f.value} ${text(f.visibleAnnotations)} ${text(f.invisibleAnnotations)}")
+    // The order of the methods says nothing. K2 needs accessors, also for private constructors, where this compiler has nests.
+    fun own(m: MethodNode) = m.name == "<clinit>" || m.name.startsWith("access$") || m.name == "<init>" && m.desc == "(Lkotlin/jvm/internal/DefaultConstructorMarker;)V"
+    lines += c.methods.filter { it.access and Opcodes.ACC_PRIVATE == 0 && !own(it) }.map { m ->
+        "method ${m.access} ${m.name} ${m.desc} ${m.signature} ${m.exceptions} ${text(m.annotationDefault)} ${text(m.visibleAnnotations)} ${text(m.invisibleAnnotations)} " +
+            "${text(m.visibleParameterAnnotations?.asList())} ${text(m.invisibleParameterAnnotations?.asList())}"
+    }.sorted()
+    return lines
+}
+
+private fun text(value: Any?): String = when (value) {
+    null -> "[]"
+    is AnnotationNode -> "@${value.desc}${text(value.values)}"
+    is List<*> -> value.joinToString(",", "[", "]", transform = ::text)
+    is Array<*> -> value.joinToString(".", transform = ::text)
+    else -> value.toString()
+}
+
+/** Compares the headers of the classes in two directories, except for the numbered classes of lambdas. */
+fun main(args: Array<String>) {
+    val (expected, actual) = args.map { root ->
+        File(root).walk().filter { it.extension == "class" && !Regex("\\$\\d").containsMatchIn(it.name) }.associate { it.relativeTo(File(root)).path to headers(it) }
+    }
+    var differences = 0
+    for (name in (expected.keys + actual.keys).sorted()) {
+        val missing = expected[name].orEmpty() - actual[name].orEmpty().toSet()
+        val added = actual[name].orEmpty() - expected[name].orEmpty().toSet()
+        if (expected[name] == actual[name]) continue
+        differences++
+        println("DIFFERS $name" + if (missing.isEmpty() && added.isEmpty()) " in the order of its fields" else "")
+        for (line in missing) println("  K2      $line")
+        for (line in added) println("  direct  $line")
+    }
+    println("classes=${expected.size} differences=$differences")
+    exitProcess(if (differences == 0 && expected.isNotEmpty()) 0 else 1)
+}

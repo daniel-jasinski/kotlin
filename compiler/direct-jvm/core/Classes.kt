@@ -228,6 +228,7 @@ internal class FileEmitter(private val whole: ModuleEmitter, private val file: S
 
     private fun facade() {
         val gen = open(file.facade, file, null, PUBLIC or FINAL or Opcodes.ACC_SUPER, "java/lang/Object", emptyList())
+        for (n in file.notes) write(n) { d, visible -> gen.cw.visitAnnotation(d, visible) }
         join(gen, host(file))
         for (f in file.functions) gen.function(f)
         entry(gen)
@@ -962,7 +963,8 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         val self = w.method(emptyList(), listOf(c.self), null)?.let { it.substring(1, it.length - 2) }
         val own = signature ?: raw(desc)
         val at = own.indexOf('(') + 1
-        return Header(if (self == null && signature == null) null else own.substring(0, at) + (self ?: heldDesc(c)) + own.substring(at), result, listOf(null) + params, notes)
+        return Header(if (self == null && signature == null) null else own.substring(0, at) + (self ?: heldDesc(c)) + own.substring(at), result, listOf(null) + params, notes, hidden = hidden,
+            paramNotes = if (paramNotes.isEmpty()) emptyList() else listOf(emptyList<Note>()) + paramNotes, traits = traits)
     }
 
     fun header(f: FunctionSymbol, name: String, desc: String, seen: Boolean = true): Header {
@@ -1600,7 +1602,8 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         val notes = p.file?.let { f -> if (p.node >= 0) module.module.annotations(f.ast, p.node).keys else emptySet() }.orEmpty()
         if ("Volatile" in notes) a = a or Opcodes.ACC_VOLATILE
         if ("Transient" in notes) a = a or Opcodes.ACC_TRANSIENT
-        val hidden = copied && p.owner!!.visibility == Visibility.PRIVATE
+        // Java can see the field although the companion object is private.
+        val hidden = (copied || p.owner.let { it is SourceClass && it.companionObject && it.jvmName != name && a and Opcodes.ACC_PRIVATE == 0 }) && p.owner!!.visibility == Visibility.PRIVATE
         if (hidden || p.deprecated) a = a or Opcodes.ACC_DEPRECATED
         val v = if (p.isConst) p.constant.let { c ->
             when (c) { is Boolean -> if (c) 1 else 0; is Char -> c.code; is Byte -> c.toInt(); is Short -> c.toInt(); else -> c }
@@ -1707,11 +1710,16 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         else if (c.needsThis) declareField(FINAL or SYNTHETIC, "this$0", "L${local!!.parent!!.cls!!.jvmName};", null, null).visitEnd()
         local?.captures?.forEach { l -> declareField(FINAL or SYNTHETIC, local.captureNames.getValue(l), raw(module.travel(l)), null, null).visitEnd() }
         if (c.isObject && !c.companionObject) instanceField("INSTANCE", name)
-        if (companion != null) instanceField(companion.name, companion.jvmName, companion.visibility == Visibility.PRIVATE)
-        for (e in c.entries) declareField(PUBLIC or STATIC or FINAL or Opcodes.ACC_ENUM or if (e.deprecated) Opcodes.ACC_DEPRECATED else 0, e.name, "L$name;", null, null).let { out -> for (n in e.notes) write(n) { d, visible -> out.visitAnnotation(d, visible) }; out.visitEnd() }
         for ((_, field) in c.delegates + companion?.delegates.orEmpty()) if (field.param == null && field.fieldOwner == name) field(field)
-        for (p in c.allDeclaredProperties) property(p)
-        if (companion != null) for (p in companion.allDeclaredProperties) for (f in listOfNotNull(p.takeIf { it.hasField }, p.delegateField)) if (f.fieldOwner == name) field(f)
+        // The fields for the companion object stand where the source has it.
+        val (before, after) = c.allDeclaredProperties.partition { companion == null || it.node < companion.node }
+        for (p in before) property(p)
+        if (companion != null) {
+            instanceField(companion.name, companion.jvmName, companion.visibility == Visibility.PRIVATE)
+            for (p in companion.allDeclaredProperties) for (f in listOfNotNull(p.takeIf { it.hasField }, p.delegateField)) if (f.fieldOwner == name) field(f)
+        }
+        for (p in after) property(p)
+        for (e in c.entries) declareField(PUBLIC or STATIC or FINAL or Opcodes.ACC_ENUM or if (e.deprecated) Opcodes.ACC_DEPRECATED else 0, e.name, "L$name;", null, null).let { out -> for (n in e.notes) write(n) { d, visible -> out.visitAnnotation(d, visible) }; out.visitEnd() }
         for (n in c.notes + c.javaNotes) write(n) { d, visible -> cw.visitAnnotation(d, visible) }
         if (!c.isInterface) for (f in c.constructors) if (c.value) valueConstructor(c, f) else constructor(c, f)
         for (f in c.allDeclaredFunctions) if (f.intrinsic == null) function(f) else if (c.value) valueMember(c, f) else data(c, f)
@@ -1730,7 +1738,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
     }
 
     private fun instanceField(field: String, type: String, hidden: Boolean = false) {
-        val out = declareField(PUBLIC or STATIC or FINAL or if (hidden) SYNTHETIC else 0, field, "L$type;", null, null)
+        val out = declareField(STATIC or FINAL or if (!hidden) PUBLIC else if (isInterface) PUBLIC or SYNTHETIC else Opcodes.ACC_PRIVATE, field, "L$type;", null, null)
         if (!hidden) out.visitAnnotation(NOT_NULL, false).visitEnd()
         out.visitEnd()
     }
@@ -1912,7 +1920,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             }
         }
         if (!overloaded && f.primary && f.params.isNotEmpty() && f.params.all { it.default } && !enum && c.home == null && !c.inner && c.constructors.none { it.params.isEmpty() }) {
-            if (f.visibility != Visibility.PRIVATE) method(access(f.visibility), "<init>", "()V", null) { g ->
+            if (f.visibility != Visibility.PRIVATE) method(access(f.visibility), "<init>", "()V", null, header = Header(null, null, emptyList(), f.notes, traits = f.traits)) { g ->
                 g.load(OBJECT, 0)
                 for (d in wide) g.default(d)
                 for (word in masks.indices) g.int(if (f.params.size - word * 32 >= 32) -1 else (1 shl (f.params.size - word * 32)) - 1)

@@ -35,11 +35,12 @@ import org.opentest4j.TestAbortedException
 
 /** Which modules of a test the direct compiler gets. K2 compiles the others. */
 enum class Share {
-    ALL, LIBRARIES, NONE;
+    ALL, LIBRARIES, USERS, NONE;
 
     fun has(module: TestModule, testServices: TestServices): Boolean = when (this) {
         ALL -> true
         LIBRARIES -> testServices.moduleStructure.modules.any { user -> user.allDependencies.any { it.dependencyModule == module } }
+        USERS -> !LIBRARIES.has(module, testServices)
         NONE -> false
     }
 }
@@ -148,17 +149,18 @@ private fun run(path: String, share: Share, split: Boolean): Result {
  * passing tests and never removes a line. A test in the list of known
  * differences has to fail, and does not count as a failure.
  *
- * With `--consumer` K2 compiles the modules that use others. A test that
- * fails is run once more by K2 alone, and skipped if it fails again: some
- * need libraries of this checkout, and the runner has the released ones.
+ * With `--consumer` K2 compiles the modules that use others, and with `--user`
+ * it compiles the ones they use. A test that fails is run once more by K2
+ * alone, and skipped if it fails again: some need libraries of this checkout,
+ * and the runner has the released ones.
  */
 fun main(args: Array<String>) {
     val arguments = RunnerArguments(args)
     val differs = arguments.differs
     val results = runTests(testFiles(arguments.roots, arguments.only), arguments.workers) { path ->
-        val share = if (arguments.consumer) Share.LIBRARIES else Share.ALL
-        val result = run(path, share, arguments.consumer)
-        if (result.outcome == Outcome.FAIL && run(path, Share.NONE, arguments.consumer).outcome != Outcome.PASS) Result(Outcome.SKIPPED, "fails with K2 alone: ${result.detail}")
+        val split = arguments.share != Share.ALL
+        val result = run(path, arguments.share, split)
+        if (result.outcome == Outcome.FAIL && run(path, Share.NONE, split).outcome != Outcome.PASS) Result(Outcome.SKIPPED, "fails with K2 alone: ${result.detail}")
         else if (result.outcome == Outcome.FAIL && path in differs) Result(Outcome.DIFFERS, result.detail)
         else result
     }

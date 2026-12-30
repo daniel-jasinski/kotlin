@@ -272,11 +272,12 @@ internal fun hides(notes: List<Note>): Boolean = notes.any { n -> n.id == "kotli
 
 /** What a method tells other code beside its descriptor. */
 internal class Header(
-    val signature: String?, val result: String?, val params: List<String?>, val notes: List<Note> = emptyList(), deprecated: Boolean = false, hidden: Boolean = false,
+    val signature: String?, val result: String?, val params: List<String?>, val notes: List<Note> = emptyList(), deprecated: Boolean = false, val hidden: Boolean = false,
     /** The annotations of each parameter, or nothing if there are none. */
-    val paramNotes: List<List<Note>> = emptyList(), private val default: Any? = null, traits: Traits? = null,
+    val paramNotes: List<List<Note>> = emptyList(), private val default: Any? = null, val traits: Traits? = null,
+    throws: List<String> = traits?.throws.orEmpty(),
 ) {
-    val throws: Array<String>? = traits?.throws?.takeIf { it.isNotEmpty() }?.toTypedArray()
+    val throws: Array<String>? = throws.takeIf { it.isNotEmpty() }?.toTypedArray()
     val access = (if (traits?.synchronized == true) Opcodes.ACC_SYNCHRONIZED else 0) or (if (deprecated || notes.any { it.id == "kotlin/Deprecated" }) Opcodes.ACC_DEPRECATED else 0) or if (hidden || hides(notes)) Opcodes.ACC_SYNTHETIC else 0
 
     fun write(mv: org.jetbrains.org.objectweb.asm.MethodVisitor) {
@@ -311,6 +312,8 @@ private fun value(to: org.jetbrains.org.objectweb.asm.AnnotationVisitor, name: S
 }
 
 internal fun fill(out: org.jetbrains.org.objectweb.asm.AnnotationVisitor, n: Note) {
-    for ((name, v) in n.args) value(out, name, v)
+    // Class files have the arguments in the order of the parameters, the metadata has them as written.
+    val order = if (n.args.size < 2) null else n.symbol?.constructors?.singleOrNull()?.params?.map { it.name }
+    for ((name, v) in if (order == null) n.args else n.args.sortedBy { (name) -> order.indexOf(name) }) value(out, name, v)
     out.visitEnd()
 }

@@ -21,6 +21,8 @@ compiler/direct-jvm/testData/box/javaSources.kt
 compiler/direct-jvm/testData/box/joinedStrings.kt
 compiler/direct-jvm/testData/box/lambdaClasses.kt
 compiler/direct-jvm/testData/box/lambdaResults.kt
+compiler/direct-jvm/testData/box/libraryBridges.kt
+compiler/direct-jvm/testData/box/libraryInlines.kt
 compiler/direct-jvm/testData/box/literalsInBranches.kt
 compiler/direct-jvm/testData/box/moduleOptIn.kt
 compiler/direct-jvm/testData/box/namedVarargs.kt

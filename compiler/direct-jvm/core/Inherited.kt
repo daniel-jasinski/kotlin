@@ -45,7 +45,7 @@ private fun copyInto(c: SourceClass, s: CallableSymbol, view: ClassType): Callab
     val subst = if (params.isEmpty()) outer else Subst.of(s.typeParams, params.map { it.type }).then(outer)
     for ((i, p) in s.typeParams.withIndex()) {
         params[i].boundsBy { p.bounds.map { subst(it) } }
-        params[i].bounded = p.bounded || p.bounds.any { it != Builtins.anyOrNull }
+        params[i].bounded = true
     }
     val copy = when (s) {
         is FunctionSymbol -> FunctionSymbol(s.name).also { f ->
@@ -63,7 +63,8 @@ private fun copyInto(c: SourceClass, s: CallableSymbol, view: ClassType): Callab
             p.contextParams = s.contextParams.map { Param(it.name, subst(it.type)) }
             p.isVar = s.isVar
             p.setterVisibility = s.setterVisibility
-            p.customGetter = true
+            p.customGetter = s.customGetter
+            p.customSetter = s.customSetter
             p.getterNotes = s.getterNotes
             p.setterNotes = s.setterNotes
             p.setterParamNotes = s.setterParamNotes
@@ -106,6 +107,13 @@ private fun methods(s: CallableSymbol): List<Method> = when (s) {
 
 private fun ClassGen.headerOf(m: Method): Header =
     if (m.symbol is FunctionSymbol) header(m.symbol, m.name, m.desc) else if (m.setter) setterHeader(m.symbol as PropertySymbol) else getterHeader(m.symbol as PropertySymbol)
+
+/** The exceptions that the declaration of a method names. */
+private fun ClassGen.throws(m: Method): List<String> = when (val s = m.symbol) {
+    is FunctionSymbol if s.origin == Origin.SOURCE -> s.traits?.throws.orEmpty()
+    is PropertySymbol if s.origin == Origin.SOURCE -> (if (m.setter) s.setter else s.getter)?.traits?.throws.orEmpty()
+    else -> module.classFile(s.owner!!.jvmName)?.method(m.name, raw(m.desc))?.throws.orEmpty()
+}
 
 private fun visibility(m: Method): Int = when ((if (m.setter) (m.symbol as PropertySymbol).setterVisibility else m.symbol.visibility)) {
     Visibility.PROTECTED -> Opcodes.ACC_PROTECTED
@@ -263,6 +271,7 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
             val s = m.symbol
             if (s.owner === c || !compiledDefault(s)) continue
             val copy = copyInto(c, s, m.owner)
+            gen.annotate(copy, s)
             for ((own, target) in methods(copy).zip(methods(s))) add(own, target)
         }
     }
@@ -337,6 +346,10 @@ internal fun ClassGen.mutators(c: SourceClass): List<String> {
             continue
         }
         if (f.name == "remove") { copy.params.forEach { it.type = Builtins.anyOrNull }; copy.typedDesc = null }
+        // An element that the function returns is in a box even if it is a primitive value, and Java takes it so too.
+        if (f.name != "removeAt" && isPrimitive(returnDesc(copy.result)) && !isPrimitive(returnDesc(f.result))) copy.result = copy.result.with(true)
+        if (f.origin == Origin.JAVA) copy.params.forEach { if (isPrimitive(descOf(it.type))) it.type = it.type.with(true) }
+        copy.typedDesc = null
         val hashed = copy.binaryName()
         if (f.name == "remove") { copy.mangled = null; copy.explicitName = true }
         if (f.name == "removeAt") { copy.mangled = null; copy.jvmName = "remove"; copy.explicitName = true }
@@ -483,7 +496,9 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
         if (own || s.modality == Modality.FINAL) blocked.add(m.name + m.desc)
         var name = m.name
         var desc = m.desc
-        val noted = if (own) gen.headerOf(m).notes else emptyList()
+        val header = if (own) gen.headerOf(m) else null
+        val noted = header?.notes.orEmpty()
+        val throws = header?.throws?.asList().orEmpty()
         if (special != null) {
             val mine = if (own) m else methods(copyInto(c, s, view)).first { it.setter == m.setter }
             val java = special.method
@@ -506,11 +521,11 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
                     desc = mine.desc
                 }
                 val flags = if (c.isInterface) PUBLIC or BRIDGE else if (c.value && s is PropertySymbol) PUBLIC or SYNTHETIC or BRIDGE else PUBLIC or FINAL or BRIDGE
-                if (special.key in twice && java.desc != desired && java.name + java.desc !in blocked && java.name + java.desc !in finals && !gen.declares(java.name, java.desc)) lead(flags or SYNTHETIC, java.name, java.desc, name, desc, special, null, noted)
+                if (special.key in twice && java.desc != desired && java.name + java.desc !in blocked && java.name + java.desc !in finals && !gen.declares(java.name, java.desc)) lead(flags or SYNTHETIC, java.name, java.desc, name, desc, special, null, noted, throws)
                 if (!gen.declares(java.name, desired)) {
                     val back = mine.desc.substringAfter(')')
                     val signature = if (special.key in generic && flags and SYNTHETIC == 0) SignatureWriter().method(s.typeParams, (mine.symbol as? FunctionSymbol)?.params.orEmpty().mapIndexed { i, p -> if (i < special.checked) Builtins.anyOrNull else p.type }, result(mine.symbol), !isPrimitive(desired.substringAfter(')')) && !isMarked(back)) else null
-                    lead(flags, java.name, desired, name, desc, special, signature, noted)
+                    lead(flags, java.name, desired, name, desc, special, signature, noted, throws)
                 }
                 blocked.add(name + desc)
             }
@@ -521,9 +536,9 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
         for (shape in shapes) {
             if (!own && parent != null && parent.ancestry.containsKey(s.owner!!) && shapes.any { it.name == shape.name && it.desc == shape.desc && parent.ancestry.containsKey(it.symbol.owner!!) }) continue
             if (shape.name + shape.desc in blocked || shape.name == name && shape.desc == desc || gen.declares(shape.name, shape.desc)) continue
-            if (shape.symbol.modality == Modality.FINAL || bridged(shape)) continue
+            if (shape.symbol.modality == Modality.FINAL || closed(shape)) continue
             val access = if (visibility(m) == Opcodes.ACC_PROTECTED) Opcodes.ACC_PROTECTED else PUBLIC
-            lead(access or SYNTHETIC or BRIDGE, shape.name, shape.desc, name, desc, null, null, noted)
+            lead(access or SYNTHETIC or BRIDGE, shape.name, shape.desc, name, desc, null, null, noted, gen.throws(shape).ifEmpty { throws })
         }
     }
 
@@ -597,20 +612,17 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
         return if (s.owner!!.isInterface && s.modality != Modality.ABSTRACT) m.name to m.desc else null
     }
 
-    /** Whether a library superclass already has the bridge, which it can declare final. */
-    private fun bridged(shape: Method): Boolean {
-        var k = parent
-        while (k != null) {
-            val method = if (k.origin == Origin.SOURCE) null else gen.module.classFile(k.jvmName)?.method(shape.name, raw(shape.desc))
-            if (method != null) return method.access and (BRIDGE or FINAL) != 0
-            k = superclass(k)
-        }
-        return false
+    /**
+     * Whether a library superclass has a final method in place of the bridge. Any other method there does not replace
+     * the bridge, not even one with the flag of a bridge: K2 also sets it on a method that calls the body in an interface.
+     */
+    private fun closed(shape: Method): Boolean = generateSequence(parent) { superclass(it) }.any { k ->
+        k.origin != Origin.SOURCE && gen.module.classFile(k.jvmName)?.method(shape.name, raw(shape.desc))?.let { it.access and (FINAL or Opcodes.ACC_PRIVATE) == FINAL } == true
     }
 
     /** Writes a method that calls the method [name] of this class. */
-    private fun lead(access: Int, from: String, shape: String, name: String, desc: String, special: Special?, signature: String?, notes: List<Note>) {
-        gen.method(access, from, shape, null, header = Header(signature, null, emptyList(), notes)) { g ->
+    private fun lead(access: Int, from: String, shape: String, name: String, desc: String, special: Special?, signature: String?, notes: List<Note>, throws: List<String>) {
+        gen.method(access, from, shape, null, header = Header(signature, null, emptyList(), notes, throws = throws)) { g ->
             gen.atClass(g)
             val have = paramDescs(shape)
             val want = paramDescs(desc)
