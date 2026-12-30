@@ -2597,17 +2597,17 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     /** Builds the tree of a chosen call, then completes it unless the call around it will. */
-    private fun finish(a: Applied, args: List<CallArg>, expected: Type?, dependent: Boolean, vars: Int, lambdas: Int, types: List<Type>?): Expr {
-        val fn = a.candidate.fn
-        if (a.candidate.viaSuper && fn.modality == Modality.ABSTRACT && !hasJavaBody((a.candidate.dispatch!!.type as ClassType).symbol, fn)) decline("abstract super member")
-        if (expected != null && expected === casting && !learnsFromCast(fn)) return finish(a, args, null, dependent, vars, lambdas, types)
+    // The JVM leaves very long methods to its interpreter, so what only checks a call is not part of [finish].
+
+    /** Checks that the call may use the function and its receivers. */
+    private fun allowed(fn: FunctionSymbol, a: Applied, args: List<CallArg>, types: List<Type>?) {
         checkUse(fn)
         if (fn.origin == Origin.JAVA && (fn.typeParams.isNotEmpty() || fn.params.any { it.type.classType?.args.orEmpty().isNotEmpty() }) && a.candidate.dispatch?.let { isRaw(infer.zonk(it.type)) } == true) decline("generic method of a raw type")
         existing(a.candidate.dispatch)
         existing(a.candidate.receiver)
-        if (listOf(a.candidate.dispatch, a.candidate.receiver).any { e -> e?.real.let { it is GetProp && it.unset } }) decline("property must be initialized")
+        if (unset(a.candidate.dispatch) || unset(a.candidate.receiver)) decline("property must be initialized")
         reached(fn, a.candidate.dispatch, a.candidate.receiver)
-        if (limits().limited) { 
+        if (limits().limited) {
             copied(fn)
             fn.params.forEach { copied(it.type) }
             if (fn.visibility != Visibility.LOCAL && generateSequence(fn.owner) { it.outer }.none { it is SourceClass && it.home != null }) (listOfNotNull(fn.receiver, fn.result) + fn.typeParams.flatMap { it.bounds }).forEach { copied(it) }
@@ -2622,12 +2622,18 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (args.any { it.name != null } && a.candidate.dispatch != null) renamed(fn, a, args)
         if (types != null && a.candidate.invoke && a.candidate.dispatch.let { it is GetProp && it.prop.typeParams.isNotEmpty() }) decline("type arguments behind a generic property")
         if (fn.origin == Origin.JAVA) javaCall(fn, a)
-        if (mixed(args.filter { it.expr !is Deferred }.map { it.expr.type })) decline("two builders in one call")
+        if (nesting && mixed(args.filter { it.expr !is Deferred }.map { it.expr.type })) decline("two builders in one call")
         if (fn.typeParams.isNotEmpty() && fn.receiver !is ParamType && a.candidate.receiver?.let { infer.zonk(it.type) }.let { it != null && !it.nullable && it.isClass("kotlin/Nothing") }) decline("generic call on Nothing")
         // K2 finds Nothing for `out E` from a type parameter that is still open and has a bound that names it.
         for ((i, slot) in a.slots.withIndex()) if (slot >= 0 && fn.params[slot].type.classType?.args.orEmpty().any { it.variance == Variance.OUT && it.type is ParamType } &&
             variables(infer.zonk(args[i].expr.type)).any { v -> v.param.bounds.any { b -> mentions(b, v.param) } }) decline("projection of an open type")
         if (fn.intrinsic == "sam") single(fn.result.classType!!.symbol)?.let { checkUse(it.symbol) }
+    }
+
+    private fun unset(e: Expr?): Boolean = e?.real.let { it is GetProp && it.unset }
+
+    /** Checks the arguments and the type arguments of the call. */
+    private fun given(fn: FunctionSymbol, a: Applied, args: List<CallArg>, types: List<Type>?) {
         if (types != null && fn.origin != Origin.JAVA) for ((i, arg) in args.withIndex()) {
             val t = fn.params[a.slots[i]].type.classType ?: continue
             val lambda = arg.expr as? Deferred ?: continue
@@ -2654,6 +2660,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (types == null || INFERRED in types) { fn.result; if (fn.typeParams.any { it.named }) decline("not enough information to infer a type") }
         reified(fn, a)
         fn.owner?.let { if (fn.isConstructor && it.modality != Modality.FINAL && it.modality != Modality.OPEN && !a.candidate.viaSuper) decline("instance of an abstract class") }
+    }
+
+    private fun finish(a: Applied, args: List<CallArg>, expected: Type?, dependent: Boolean, vars: Int, lambdas: Int, types: List<Type>?): Expr {
+        val fn = a.candidate.fn
+        if (a.candidate.viaSuper && fn.modality == Modality.ABSTRACT && !hasJavaBody((a.candidate.dispatch!!.type as ClassType).symbol, fn)) decline("abstract super member")
+        if (expected != null && expected === casting && !learnsFromCast(fn)) return finish(a, args, null, dependent, vars, lambdas, types)
+        allowed(fn, a, args, types)
+        given(fn, a, args, types)
         open.addAll(a.vars)
         val extra = if (a.candidate.invoke && a.candidate.receiver != null && fn.receiver == null) 1 else 0
         val values = arrayOfNulls<Expr>(fn.params.size)

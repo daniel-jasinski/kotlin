@@ -219,8 +219,8 @@ changes the numbers a lot, so compare two versions side by side.
 
 The goal is 100,000 lines per second. On the development machine, which
 had other work to do, 8 threads compiled `core`, 21,000 lines in 41 files,
-at a median of 85,000 and at best at 100,000. One thread reached 35,000
-and 41,000 before the compiler was parallel. K2 reached 2,800 for an
+at medians of 82,000 to 100,000 and at best at 117,000. One thread reached
+27,000 to 36,000 and at best 39,000. K2 reached 2,800 for an
 earlier `core` of 17,700 lines. The largest file limits the gain, as one
 thread resolves it.
 

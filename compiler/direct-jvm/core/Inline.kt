@@ -285,12 +285,12 @@ internal class InlinePlans(private val module: Module) {
         val e = expr.real
         when (e) {
             is GetLocal -> if (e.local.inlineable) decline("inline parameter used as a value")
-            is LambdaExpr -> e.frame.children { visit(it, true) }
-            is DeclareFunction -> e.fn.frame?.children { visit(it, true) }
+            is LambdaExpr -> below(e.frame, true)
+            is DeclareFunction -> e.fn.frame?.let { below(it, true) }
             is DeclareClass -> classBodies(e.symbol)
             is New -> {
                 (e.ctor.owner as? SourceClass)?.let { if (it.anonymous) classBodies(it) }
-                e.children { visit(it, nested) }
+                below(e, nested)
             }
             is Call -> {
                 val plan = plan(e)
@@ -304,15 +304,19 @@ internal class InlinePlans(private val module: Module) {
                         if (!e.fn.isInline || p.noinline || p.type.classType?.symbol !is FunctionClass) decline("inline parameter used as a value")
                         use(x.local, nested)
                         if (plan?.inlined?.get(i) != true) x.local.escapes = true
-                    } else if (x is LambdaExpr && plan?.inlined?.get(i) == true) x.frame.children { visit(it, nested) }
+                    } else if (x is LambdaExpr && plan?.inlined?.get(i) == true) below(x.frame, nested)
                     else visit(x, nested)
                 }
             }
-            is GetProp -> { if (e.prop.origin == Origin.SOURCE && e.prop.isInline) e.prop.getterFrame?.let(::analyze); e.children { visit(it, nested) } }
-            is SetProp -> { if (e.prop.origin == Origin.SOURCE && e.prop.setterInline) e.prop.setterFrame?.let(::analyze); e.children { visit(it, nested) } }
-            else -> e.children { visit(it, nested) }
+            is GetProp -> { if (e.prop.origin == Origin.SOURCE && e.prop.isInline) e.prop.getterFrame?.let(::analyze); below(e, nested) }
+            is SetProp -> { if (e.prop.origin == Origin.SOURCE && e.prop.setterInline) e.prop.setterFrame?.let(::analyze); below(e, nested) }
+            else -> below(e, nested)
         }
     }
+
+    private fun below(e: Expr, nested: Boolean) = e.children { visit(it, nested) }
+
+    private fun below(f: Frame, nested: Boolean) = f.children { visit(it, nested) }
 
     private fun classBodies(c: SourceClass) {
         for (f in c.allDeclaredFunctions) f.frame?.children { visit(it, true) }

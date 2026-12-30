@@ -1044,8 +1044,10 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     /** The variables of the builders around the innermost one. */
     private var outside: Set<InferVar> = emptySet()
 
+    protected val nesting: Boolean get() = outside.isNotEmpty()
+
     /** Whether values of an inner and an outer builder meet in one call. K2 settles the two in an order of its own. */
-    protected fun mixed(types: List<Type>): Boolean = outside.isNotEmpty() && types.map { variables(infer.zonk(it)) }.let { all -> all.any { t -> t.any { it in outside } } && all.any { t -> t.any { it in builders && it !in outside } } }
+    protected fun mixed(types: List<Type>): Boolean = nesting && types.map { variables(infer.zonk(it)) }.let { all -> all.any { t -> t.any { it in outside } } && all.any { t -> t.any { it in builders && it !in outside } } }
 
     /** The variables of finished calls that wait for the end of the lambda around them. */
     private val kept = HashSet<InferVar>()
