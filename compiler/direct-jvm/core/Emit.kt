@@ -66,7 +66,8 @@ private class Held(val desc: String, val slot: Int = -1)
 
 private class LoopLabels(val next: Label, val end: Label, val held: Int, val saved: Int, val tries: Int)
 
-private class TryScope(val finally: Expr?, val env: Env) {
+/** A `try` around the code being written. A jump out of it runs [finally], or [copied] where the `try` is in an inline function of a library. */
+private class TryScope(val finally: Expr?, val env: Env, val copied: (() -> Unit)? = null) {
     val gaps = ArrayList<Pair<Mark, Mark>>()
     var open: Mark? = null
 }
@@ -391,22 +392,40 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val strict = !isBare(phys) && !admitsNull(wanted) && wanted !is FlexType && (declared === t || !admitsNull(declared))
         if (strict && (x is If && x.asked || x is Try && x.asked || x is Block && x.body.lastOrNull()?.real.let { it is If && it.asked || it is Try && it.asked }) && foreign(x)) { inside = t; return gen(e, phys) }
         val checked = strict && kotlin(e.type) is FlexType
+        // The value of Java is checked in its box.
+        if (isPrimitive(phys) && wanted !is FlexType && !admitsNull(wanted) && kotlin(e.type) is FlexType) codeOf(x)?.let { text ->
+            gen(e, boxed(phys))
+            checkResult(text)
+            return coerce(boxed(phys), phys)
+        }
         if (!isPrimitive(phys) && isPrimitive(desc(wanted)) && (boxedByJava(x) || x is Call && settled(x.fn.result) is ParamType)) return gen(e, phys)
         val own = if (isUnit(wanted)) UNIT else desc(wanted)
         if (!isPrimitive(phys) && (isPrimitive(own) || unboxedOf(own) != null || boxless(own).let { isMarked(it) && it != phys })) { gen(e, own); coerce(own, phys) }
         else gen(e, phys)
         if (checked) {
             op(Opcodes.DUP)
-            val text = when (x) {
-                is Call -> x.fn.name + "(...)"
-                is GetProp -> x.prop.javaGetter?.let { it.name + "(...)" } ?: if (x.prop.getter != null && !(x.prop.hasField && x.prop.closed && !x.prop.customGetter && x.prop.fieldOwner == cls.name)) "<get-${x.prop.name}>(...)" else x.prop.name
-                else -> null
-            }
-            if (text == null) intrinsics("checkNotNull", "($OBJECT)V") else {
-                mv.visitLdcInsn(if (text.length > 50) text.take(23) + "..." + text.takeLast(24) else text)
-                intrinsics("checkNotNullExpressionValue", "(${OBJECT}Ljava/lang/String;)V")
-            }
+            val text = codeOf(x)
+            if (text == null) intrinsics("checkNotNull", "($OBJECT)V") else refuseNull(text)
         }
+    }
+
+    /** What the message about a null from Java calls the code that gave it. */
+    private fun codeOf(x: Expr): String? = when (x) {
+        is Call -> x.fn.name + "(...)"
+        is GetProp -> x.prop.javaGetter?.let { it.name + "(...)" } ?: if (x.prop.getter != null && !(x.prop.hasField && x.prop.closed && !x.prop.customGetter && x.prop.fieldOwner == cls.name)) "<get-${x.prop.name}>(...)" else x.prop.name
+        else -> null
+    }
+
+    /** Throws if the value on top is null, with the code [text] that gave it in the message. */
+    private fun refuseNull(text: String) {
+        mv.visitLdcInsn(if (text.length > 50) text.take(23) + "..." + text.takeLast(24) else text)
+        intrinsics("checkNotNullExpressionValue", "(${OBJECT}Ljava/lang/String;)V")
+    }
+
+    /** Checks the result of a method on top of the stack, which stays there. */
+    fun checkResult(text: String) {
+        op(Opcodes.DUP)
+        refuseNull(text)
     }
 
     /** The type that the branches of the next expression have to have, see [If.asked]. */
@@ -1525,13 +1544,6 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun mutable(id: String): String? = if (id.startsWith("kotlin/collections/Mutable")) id.substringAfterLast('/').removePrefix("MutableMap.") else null
 
     /** Replaces the reference on the stack by whether it is an instance of the type. Null is handled before. */
-    /** The class that `is` compares with, for a type that needs no more than this. */
-    fun testedClass(t: Type): String? {
-        val c = t as? ClassType ?: return null
-        val special = c.nullable || c.symbol is FunctionClass || mutable(c.symbol.id) != null || c.symbol === Builtins.nothing.symbol
-        return if (special) null else internalName(reference(c))
-    }
-
     private fun instanceOf(t: Type) {
         if (t is ParamType && t.param.reified) { marker(3, t); return type(Opcodes.INSTANCEOF, internalName(reference(t))) }
         val c = t.classType
@@ -1567,9 +1579,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val t = kotlin(e.target)
         val d = if (isUnit(t)) UNIT else reference(t)
         if (t is ParamType && t.param.reified) {
-            if (e.safe) decline("safe cast to a reified type")
             gen(e.value, OBJECT)
-            marker(1, t)
+            marker(if (e.safe) 2 else 1, t)
             type(Opcodes.CHECKCAST, internalName(d))
             return d
         }
@@ -1587,14 +1598,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         // The value of a generic call can be anything until the test.
         if (boxed(own) == d && !(e.safe && own == d)) gen(e.value, d) else gen(e.value, OBJECT)
         if (e.safe) {
-            val fine = Mark()
-            op(Opcodes.DUP)
-            instanceOf(t.with(false))
-            mv.visitJumpInsn(Opcodes.IFNE, fine)
-            op(Opcodes.POP)
-            op(Opcodes.ACONST_NULL)
-            mv.visitLabel(fine)
-            if (d != OBJECT) type(Opcodes.CHECKCAST, internalName(d))
+            safely(t)
             return d
         }
         if (!admitsNull(t) && (admitsNull(settled(e.value.type)) || e.value.real.let { it is Call || it is GetProp } && !isBare(own))) {
@@ -1604,6 +1608,19 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         if (mutable != null || function != null || own != d) castObject(t)
         return d
+    }
+
+    /** Replaces the object on the stack by null if it is not a [t]. */
+    private fun safely(t: Type) {
+        val d = if (isUnit(t)) UNIT else reference(t)
+        val fine = Mark()
+        op(Opcodes.DUP)
+        instanceOf(t.with(false))
+        mv.visitJumpInsn(Opcodes.IFNE, fine)
+        op(Opcodes.POP)
+        op(Opcodes.ACONST_NULL)
+        mv.visitLabel(fine)
+        if (d != OBJECT) type(Opcodes.CHECKCAST, internalName(d))
     }
 
     /** Casts the object on the stack. Java cannot tell the collections of Kotlin or the arity of a function apart. */
@@ -1991,9 +2008,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             if (t.finally != null) {
                 val here = env
                 env = t.env
-                finally(t.finally)
+                finally { gen(t.finally, NONE) }
                 env = here
             }
+            t.copied?.let { finally(it) }
         }
         exit()
         val end = Mark()
@@ -2009,10 +2027,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
      * Writes a `finally` block. In an inline function K2 has to find each copy,
      * because a lambda that returns from its caller runs the block too.
      */
-    private fun finally(e: Expr) = scoped {
+    private fun finally(code: () -> Unit) = scoped {
         finallyDepth++
         finallyMarker("finallyStart", finallyDepth)
-        gen(e, NONE)
+        code()
         finallyMarker("finallyEnd", finallyDepth)
         finallyDepth--
     }
@@ -2088,7 +2106,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val bodyGaps = scope.gaps.size
         tries.removeLast()
         fun finish() {
-            e.finally?.let { finally(it) }
+            e.finally?.let { finally { gen(it, NONE) } }
             mv.visitJumpInsn(Opcodes.GOTO, done)
         }
         finish()
@@ -2129,7 +2147,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 mv.visitLabel(stored)
                 mv.visitTryCatchBlock(handler, stored, handler, null)
             }
-            finally(e.finally)
+            finally { gen(e.finally, NONE) }
             load(OBJECT, ex)
             op(Opcodes.ATHROW)
         }
@@ -2167,7 +2185,6 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     }
 
     private fun suspendLambda(e: LambdaExpr): String {
-        if (e.sam != null) decline("suspend functional interface")
         val body = out.closures.of(e)
         val outer = if (body.usesThis) body.cls ?: env.self!!.cls else null
         val name = out.suspendLambda(cls, this, e, body, outer)
@@ -2181,7 +2198,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     }
 
     private fun lambda(e: LambdaExpr): String {
-        if (e.frame.suspends) return suspendLambda(e)
+        val suspends = e.frame.suspends
+        if (suspends && e.sam == null) return suspendLambda(e)
         val target = e.sam ?: kotlin(e.type).classType!!
         val (owner, method, symbol) = shape(target)
         val erased = symbol.desc()
@@ -2190,13 +2208,14 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val result = settled(f.result!!)
         val body = out.closures.of(e)
         // A result the interface wants as an object comes back boxed by the runtime, but not Unit.
-        val back = if (erased.endsWith(")V")) NONE else if (isUnit(result)) UNIT else desc(result).let { if (isMarked(it) && !isMarked(erased.substringAfter(')'))) boxed(it) else it }
+        val back = if (suspends) OBJECT else if (erased.endsWith(")V")) NONE else if (isUnit(result)) UNIT else desc(result).let { if (isMarked(it) && !isMarked(erased.substringAfter(')'))) boxed(it) else it }
         val erasedParams = paramDescs(erased)
         // The interface passes an object where its own type is a type parameter. A value class arrives in its box.
         val own = params.indices.map { i -> descOf(params[i].type, env.types).let { if (isMarked(it) && !isMarked(erasedParams[i])) boxed(it) else it } }
         val heavy = e.sam == null && out.module.options.lambdaClasses
-        if (travels || heavy || e.sam != null && out.module.options.samClasses) {
-            val spec = "(${own.joinToString("")})" + if (isUnit(result)) NONE else if (e.sam == null) boxed(back) else back
+        if (suspends && (travels || symbol.unboxedResult() != null)) decline("suspend functional interface")
+        if (suspends || travels || heavy || e.sam != null && out.module.options.samClasses) {
+            val spec = "(${own.joinToString("")}" + (if (suspends) CONTINUATION else "") + ")" + if (suspends) back else if (isUnit(result)) NONE else if (e.sam == null) boxed(back) else back
             val outer = if (body.usesThis) body.cls ?: env.self!!.cls else null
             val fields = body.captures.map { travel(it) }
             val signature = if (e.sam == null) SignatureWriter().functionClass(if (heavy) LAMBDA else "java/lang/Object", (settled(e.type) as ClassType).let { t -> if (isUnit(f.given)) ClassType(t.symbol, t.args.dropLast(1) + Arg(Variance.INV, Builtins.unit), t.nullable) else t }) else null
@@ -2506,138 +2525,168 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             val given = params.indices.associate { params[it].name to kotlin(typeArgs[it]) }
             out.copies(code.nameless, node.name.removeSuffix(FOR_INLINE).removeSuffix("\$default"), cls, this, given, reified)
         }
-        if (code.catches) isolated(result) { copy(code, base, lambdas, handed, reified, copies, result, suspends) } else copy(code, base, lambdas, handed, reified, copies, result, suspends)
+        val copy = Copy(code, base, lambdas, handed, reified, copies, result, suspends)
+        if (code.catches) isolated(result) { copy.write() } else copy.write()
         lastLine = -1
         return result
     }
 
-    /** The parameters in [handed] are parameters of the inline function around this one. It has checked them, and K2 allows them no other use than a call. */
-    private fun copy(code: InlineCode, base: Int, lambdas: Map<Int, InlineLambda>, handed: Set<Int>, reified: Map<String, Type>, copies: Map<String, String>, result: String, suspends: Boolean) {
-        val node = code.node
-        val labels = HashMap<LabelNode, Label>()
-        fun label(n: LabelNode) = labels.getOrPut(n) { Mark() }
-        val end = Mark()
-        val count = node.instructions.size()
-        val last = (count - 1 downTo 0).first { node.instructions[it].opcode >= 0 && code.frames[it] != null }
-        val outer = held.size
-        // The last parameter of a suspend function. Its code runs in the coroutine at hand.
-        val own = if (suspends) code.slots.last() else -1
-        var pending: Type? = null
-        var kind = -1
-        var skip = 0
-        for (i in 0 until count) {
-            val insn = node.instructions[i]
-            if (insn is LabelNode) { mv.visitLabel(label(insn)); continue }
-            val frame = code.frames[i]
-            if (insn.opcode < 0 || frame == null) continue
-            if (skip > 0) { skip--; continue }
-            if (inline && isFinallyMarker(insn.next)) {
-                finallyMarker((insn.next as MethodInsnNode).name, finallyDepth + (insn.constant as? Int ?: decline("finally marker")))
-                skip = 1
-                continue
-            }
-            fun top(down: Int) = frame.getStack(frame.stackSize - 1 - down)
-            fun gone(v: Any?) = v is ParamValue && v.slot in lambdas
-            if (kind == 6 && pending != null && insn.opcode == Opcodes.ACONST_NULL) {
-                if (env.vague || hidesElements(pending)) decline("typeOf of an array of a type parameter")
-                TypeOf(this).write(pending)
-                pending = null
-                continue
-            }
-            if (pending != null && insn !is TypeInsnNode && insn !is LdcInsnNode) decline("reified operation $kind")
-            when (insn) {
-                is VarInsnNode -> {
-                    if (insn.opcode == Opcodes.ALOAD && gone(frame.getLocal(insn.`var`))) continue
-                    if (insn.opcode == Opcodes.ALOAD && insn.`var` in handed && (insn.next?.next as? MethodInsnNode)?.name == "checkNotNullParameter") { skip = 2; continue }
-                    if (insn.opcode == Opcodes.ASTORE && gone(top(0))) continue
-                    if (insn.`var` == own) { if (insn.opcode != Opcodes.ALOAD) decline("continuation of an inline function"); load(OBJECT, continuation); continue }
-                    mv.visitVarInsn(insn.opcode, base + insn.`var`)
-                }
-                is IincInsnNode -> mv.visitIincInsn(base + insn.`var`, insn.incr)
-                is InsnNode -> when (insn.opcode) {
-                    in Opcodes.IRETURN..Opcodes.RETURN -> {
-                        for (k in 0 until frame.stackSize - (if (result == NONE) 0 else 1)) if (!gone(frame.getStack(k))) decline("inline body returns with a loaded stack")
-                        if (i != last) mv.visitJumpInsn(Opcodes.GOTO, end)
-                    }
-                    Opcodes.POP -> if (!gone(top(0))) op(Opcodes.POP)
-                    else -> op(insn.opcode)
-                }
-                is MethodInsnNode -> {
-                    if (isInlineMarker(insn)) {
-                        if (suspends) when (insn.name) {
-                            "mark" -> when (node.instructions[i - 1].constant) {
-                                0, 1, 11, 12 -> { mv.visitMethodInsn(insn.opcode, insn.owner, insn.name, insn.desc, insn.itf); continue }
-                                3 -> { op(Opcodes.POP); load(OBJECT, continuation); skip = 1; continue }
-                                else -> decline("mark in an inline suspend function")
-                            }
-                            // What waits on the stack would have to survive the suspension.
-                            "beforeInlineCall" -> for (k in 0 until frame.stackSize) if (!gone(frame.getStack(k))) decline("loaded stack in an inline suspend function")
-                        }
-                        val args = AsmType.getArgumentTypes(insn.desc)
-                        for (k in args.indices) op(Opcodes.POP)
+    /**
+     * Puts the [code] of an inline function of a library in place. The
+     * parameters in [handed] are parameters of the inline function around this
+     * one. It has checked them, and K2 allows them no other use than a call.
+     */
+    private inner class Copy(
+        private val code: InlineCode, private val base: Int, private val lambdas: Map<Int, InlineLambda>, private val handed: Set<Int>,
+        private val reified: Map<String, Type>, copies: Map<String, String>, private val result: String, private val suspends: Boolean,
+    ) {
+        private val renames = Copied.Names(copies)
+        private val node = code.node
+        private val count = node.instructions.size()
+        private val last = (count - 1 downTo 0).first { node.instructions[it].opcode >= 0 && code.frames[it] != null }
+        private val end = Mark()
+
+        /** The last parameter of a suspend function. Its code runs in the coroutine at hand. */
+        private val own = if (suspends) code.slots.last() else -1
+
+        /** What a lambda has to do to leave each `try` of the function. */
+        private val scopes = node.tryCatchBlocks.map { t -> TryScope(null, env, if (t.type != null) null else ({ val inner = code.finally(t); part(inner.first, inner.last + 1, HashMap()) })) }
+
+        fun write() {
+            val labels = HashMap<LabelNode, Mark>()
+            part(0, count, labels)
+            mv.visitLabel(end)
+            // The JVM takes the first block that fits, and those of the expanded lambdas are inside.
+            for ((t, scope) in node.tryCatchBlocks.zip(scopes)) for ((a, b) in ranges(labels.getValue(t.start), labels.getValue(t.end), scope.gaps)) mv.visitTryCatchBlock(a, b, labels.getValue(t.handler), t.type)
+        }
+
+        /** Runs [expand] inside the `try` blocks around the instruction [at], from the outermost to the innermost. */
+        private inline fun within(at: Int, expand: () -> Unit) {
+            val around = node.tryCatchBlocks.indices.reversed().map { it to node.tryCatchBlocks[it] }
+                .filter { (k, t) -> at >= node.instructions.indexOf(t.start) && at < node.instructions.indexOf(t.end) && scopes[k] !in tries }.map { scopes[it.first] }
+            tries.addAll(around)
+            expand()
+            for (scope in around) tries.removeLast()
+        }
+
+        private fun part(from: Int, until: Int, labels: HashMap<LabelNode, Mark>) {
+            fun label(n: LabelNode) = labels.getOrPut(n) { Mark() }
+            val outer = held.size
+            var pending: Type? = null
+            var kind = -1
+            var skip = 0
+            for (i in from until until) {
+                    val insn = node.instructions[i]
+                    if (insn is LabelNode) { mv.visitLabel(label(insn)); continue }
+                    val frame = code.frames[i]
+                    if (insn.opcode < 0 || frame == null) continue
+                    if (skip > 0) { skip--; continue }
+                    if (inline && isFinallyMarker(insn.next)) {
+                        finallyMarker((insn.next as MethodInsnNode).name, finallyDepth + (insn.constant as? Int ?: decline("finally marker")))
+                        skip = 1
                         continue
                     }
-                    if (insn.owner == "kotlin/jvm/internal/Intrinsics") {
-                        if (insn.name == "reifiedOperationMarker") {
-                            val name = node.instructions[i - 1].constant as? String ?: decline("reified marker")
-                            kind = node.instructions[i - 2].constant as? Int ?: decline("reified marker")
-                            val t = reified[name.removeSuffix("?")] ?: decline("reified marker")
-                            pending = if (name.endsWith("?")) t.with(true) else t
-                            op(Opcodes.POP2)
-                            continue
-                        }
-                        if (insn.name == "needClassReification") continue
-                        if (insn.name == "checkNotNullParameter" && gone(top(1))) { op(Opcodes.POP); continue }
-                    }
-                    if (insn.name == "invoke" && insn.owner.startsWith("kotlin/jvm/functions/Function")) {
-                        val arity = AsmType.getArgumentCount(insn.desc)
-                        val callee = top(arity)
-                        if (gone(callee)) {
-                            for (k in 0 until frame.stackSize - arity - 1) if (!gone(frame.getStack(k))) held.add(Held(stackDesc(frame.getStack(k).type)))
-                            val lambda = lambdas.getValue((callee as ParamValue).slot)
-                            if (lambda.lambda.frame.suspends) { op(Opcodes.POP); invokeExpanded(lambda, arity - 1) } else invokeExpanded(lambda, arity)
-                            while (held.size > outer) held.removeLast()
-                            continue
-                        }
-                    }
-                    mv.visitMethodInsn(insn.opcode, copies[insn.owner] ?: insn.owner, insn.name, insn.desc, insn.itf)
-                }
-                is TypeInsnNode -> {
-                    if (insn.opcode == Opcodes.CHECKCAST && gone(top(0))) continue
-                    val t = pending
-                    if (t != null && insn.opcode != Opcodes.NEW) {
+                    fun top(down: Int) = frame.getStack(frame.stackSize - 1 - down)
+                    fun gone(v: Any?) = v is ParamValue && v.slot in lambdas
+                    if (kind == 6 && pending != null && insn.opcode == Opcodes.ACONST_NULL) {
+                        if (env.vague || hidesElements(pending)) decline("typeOf of an array of a type parameter")
+                        TypeOf(this@MethodGen).write(pending)
                         pending = null
-                        reifiedOperation(kind, t, insn.opcode)
-                    } else mv.visitTypeInsn(insn.opcode, copies[insn.desc] ?: insn.desc)
+                        continue
+                    }
+                    if (pending != null && insn !is TypeInsnNode && insn !is LdcInsnNode) decline("reified operation $kind")
+                    when (insn) {
+                        is VarInsnNode -> {
+                            if (insn.opcode == Opcodes.ALOAD && gone(frame.getLocal(insn.`var`))) continue
+                            if (insn.opcode == Opcodes.ALOAD && insn.`var` in handed && (insn.next?.next as? MethodInsnNode)?.name == "checkNotNullParameter") { skip = 2; continue }
+                            if (insn.opcode == Opcodes.ASTORE && gone(top(0))) continue
+                            if (insn.`var` == own) { if (insn.opcode != Opcodes.ALOAD) decline("continuation of an inline function"); load(OBJECT, continuation); continue }
+                            mv.visitVarInsn(insn.opcode, base + insn.`var`)
+                        }
+                        is IincInsnNode -> mv.visitIincInsn(base + insn.`var`, insn.incr)
+                        is InsnNode -> when (insn.opcode) {
+                            in Opcodes.IRETURN..Opcodes.RETURN -> {
+                                for (k in 0 until frame.stackSize - (if (result == NONE) 0 else 1)) if (!gone(frame.getStack(k))) decline("inline body returns with a loaded stack")
+                                if (until != count) decline("return from a finally block of an inline function")
+                                if (i != last) mv.visitJumpInsn(Opcodes.GOTO, end)
+                            }
+                            Opcodes.POP -> if (!gone(top(0))) op(Opcodes.POP)
+                            else -> op(insn.opcode)
+                        }
+                        is MethodInsnNode -> {
+                            if (isInlineMarker(insn)) {
+                                if (suspends) when (insn.name) {
+                                    "mark" -> when (node.instructions[i - 1].constant) {
+                                        0, 1, 11, 12 -> { mv.visitMethodInsn(insn.opcode, insn.owner, insn.name, insn.desc, insn.itf); continue }
+                                        3 -> { op(Opcodes.POP); load(OBJECT, continuation); skip = 1; continue }
+                                        else -> decline("mark in an inline suspend function")
+                                    }
+                                    // What waits on the stack would have to survive the suspension.
+                                    "beforeInlineCall" -> for (k in 0 until frame.stackSize) if (!gone(frame.getStack(k))) decline("loaded stack in an inline suspend function")
+                                }
+                                val args = AsmType.getArgumentTypes(insn.desc)
+                                for (k in args.indices) op(Opcodes.POP)
+                                continue
+                            }
+                            if (insn.owner == "kotlin/jvm/internal/Intrinsics") {
+                                if (insn.name == "reifiedOperationMarker") {
+                                    val name = node.instructions[i - 1].constant as? String ?: decline("reified marker")
+                                    kind = node.instructions[i - 2].constant as? Int ?: decline("reified marker")
+                                    val t = reified[name.removeSuffix("?")] ?: decline("reified marker")
+                                    pending = if (name.endsWith("?")) t.with(true) else t
+                                    op(Opcodes.POP2)
+                                    continue
+                                }
+                                if (insn.name == "needClassReification") continue
+                                if (insn.name == "checkNotNullParameter" && gone(top(1))) { op(Opcodes.POP); continue }
+                            }
+                            if (insn.name == "invoke" && insn.owner.startsWith("kotlin/jvm/functions/Function")) {
+                                val arity = AsmType.getArgumentCount(insn.desc)
+                                val callee = top(arity)
+                                if (gone(callee)) {
+                                    for (k in 0 until frame.stackSize - arity - 1) if (!gone(frame.getStack(k))) held.add(Held(stackDesc(frame.getStack(k).type)))
+                                    val lambda = lambdas.getValue((callee as ParamValue).slot)
+                                    within(i) { if (lambda.lambda.frame.suspends) { op(Opcodes.POP); invokeExpanded(lambda, arity - 1) } else invokeExpanded(lambda, arity) }
+                                    while (held.size > outer) held.removeLast()
+                                    continue
+                                }
+                            }
+                            mv.visitMethodInsn(insn.opcode, renames.mapType(insn.owner), insn.name, renames.mapMethodDesc(insn.desc), insn.itf)
+                        }
+                        is TypeInsnNode -> {
+                            if (insn.opcode == Opcodes.CHECKCAST && gone(top(0))) continue
+                            val t = pending
+                            if (t != null && insn.opcode != Opcodes.NEW) {
+                                pending = null
+                                reifiedOperation(kind, t, insn.opcode)
+                            } else mv.visitTypeInsn(insn.opcode, renames.mapType(insn.desc))
+                        }
+                        is LdcInsnNode -> {
+                            val t = pending
+                            if (t != null) {
+                                if (kind != 4 || insn.cst !is AsmType) decline("reified operation $kind")
+                                pending = null
+                                if (t is ParamType && t.param.reified) { marker(kind, t); mv.visitLdcInsn(AsmType.getType(reference(t))) }
+                                else reifiedOperation(kind, t, insn.opcode)
+                            } else mv.visitLdcInsn(renames.mapValue(insn.cst))
+                        }
+                        is JumpInsnNode -> mv.visitJumpInsn(insn.opcode, label(insn.label))
+                        is FieldInsnNode -> if (insn.name == ASSERTIONS_DISABLED && insn.opcode == Opcodes.GETSTATIC) cls.assertionsDisabled(mv) else mv.visitFieldInsn(insn.opcode, renames.mapType(insn.owner), insn.name, renames.mapDesc(insn.desc))
+                        is IntInsnNode -> mv.visitIntInsn(insn.opcode, insn.operand)
+                        is InvokeDynamicInsnNode -> mv.visitInvokeDynamicInsn(insn.name, renames.mapMethodDesc(insn.desc), insn.bsm, *Array(insn.bsmArgs.size) { renames.mapValue(insn.bsmArgs[it]) })
+                        is TableSwitchInsnNode -> mv.visitTableSwitchInsn(insn.min, insn.max, label(insn.dflt), *insn.labels.map { label(it) }.toTypedArray())
+                        is LookupSwitchInsnNode -> mv.visitLookupSwitchInsn(label(insn.dflt), insn.keys.toIntArray(), insn.labels.map { label(it) }.toTypedArray())
+                        is MultiANewArrayInsnNode -> mv.visitMultiANewArrayInsn(renames.mapDesc(insn.desc), insn.dims)
+                        else -> decline("instruction in an inline function")
+                    }
                 }
-                is LdcInsnNode -> {
-                    val t = pending
-                    if (t != null) {
-                        if (kind != 4 || insn.cst !is AsmType) decline("reified operation $kind")
-                        pending = null
-                        if (t is ParamType) decline("reified type parameter forwarded")
-                        mv.visitLdcInsn(AsmType.getType(if (isUnit(t)) UNIT else reference(t)))
-                    } else mv.visitLdcInsn(insn.cst)
-                }
-                is JumpInsnNode -> mv.visitJumpInsn(insn.opcode, label(insn.label))
-                is FieldInsnNode -> if (insn.name == ASSERTIONS_DISABLED && insn.opcode == Opcodes.GETSTATIC) cls.assertionsDisabled(mv) else mv.visitFieldInsn(insn.opcode, copies[insn.owner] ?: insn.owner, insn.name, copies[insn.desc.removeSurrounding("L", ";")]?.let { "L$it;" } ?: insn.desc)
-                is IntInsnNode -> mv.visitIntInsn(insn.opcode, insn.operand)
-                is InvokeDynamicInsnNode -> mv.visitInvokeDynamicInsn(insn.name, insn.desc, insn.bsm, *insn.bsmArgs)
-                is TableSwitchInsnNode -> mv.visitTableSwitchInsn(insn.min, insn.max, label(insn.dflt), *insn.labels.map { label(it) }.toTypedArray())
-                is LookupSwitchInsnNode -> mv.visitLookupSwitchInsn(label(insn.dflt), insn.keys.toIntArray(), insn.labels.map { label(it) }.toTypedArray())
-                is MultiANewArrayInsnNode -> mv.visitMultiANewArrayInsn(insn.desc, insn.dims)
-                else -> decline("instruction in an inline function")
-            }
+            if (pending != null) decline("reified marker")
         }
-        if (pending != null) decline("reified marker")
-        mv.visitLabel(end)
-        // The JVM takes the first block that fits, and those of the expanded lambdas are inside.
-        for (t in node.tryCatchBlocks) mv.visitTryCatchBlock(label(t.start), label(t.end), label(t.handler), t.type)
     }
 
     private fun stackDesc(t: AsmType): String = if (t.sort == AsmType.OBJECT || t.sort == AsmType.ARRAY) OBJECT else t.descriptor
 
-    private fun reifiedOperation(kind: Int, t: Type, opcode: Int) {
+    fun reifiedOperation(kind: Int, t: Type, opcode: Int) {
         if (t is ParamType && t.param.reified) {
             marker(kind, t)
             return type(opcode, internalName(reference(t)))
@@ -2652,6 +2701,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 }
                 castObject(t)
             }
+            2 -> safely(t)
             3 -> if (admitsNull(t)) {
                 val some = Mark()
                 val end = Mark()
@@ -2664,6 +2714,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 instanceOf(t.with(false))
                 mv.visitLabel(end)
             } else instanceOf(t)
+            4 -> mv.visitLdcInsn(AsmType.getType(if (isUnit(t)) UNIT else reference(t)))
             else -> decline("reified operation $kind")
         }
     }

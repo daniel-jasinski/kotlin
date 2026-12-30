@@ -33,19 +33,30 @@ class DirectCompiler @JvmOverloads constructor(threads: Int = minOf(Runtime.getR
     }
 
     private fun run(classpath: List<Path>, moduleName: String, sources: List<Path>, options: Options): Map<String, ByteArray> {
-        val library = libraries.getOrPut(classpath) {
-            val (standard, others) = classpath.partition { it.fileName.toString().startsWith("kotlin-stdlib") }
-            if (standard.isEmpty()) decline("no standard library")
-            val platform = Builtins.platform(standard)
-            Library(ClassPath(others, platform.path), platform)
-        }
         val (java, kotlin) = sources.partition { it.toString().endsWith(".java") }
         val texts = kotlin.map { Files.readString(it).replace("\r\n", "\n").removePrefix("\uFEFF") }
         val trees = crew.map(kotlin.indices.toList(), { texts[it].length }) { parse(kotlin[it].toString(), texts[it]) }
-        val module = Module(moduleName, library, options, java.map { JavaFile(Files.readString(it).removePrefix("\uFEFF")) })
-        module.add(trees)
+        val declarations = java.map { JavaFile(Files.readString(it).removePrefix("\uFEFF")) }
+        fun module(library: Library) = Module(moduleName, library, options, declarations).also { it.add(trees) }
+        var library = libraries.getOrPut(classpath) { library(classpath) }
+        var module = module(library)
+        // A library that an earlier module used can know such a class from there.
+        if (module.hiding.any(library::uses)) {
+            library = library(classpath).also { libraries[classpath] = it }
+            module = module(library)
+        }
         module.resolveBodies(crew)
-        return ModuleEmitter(module, CLASS_VERSION).emit(crew)
+        val classes = ModuleEmitter(module, CLASS_VERSION).emit(crew)
+        // Whatever names it in the library means the class there, so that there would be two of them.
+        if (module.hiding.any(library::uses)) decline("class that a library has too")
+        return classes
+    }
+
+    private fun library(classpath: List<Path>): Library {
+        val (standard, others) = classpath.partition { it.fileName.toString().startsWith("kotlin-stdlib") }
+        if (standard.isEmpty()) decline("no standard library")
+        val platform = Builtins.platform(standard)
+        return Library(ClassPath(others, platform.path), platform)
     }
 
     private fun parse(path: String, text: String): Ast {

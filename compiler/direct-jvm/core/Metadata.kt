@@ -177,6 +177,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
     /** An override answers to the declaration it overrides first. */
     private fun status(s: CallableSymbol): ProtoBuf.ReturnValueStatus {
         s.returnStatus?.let { return it }
+        if (s is FunctionSymbol && s.notes.any { it.id == "kotlin/IgnorableReturnValue" || it.id == "com/google/errorprone/annotations/CanIgnoreReturnValue" }) return ProtoBuf.ReturnValueStatus.EXPLICITLY_IGNORABLE
         val c = s.owner
         if (c == null || !s.isOverride && s.origin != Origin.JAVA) return ProtoBuf.ReturnValueStatus.UNSPECIFIED
         for (parent in c.supertypes) {
@@ -235,7 +236,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         val result = ProtoBuf.Function.newBuilder()
         val local = inner(f.typeParams)
         val kind = if (f in gen.fromDelegates) ProtoBuf.MemberKind.DELEGATION else if (f.intrinsic != null) ProtoBuf.MemberKind.SYNTHESIZED else ProtoBuf.MemberKind.DECLARATION
-        val status = if (f.intrinsic != null && f.isOverride) ProtoBuf.ReturnValueStatus.MUST_USE else status(f)
+        val status = if (f.intrinsic != null && f.modality == Modality.OPEN) ProtoBuf.ReturnValueStatus.MUST_USE else status(f)
         val flags = Flags.getFunctionFlags(
             notes(f).isNotEmpty(), visibility(f.visibility), modality(f.modality), kind, f.isOperator, f.isInfix, f.isInline, f.isTailrec,
             f.isExternal, f.isSuspend, false, true, false, status,
@@ -368,6 +369,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         for (c in p.contextParams) result.addContextReceiverType(local.type(c.type))
         for (c in local.contexts(p.contextParams)) result.addContextParameter(c)
         if (!isLocal) signature(p)?.let { result.setExtension(JvmProtoBuf.propertySignature, it) }
+        if (p.jvmField && (p.owner as? SourceClass)?.let { it.companionObject && it.outer!!.isInterface } == true) result.setExtension(JvmProtoBuf.flags, JvmFlags.getPropertyFlags(true))
         for (n in notes) result.addAnnotation(annotation(n))
         if (p.jvmField) result.addBackingFieldAnnotation(annotation(jvmField))
         for (n in p.getterNotes) result.addGetterAnnotation(annotation(n))
@@ -465,7 +467,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         members.addAll(c.entries)
         members.sortBy { it.node }
         // The compiler's own members follow, and among them those of `Any` by name.
-        val (override, added) = c.allDeclaredFunctions.filter { it.node < 0 }.partition { it.isOverride }
+        val (override, added) = c.allDeclaredFunctions.filter { it.node < 0 }.partition { it.modality == Modality.OPEN }
         members.addAll(added)
         members.addAll((override + gen.fromDelegates.filterIsInstance<FunctionSymbol>()).sortedBy { it.name })
         members.addAll(gen.fromDelegates.filterIsInstance<PropertySymbol>().sortedBy { it.name })

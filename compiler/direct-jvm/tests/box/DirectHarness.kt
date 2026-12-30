@@ -8,6 +8,7 @@ import org.jetbrains.kotlin.cli.jvm.config.jvmModularRoots
 import org.jetbrains.kotlin.config.AnalysisFlags
 import org.jetbrains.kotlin.config.ApiVersion
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.config.JVMConfigurationKeys
 import org.jetbrains.kotlin.config.JvmDefaultMode
 import org.jetbrains.kotlin.config.languageVersionSettings
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.ASSERTIONS_MODE
@@ -69,11 +70,14 @@ internal class DirectInput(
     val sources: List<File>,
     val classpath: List<File>,
     val configuration: CompilerConfiguration,
+    /** Whose internal declarations the module sees. */
+    val friends: List<File> = configuration.getList(JVMConfigurationKeys.FRIEND_PATHS).map { File(it) },
 ) {
     /** What the module asks for, as options on the K2 command line. */
     val options: List<String> = buildList {
         val directives = module.directives
         for (marker in configuration.languageVersionSettings.getFlag(AnalysisFlags.optIn)) add("-opt-in=$marker")
+        if (friends.isNotEmpty()) add("-Xfriend-paths=${friends.joinToString(",")}")
         for (flags in directives[LanguageSettingsDirectives.LANGUAGE]) for (flag in flags.split(' ', ',')) if (flag.isNotEmpty()) add("-XXLanguage:$flag")
         for (mode in directives[ASSERTIONS_MODE]) add("-Xassertions=${mode.description}")
         for (scheme in directives[LAMBDAS]) add("-Xlambdas=${scheme.description}")
@@ -102,7 +106,7 @@ internal fun directInput(testServices: TestServices, module: TestModule): Direct
     if (directives[JDK_KIND].isNotEmpty()) throw DirectDeclined("setup", "specific JDK")
     val versions = directives[LanguageSettingsDirectives.API_VERSION].any { it != ApiVersion.LATEST } || directives[LanguageSettingsDirectives.LANGUAGE_VERSION].isNotEmpty()
     if (versions) throw DirectDeclined("setup", "language or API version")
-    if (LanguageSettingsDirectives.JVM_EXPOSE_BOXED in directives || LanguageSettingsDirectives.EMIT_JVM_TYPE_ANNOTATIONS in directives) throw DirectDeclined("setup", "code generation flags")
+    if (LanguageSettingsDirectives.JVM_EXPOSE_BOXED in directives || LanguageSettingsDirectives.EMIT_JVM_TYPE_ANNOTATIONS in directives || LanguageSettingsDirectives.NO_NEW_JAVA_ANNOTATION_TARGETS in directives) throw DirectDeclined("setup", "code generation flags")
     val configuration = try {
         testServices.compilerConfigurationProvider.getCompilerConfiguration(module, CompilationStage.FIRST)
     } catch (e: Exception) {

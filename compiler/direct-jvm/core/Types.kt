@@ -1,5 +1,7 @@
 package org.jetbrains.kotlin.direct
 
+import org.jetbrains.kotlin.load.java.typeEnhancement.NullabilityQualifier
+
 enum class Variance { INV, IN, OUT, STAR }
 
 /** [name] is the name of a parameter in a written function type. It takes no part in equality. */
@@ -126,13 +128,17 @@ class LitType(val value: Long, override val nullable: Boolean = false, val compu
     override fun toString() = "literal"
 }
 
-/** One projected argument of a receiver, captured for the duration of one call. */
-class CapturedType(val arg: Arg, val upper: Type, override val nullable: Boolean = false, private val bound: ((Type) -> Type)? = null) : Type() {
+/**
+ * One projected argument of a receiver, captured for the duration of one call.
+ * It is [real] when the parameter it stands for cannot be null, whatever the
+ * argument says.
+ */
+class CapturedType(val arg: Arg, val upper: Type, override val nullable: Boolean = false, private val bound: ((Type) -> Type)? = null, val real: Boolean = false) : Type() {
     /** The declared bound in terms of the captured type itself, if it mentions the parameter. */
-    val exact: Type? get() = bound?.invoke(CapturedType(arg, upper, false, bound))
+    val exact: Type? get() = bound?.invoke(CapturedType(arg, upper, false, bound, real))
 
     val lower: Type? get() = if (arg.variance == Variance.IN) arg.type else null
-    override fun with(nullable: Boolean): Type = if (nullable == this.nullable) this else CapturedType(arg, upper, nullable, bound)
+    override fun with(nullable: Boolean): Type = if (nullable == this.nullable) this else CapturedType(arg, upper, nullable, bound, real)
     override fun equals(other: Any?) = this === other || other is CapturedType && other.arg === arg && other.nullable == nullable
     override fun hashCode() = System.identityHashCode(arg)
     override fun toString() = "captured $arg"
@@ -155,6 +161,16 @@ internal fun flexible(lower: Type, upper: Type): Type = if (lower == upper) lowe
  */
 internal fun promised(t: Type): Type = if (t is FlexType) (if (admitsNull(t.upper)) FlexType(t.lower, t.lower) else t) else FlexType(t, t)
 
+/** Whether Java code uses a generic class without arguments. */
+internal fun isRaw(t: Type): Boolean {
+    val lower = (t as? FlexType)?.lower as? ClassType ?: return false
+    val upper = t.upper as? ClassType ?: return false
+    return upper.args.isNotEmpty() && upper.args.all { it.variance == Variance.STAR } && lower.args.none { it.variance == Variance.STAR }
+}
+
+/** Whether Java says that a value of the type is not null, which nothing has checked. */
+internal fun isPromised(t: Type): Boolean = t is FlexType && !admitsNull(t)
+
 /** Whether two types are equal where a Java type can be any that it stands for. */
 internal fun alike(a: Type, b: Type): Boolean = a == b ||
     a is FlexType && (alike(a.lower, b) || alike(a.upper, b)) ||
@@ -164,10 +180,17 @@ internal fun alike(a: Type, b: Type): Boolean = a == b ||
 /** The same type of Java for bounds that [change] turned into others. */
 internal inline fun FlexType.map(change: (Type) -> Type): Type {
     val low = change(lower)
-    if (lower === upper) return if (low === lower) this else promised(definite(low))
+    if (lower === upper) return when {
+        low === lower -> this
+        // Java promises for the value only what the argument for a type parameter does.
+        lower is ParamType && !lower.definite || lower is VarType && !lower.definite -> if (admitsNull(low)) low else promised(low)
+        else -> promised(definite(low))
+    }
     val up = change(upper)
     return if (low === lower && up === upper) this else flexible(if (low is FlexType) low.lower else low, if (up is FlexType) up.upper else up)
 }
+
+internal class BoundNullness(val nullness: NullabilityQualifier, val proper: Boolean)
 
 class TypeParam(val name: String, val variance: Variance, val reified: Boolean = false) {
     @Volatile
@@ -183,6 +206,16 @@ class TypeParam(val name: String, val variance: Variance, val reified: Boolean =
     /** Defers bounds that can mention the class or the parameter itself. */
     fun boundsBy(compute: () -> List<Type>) { pending = compute }
     val type = ParamType(this, false)
+
+    private var says: (() -> BoundNullness?)? = null
+    private val said: BoundNullness? by lazy(LazyThreadSafetyMode.PUBLICATION) { says?.invoke() }
+
+    /** What the bounds of a parameter from Java say about null in the types that stand for it. Only bounds that say it for all of them count as not null. */
+    val nullness: NullabilityQualifier? get() = said?.nullness
+
+    /** Whether the bounds are not null as types too, so that the parameter needs no other mark. Tells it without the bounds, which can mention the parameter. */
+    val proper: Boolean get() = said?.proper == true
+    internal fun nullnessBy(compute: () -> BoundNullness?) { says = compute }
 
     /** The source gives a bound, even if it is `Any?`. */
     var bounded = false
@@ -233,7 +266,7 @@ internal fun definite(t: Type): Type = when (t) {
     // A collection of Java stays one that may or may not change.
     is FlexType -> if (t.lower.symbol === t.upper.symbol) definite(t.lower) else FlexType(definite(t.lower), definite(t.upper))
     is VarType -> VarType(t.v, false, true)
-    is CapturedType -> CapturedType(t.lower?.takeIf { admitsNull(it) }?.let { Arg(Variance.IN, definite(it)) } ?: t.arg, definite(t.upper))
+    is CapturedType -> CapturedType(t.lower?.takeIf { admitsNull(it) }?.let { Arg(Variance.IN, definite(it)) } ?: t.arg, definite(t.upper), real = true)
     is InterType -> InterType(t.parts.map { definite(it) })
 }
 

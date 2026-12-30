@@ -32,9 +32,9 @@ check" tests the rule for `core`. The older compiler does not follow it.
 options, and returns the class files. It throws `Decline` with a reason
 when it does not support or cannot prove something. One such place
 declines the whole module. `Options` reads the arguments of the K2 command
-line: `-opt-in`, `-Xlambdas`, `-Xsam-conversions`, `-Xassertions` and
-`-XXLanguage`, the last only for what Kotlin 2.5 has by default. It
-declines every other option. Java files among the
+line: `-opt-in`, `-Xlambdas`, `-Xsam-conversions`, `-Xassertions`,
+`-Xfriend-paths` and `-XXLanguage`, the last only for what Kotlin 2.5 has
+by default. It declines every other option. Java files among the
 sources only tell their declarations, as with K2: the caller compiles
 them with `javac`. `DirectCompiler(threads)` takes the
 number of threads, at most 8 by default. The steps are:
@@ -124,6 +124,9 @@ but not its exact bytes. The known differences are:
 * A `when` over an enum with an annotated condition has no `WhenMappings` class.
 * Metadata leaves out the annotations that Java code writes on a type when
   Kotlin code infers that type.
+* Metadata can bound the inferred type of a Java collection another way.
+* The synthetic method for the defaults of a local function can have another
+  number in its name.
 * An inline function that makes a class of its own is called when no lambda
   has to be expanded, so its library decides whether assertions are on.
 * A null that an unchecked cast hides in the type of a primitive can fail
@@ -363,8 +366,10 @@ K2 is the judge, not the markers in the test data. A marker can stand
 for a warning, and the test data can expect a language version that the
 2.5.0 compiler does not have. Files such as `name.ll.kt` and
 `name.reversed.kt` hold other expectations for `name.kt` and are left
-out. A module that depends on another test module is declined, because
-the upstream diagnostics tests resolve such a dependency from source.
+out. A test module that others depend on is compiled with K2 first, as
+long as it depends on nothing itself and has no Java files. The upstream
+diagnostics tests resolve it from source instead, so K2 judges here with
+the same class files the compiler got.
 The check says nothing about a module the compiler declines, so its
 weight grows with the number of `ACCEPTED` tests.
 

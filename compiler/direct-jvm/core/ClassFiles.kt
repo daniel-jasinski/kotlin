@@ -17,6 +17,11 @@ import org.jetbrains.org.objectweb.asm.TypeReference
 
 /** The class files a compilation can see: jars and directories after those of [parent], or after the running JDK. */
 class ClassPath(entries: List<Path>, private val parent: ClassPath? = null) {
+    companion object {
+        /** The one name of a file or directory. */
+        fun key(path: Path): Path = path.toAbsolutePath().normalize()
+    }
+
     private abstract class Entry {
         abstract fun read(name: String): ByteArray?
         abstract fun has(name: String): Boolean
@@ -81,6 +86,7 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null) {
     }
 
     private val entries: List<Entry> = entries.map { if (Files.isDirectory(it)) Dir(it) else Jar(it) } + if (parent == null) listOf(Jdk) else emptyList()
+    private val keys = entries.map(::key)
     private val packages = HashSet<String>().apply {
         for (entry in this@ClassPath.entries) for (name in entry.packages) {
             if (name.isEmpty()) add(name)
@@ -91,6 +97,9 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null) {
 
     fun hasPackage(name: String): Boolean = name in packages || parent != null && parent.hasPackage(name)
     fun has(name: String): Boolean = parent != null && parent.has(name) || entries.any { it.has(name) }
+
+    /** The entry that has the file, or null when it comes from the JDK. */
+    fun home(name: String): Path? = parent?.home(name) ?: entries.indexOfFirst { it.has(name) }.let { keys.getOrNull(it) }
     fun read(name: String): ByteArray? = parent?.read(name) ?: entries.firstNotNullOfOrNull { it.read(name) }
 
     /** The files of this layer alone. */
@@ -153,8 +162,14 @@ internal fun ClassInfo.method(name: String, desc: String): ClassFileMethod? = me
 /** The [TypeNote.index] of what stands on a type parameter or a supertype. */
 internal const val BOUNDS = -2
 
+/** The [TypeNote.index] of a type parameter itself. */
+internal fun paramIndex(param: Int): Int = Int.MIN_VALUE + param
+
 /** The [TypeNote.index] of a bound. The first interface has the number 1, even if there is no class before it. */
 internal fun boundIndex(param: Int, number: Int): Int = BOUNDS - 1 - param * 256 - number
+
+/** The [TypeNote.index] of a supertype, counted from the superclass on. */
+internal fun superIndex(number: Int): Int = Int.MIN_VALUE + number
 
 private const val ON_CLASS_PARAMETER = 0x00
 private const val ON_TYPE_PARAMETER = 0x01
@@ -213,7 +228,8 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION), ClassInfo
     override fun visitTypeAnnotation(typeRef: Int, typePath: TypePath?, descriptor: String, visible: Boolean): AnnotationVisitor? {
         val at = TypeReference(typeRef)
         val index = when (at.sort) {
-            ON_CLASS_PARAMETER, ON_SUPERTYPE -> BOUNDS
+            ON_CLASS_PARAMETER -> paramIndex(at.typeParameterIndex)
+            ON_SUPERTYPE -> superIndex(at.superTypeIndex + 1)
             ON_CLASS_BOUND -> boundIndex(at.typeParameterIndex, at.typeParameterBoundIndex)
             else -> return null
         }
@@ -248,7 +264,7 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION), ClassInfo
                 val index = when (at.sort) {
                     ON_RESULT -> -1
                     ON_PARAMETER -> at.formalParameterIndex
-                    ON_TYPE_PARAMETER -> BOUNDS
+                    ON_TYPE_PARAMETER -> paramIndex(at.typeParameterIndex)
                     ON_BOUND -> boundIndex(at.typeParameterIndex, at.typeParameterBoundIndex)
                     else -> return null
                 }

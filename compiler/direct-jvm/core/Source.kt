@@ -1,7 +1,7 @@
 package org.jetbrains.kotlin.direct
 
-import java.util.concurrent.ConcurrentHashMap
 import org.jetbrains.kotlin.load.java.JvmAbi
+import java.util.concurrent.ConcurrentHashMap
 
 private val defaultImports = listOf(
     "kotlin", "kotlin/annotation", "kotlin/collections", "kotlin/comparisons", "kotlin/io", "kotlin/ranges", "kotlin/sequences", "kotlin/text", "kotlin/jvm",
@@ -230,11 +230,11 @@ class FileScope(val file: SourceFile) : Scope(null) {
         val explicit = if (file.imports.isEmpty()) emptyList() else file.imports.filter { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name }.flatMap { import ->
             val own = import.path.substringAfterLast('/')
             val home = import.path.substringBeforeLast('/', "")
-            top(home, own) + ((file.module.classifierByPath(home) as? ClassSymbol)?.let { member(it, own) }.orEmpty().filter { offered(it) })
+            top(home, own) + ((file.module.classifierByPath(home) as? ClassSymbol)?.let { member(it, own) }.orEmpty().filter { file.module.offered(it) })
         }.distinct()
         val own = if (renamed(file.pack, name)) emptyList() else top(file.pack, name)
         val stars = if (file.imports.none { it.star }) emptyList() else file.imports.filter { it.star && !renamed(it.path, name) }.flatMap { import ->
-            top(import.path, name) + ((file.module.classifierByPath(import.path) as? ClassSymbol)?.let { member(it, name) }.orEmpty().filter { offered(it) })
+            top(import.path, name) + ((file.module.classifierByPath(import.path) as? ClassSymbol)?.let { member(it, name) }.orEmpty().filter { file.module.offered(it) })
         }.distinct()
         val others = if (file.imports.none { it.alias != null }) default(name) else defaultImports.flatMap { if (renamed(it, name)) emptyList() else top(it, name) }
         return listOf(explicit, own, stars, others).map { level -> if (level.all { file.sees(it) }) level else level.filter { file.sees(it) } }
@@ -242,12 +242,12 @@ class FileScope(val file: SourceFile) : Scope(null) {
 }
 
 /** Whether an import of the member brings it into sight. The classes that see a private or protected one have it in their own scope. */
-internal fun offered(s: CallableSymbol): Boolean = s.visibility == Visibility.PUBLIC || s.visibility == Visibility.INTERNAL && s.origin == Origin.SOURCE
+internal fun Module.offered(s: CallableSymbol): Boolean = s.visibility == Visibility.PUBLIC || s.visibility == Visibility.INTERNAL && isOwn(s)
 
 /** Private to another file, or hidden from sources altogether. */
 internal fun SourceFile.sees(s: CallableSymbol): Boolean = !s.hidden && when (s.visibility) {
     Visibility.PRIVATE -> s.owner != null || s.file === this
-    Visibility.INTERNAL -> s.origin == Origin.SOURCE || s.name == "" || s.origin == Origin.KOTLIN && s.inlineOnly
+    Visibility.INTERNAL -> module.isOwn(s) || s.name == "" || s.origin == Origin.KOTLIN && s.inlineOnly
     Visibility.LOCAL -> false
     else -> true
 }
@@ -278,6 +278,11 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             for (f in file.functions) functions.getOrPut(file.pack + "/" + f.name) { ArrayList(2) }.add(f)
             for (p in file.properties) properties.getOrPut(file.pack + "/" + p.name) { ArrayList(1) }.add(p)
         }
+    }
+
+    /** The classes of the module that hide one of the library. */
+    val hiding: List<String> by lazy(LazyThreadSafetyMode.NONE) {
+        classes.values.filter { it.outer == null && library.base.hasClass(it.jvmName) }.map { it.jvmName } + java?.hiding().orEmpty()
     }
 
     fun add(c: SourceClass) {
@@ -534,11 +539,20 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         return false
     }
 
+    private val befriended = ConcurrentHashMap<String, Boolean>()
+
+    /** Whether a class file belongs to a module that shares its internal declarations with this one. */
+    private fun isFriend(name: String): Boolean = options.friends.isNotEmpty() && befriended.getOrPut(name) { library.path.home("$name.class") in options.friends }
+
+    /** Whether the declaration is in this module or in a friend. */
+    fun isOwn(c: ClassSymbol): Boolean = c is SourceClass || c is JavaClass && c.fromSource || (c.origin == Origin.KOTLIN || c.origin == Origin.JAVA) && isFriend(c.jvmName)
+    fun isOwn(s: CallableSymbol): Boolean = s.origin == Origin.SOURCE || s.owner?.let { isOwn(it) } ?: (s.origin == Origin.KOTLIN && isFriend(s.jvmOwner))
+
     /** Whether code in [scope] may name the class. */
     fun visible(c: ClassSymbol, scope: Scope, file: SourceFile): Boolean = when (c.visibility) {
         Visibility.PRIVATE -> if (c.outer == null) c is SourceClass && c.file === file else enclosing(scope).any { it === c.outer || outermost(it) === outermost(c) && inside(it, c.outer!!.sharer) }
         Visibility.PROTECTED -> enclosing(scope).any { it.ancestry.containsKey(c.outer!!) }
-        Visibility.INTERNAL -> c is SourceClass
+        Visibility.INTERNAL -> isOwn(c)
         Visibility.PACKAGE -> c.pack == file.pack
         else -> c.outer == null || visible(c.outer!!, scope, file)
     }
@@ -547,7 +561,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val owner = a.owner
         return when (a.visibility) {
             Visibility.PUBLIC -> true
-            Visibility.INTERNAL -> a.file != null
+            Visibility.INTERNAL -> a.file != null || options.friends.isNotEmpty() && decline("internal alias of another module")
             Visibility.PRIVATE -> if (owner == null) a.file === file else enclosing(scope).any { it === owner || outermost(it) === outermost(owner) && inside(it, owner.sharer) }
             Visibility.PROTECTED -> enclosing(scope).any { owner!! in it.ancestry }
             else -> false
@@ -698,7 +712,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val on = ast.kind(ast.parent(ast.parent(n)))
         val fine = when (deprecationLevel(ast, n)) {
             "ERROR" -> on in setOf(FUNCTION, PROPERTY, CLASS, OBJECT_DECLARATION, ENUM_ENTRY, PRIMARY_CONSTRUCTOR, SECONDARY_CONSTRUCTOR, PROPERTY_ACCESSOR)
-            "HIDDEN" -> on in setOf(FUNCTION, PROPERTY, CLASS, OBJECT_DECLARATION) && !ast.has(n, ANNOTATION_TARGET)
+            "HIDDEN" -> on in setOf(FUNCTION, PROPERTY, CLASS, OBJECT_DECLARATION, SECONDARY_CONSTRUCTOR) && !ast.has(n, ANNOTATION_TARGET)
             else -> true
         }
         if (!fine) decline("deprecation")
@@ -737,6 +751,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
 
     private fun hides(ast: Ast, notes: Map<String, Int>) = notes["Deprecated"].let { it != null && deprecationLevel(ast, it) == "HIDDEN" }
 
+    fun hidden(ast: Ast, n: Int): Boolean = hides(ast, annotations(ast, n))
+
     /** The annotations that the class file and the metadata keep. */
     private fun notes(ast: Ast, n: Int): List<Note> = annotations(ast, n).mapNotNull { (name, a) -> note(ast, name, a) }
 
@@ -760,8 +776,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
 
     /** The types that a method throws are resolved later. */
     fun traits(names: Collection<String>): Traits? {
-        if ("JvmStatic" !in names && "JvmOverloads" !in names && "Synchronized" !in names && "Throws" !in names) return null
-        return Traits().also { it.static = "JvmStatic" in names; it.overloads = "JvmOverloads" in names; it.synchronized = "Synchronized" in names }
+        if ("JvmStatic" !in names && "JvmOverloads" !in names && "Synchronized" !in names && "Throws" !in names && "JvmSynthetic" !in names) return null
+        return Traits().also { it.static = "JvmStatic" in names; it.overloads = "JvmOverloads" in names; it.synchronized = "Synchronized" in names; it.synthetic = "JvmSynthetic" in names }
     }
 
     /** The annotations of an accessor, which can stand at the property as well. */
@@ -891,8 +907,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         if ("JvmName" in notes) decline("JVM annotation")
         annotate(p, ast, n)
         p.hasField = !p.delegated && !p.explicitField && p.modality != Modality.ABSTRACT && owner?.kind != ClassKind.INTERFACE &&
-            (initialized || !p.customGetter || p.isVar && !hasBody(setter) || mentionsField(ast, getter) || mentionsField(ast, setter))
-        if (initialized && p.customGetter && !(p.isVar && !hasBody(setter)) && !mentionsField(ast, getter) && !mentionsField(ast, setter)) decline("initializer without a field")
+            (initialized || !p.customGetter || p.isVar && !hasBody(setter) || mentionsField(ast, getter, p.receiver != null) || mentionsField(ast, setter, p.receiver != null))
+        if (initialized && p.customGetter && !(p.isVar && !hasBody(setter)) && !mentionsField(ast, getter, p.receiver != null) && !mentionsField(ast, setter, p.receiver != null)) decline("initializer without a field")
         p.getterNode = getter
         if (getter >= 0 && contractCall(ast, ast.child(getter, BLOCK)) >= 0) p.contracted = lazy(LazyThreadSafetyMode.PUBLICATION) { file.bodies.contract(p) }
         p.setterNode = setter
@@ -912,8 +928,10 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         return p
     }
 
-    private fun mentionsField(ast: Ast, n: Int): Boolean {
+    private fun mentionsField(ast: Ast, n: Int, extends: Boolean): Boolean {
         if (n < 0) return false
+        // An extension has no field, and the name means whatever else has it.
+        if (extends) return false
         var found = false
         for (i in n until ast.next(n)) {
             if (ast.kind(i) in named && ast.name(i) == "field") decline("variable with the name of a backing field")
@@ -951,8 +969,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         if (p.hasField) {
             p.fieldName = p.name
             // A companion keeps its state in static fields of the class around it.
-            val moved = owner != null && owner.companionObject && !owner.outer!!.isInterface
-            p.fieldOwner = if (moved) owner.outer.jvmName else holder
+            val moved = owner != null && owner.companionObject && (p.jvmField || !owner.outer!!.isInterface)
+            p.fieldOwner = if (moved) owner.outer!!.jvmName else holder
             p.fieldStatic = owner == null || owner.isObject
         }
     }
@@ -961,7 +979,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
 private val named = setOf(VALUE_PARAMETER, PROPERTY, DESTRUCTURING_DECLARATION_ENTRY, FUNCTION, CLASS, OBJECT_DECLARATION)
 private val selections = setOf(DOT_QUALIFIED_EXPRESSION, SAFE_ACCESS_EXPRESSION, CALLABLE_REFERENCE_EXPRESSION)
 private val ignoredAnnotations = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated")
-private val jvmAnnotations = setOf("JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline")
+private val jvmAnnotations = setOf("JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline", "JvmSynthetic")
 
 private val atomicNames = mapOf("load" to "get", "store" to "set", "exchange" to "getAndSet", "compareAndSet" to "compareAndSet", "fetchAndAdd" to "getAndAdd", "addAndFetch" to "addAndGet")
 

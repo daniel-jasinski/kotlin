@@ -104,7 +104,7 @@ class Infer {
         }
         is FlexType -> t.map { zonk(it) }
         is InterType -> InterType(t.parts.map { zonk(it) })
-        is CapturedType -> if (t.arg.variance != Variance.STAR && t.arg.type.mentionsVar()) CapturedType(Arg(t.arg.variance, zonk(t.arg.type)), zonk(t.upper), t.nullable) else t
+        is CapturedType -> if (t.arg.variance != Variance.STAR && t.arg.type.mentionsVar()) CapturedType(Arg(t.arg.variance, zonk(t.arg.type)), zonk(t.upper), t.nullable, real = t.real) else t
         is ParamType, is LitType -> t
     }
 
@@ -148,6 +148,8 @@ class Infer {
             v.equals.indices.all { v.equals[it] === t || equal(v.equals[it], t) }
     }
 
+    private fun mayBeNull(t: Type) = admitsNull(t) && !(t is CapturedType && t.real && !t.nullable)
+
     fun equal(x: Type, y: Type): Boolean {
         val a = zonk(x)
         val b = zonk(y)
@@ -155,8 +157,8 @@ class Infer {
         if (a is VarType && !a.definite && (a.nullable == b.nullable || !a.nullable)) return if (a.nullable) exact(a.v, b.with(false)) else exact(a.v, b)
         if (b is VarType && !b.definite && (a.nullable == b.nullable || !b.nullable)) return if (b.nullable) exact(b.v, a.with(false)) else exact(b.v, a)
         // `T & Any` is X when T is X or X?.
-        if (a is VarType && a.definite && !admitsNull(b)) return lower(a.v, b) && upper(a.v, b.with(true))
-        if (b is VarType && b.definite && !admitsNull(a)) return lower(b.v, a) && upper(b.v, a.with(true))
+        if (a is VarType && a.definite && !mayBeNull(b)) return lower(a.v, b) && upper(a.v, b.with(true))
+        if (b is VarType && b.definite && !mayBeNull(a)) return lower(b.v, a) && upper(b.v, a.with(true))
         if (a is ClassType && b is ClassType) {
             if (a.symbol !== b.symbol || a.nullable != b.nullable || a.args.size != b.args.size) return false
             return a.args.indices.all { i ->
@@ -305,7 +307,11 @@ class Infer {
 
     /** Chooses a type for the variable from its constraints. Null when nothing determines it. */
     fun solve(v: InferVar): Type? {
-        v.equals.map { zonk(it) }.firstOrNull { !it.mentionsVar() }?.let { return ofNull(it) }
+        v.equals.map { zonk(it) }.firstOrNull { !it.mentionsVar() }?.let {
+            // What Java leaves open about null is lost on the way to another variable.
+            if (v.loose.isNotEmpty() && !admitsNull(it) && v.equals.any { e -> e is VarType }) decline("null of Java for the type of another call")
+            return ofNull(it)
+        }
         val lowers = v.lowers.map { zonk(it) }.filter { !it.mentionsVar() }
         val uppers = v.uppers.map { zonk(it) }.filter { !it.mentionsVar() }
         if (lowers.isNotEmpty()) {
@@ -367,6 +373,8 @@ class Infer {
     fun join(types: List<Type>): Type {
         val distinct = types.distinct()
         if (distinct.size == 1) return distinct[0]
+        // What two unknown arguments from Java have in common is what Java says about both.
+        if (distinct.any { it is CapturedType && !it.real && it.upper is FlexType }) return join(distinct.map { if (it is CapturedType && !it.real && it.upper is FlexType) (if (it.nullable) it.upper.with(true) else it.upper) else it })
         val flexible = distinct.any { it is FlexType && admitsNull(it.upper) }
         val promised = distinct.all { it is FlexType && !admitsNull(it.upper) }
         val nullable = distinct.any { it.nullable }
@@ -385,9 +393,11 @@ class Infer {
             if (number == null || lits.any { it.unsigned != (number.symbol.id in unsignedIntegers) || !it.fits(number) }) plain = (plain + lits.map { it.default().with(false) }).distinct()
         }
         val best = plain.firstOrNull { u -> !u.mentionsVar() && plain.all { it === u || check { sub(it, u) } } }
-        val result = best ?: joinClasses(plain.map { if (it is FlexType) it.lower else it })
+        // The bounds of collections from Java can have different supertypes in common.
+        val split = best is FlexType && best.lower.symbol !== best.upper.symbol && plain.any { !check { sub(if (it is FlexType) it.lower else it, best.lower) } }
+        val result = if (split) flexible(join(plain.map { if (it is FlexType) it.lower else it }), join(plain.map { if (it is FlexType) it.upper else it })) else best ?: joinClasses(plain.map { if (it is FlexType) it.lower else it })
         val full = if (nullable) result.with(true) else result
-        return if (flexible && full !is FlexType && !nullable) FlexType(full, full.with(true)) else if (promised) promised(full) else if (full is FlexType && !flexible) flexible(definite(full), full.upper) else full
+        return if (flexible && !nullable) (if (full is FlexType) flexible(full.lower, full.upper.with(true)) else FlexType(full, full.with(true))) else if (promised) promised(full) else if (full is FlexType && !flexible) flexible(definite(full), full.upper) else full
     }
 
     private fun joinClasses(types: List<Type>): Type {

@@ -10,11 +10,14 @@ import org.jetbrains.kotlin.cli.jvm.K2JVMCompiler
 import org.jetbrains.kotlin.test.model.AbstractTestFacade
 import org.jetbrains.kotlin.test.model.ArtifactKinds
 import org.jetbrains.kotlin.test.model.BinaryArtifacts
+import org.jetbrains.kotlin.test.model.DependencyRelation
 import org.jetbrains.kotlin.test.model.ResultingArtifact
 import org.jetbrains.kotlin.test.model.SourcesKind
 import org.jetbrains.kotlin.test.model.TestArtifactKind
 import org.jetbrains.kotlin.test.model.TestModule
 import org.jetbrains.kotlin.test.services.TestServices
+import org.jetbrains.kotlin.test.services.javaFiles
+import org.jetbrains.kotlin.test.services.moduleStructure
 
 /** What the facade saw during a test. The runner takes a new one for each test, which runs on one thread. */
 class SoundnessRun {
@@ -76,22 +79,38 @@ internal object K2Reference {
         return hash.digest().joinToString("") { "%02x".format(it) }
     }
 
+    /** The classes of a module that another one of the same test uses, kept like a verdict. An empty file stands for an invalid module. */
+    fun library(input: DirectInput): File {
+        val known = File(verdicts, key(input) + ".library")
+        if (!known.exists()) {
+            val output = Files.createTempDirectory(verdicts.toPath(), "new").toFile()
+            if (compile(input, output) == null) output.renameTo(known) else known.createNewFile()
+            if (output.exists()) output.deleteRecursively()
+        }
+        if (!known.isDirectory) throw DirectDeclined("setup", "invalid module dependency")
+        return known
+    }
+
     private fun compile(input: DirectInput): String? {
         val output = Files.createTempDirectory("k2-reference").toFile()
         try {
-            val arguments = flags + options(input) + listOf(
-                "-module-name", input.module.name,
-                "-classpath", input.classpath.joinToString(File.pathSeparator) { it.absolutePath },
-                "-d", output.path,
-            ) + input.sources.map { it.absolutePath }
-            val messages = ByteArrayOutputStream()
-            val code = PrintStream(messages).use { K2JVMCompiler().exec(it, *arguments.toTypedArray()) }
-            if (code == ExitCode.OK) return null
-            val error = messages.toString().lineSequence().firstOrNull { "error: " in it }
-            return "K2 reports: " + (error?.substringAfter("error: ")?.take(200) ?: code.toString())
+            return compile(input, output)
         } finally {
             output.deleteRecursively()
         }
+    }
+
+    private fun compile(input: DirectInput, output: File): String? {
+        val arguments = flags + options(input) + listOf(
+            "-module-name", input.module.name,
+            "-classpath", input.classpath.joinToString(File.pathSeparator) { it.absolutePath },
+            "-d", output.path,
+        ) + input.sources.map { it.absolutePath }
+        val messages = ByteArrayOutputStream()
+        val code = PrintStream(messages).use { K2JVMCompiler().exec(it, *arguments.toTypedArray()) }
+        if (code == ExitCode.OK) return null
+        val error = messages.toString().lineSequence().firstOrNull { "error: " in it }
+        return "K2 reports: " + (error?.substringAfter("error: ")?.take(200) ?: code.toString())
     }
 }
 
@@ -101,9 +120,7 @@ internal object K2Reference {
  * no artifact. A refusal is recorded and never thrown, so the remaining
  * modules of the test are still tried.
  *
- * A module that depends on another test module is not tried: the upstream
- * diagnostics tests resolve such a dependency from source, which the direct
- * compiler cannot do.
+ * A module can use others that depend on nothing and have no Java files.
  */
 class DirectSoundnessFacade(private val testServices: TestServices) : AbstractTestFacade<ResultingArtifact.Source, BinaryArtifacts.Jvm>() {
     override val inputKind: TestArtifactKind<ResultingArtifact.Source> get() = SourcesKind
@@ -111,18 +128,36 @@ class DirectSoundnessFacade(private val testServices: TestServices) : AbstractTe
 
     override fun shouldTransform(module: TestModule): Boolean = true
 
+    /** Tries every module. The framework stops at the first one without an artifact, so it asks for no other. */
     override fun transform(module: TestModule, inputArtifact: ResultingArtifact.Source): BinaryArtifacts.Jvm? {
+        testServices.moduleStructure.modules.forEach(::judge)
+        return null
+    }
+
+    private fun judge(module: TestModule) {
         val run = SoundnessRun.current
         run.reachedFacade = true
         try {
-            if (module.allDependencies.isNotEmpty()) throw DirectDeclined("setup", "module dependencies")
-            val input = directInput(testServices, module)
+            val input = input(module)
             DirectCompiler.compile(input)
             run.acceptedModules++
             K2Reference.rejection(input)?.let { run.rejections.add(it) }
         } catch (e: DirectDeclined) {
             run.declines.add(e.message.orEmpty())
         }
-        return null
+    }
+
+    /** The module with its libraries, which the upstream tests resolve from source, as classes of K2. */
+    private fun input(module: TestModule): DirectInput {
+        val input = directInput(testServices, module)
+        if (module.allDependencies.isEmpty()) return input
+        val libraries = module.allDependencies.associateWith { dependency ->
+            val library = dependency.dependencyModule
+            if (library.allDependencies.isNotEmpty()) throw DirectDeclined("setup", "module dependencies of a dependency")
+            if (library.javaFiles.isNotEmpty()) throw DirectDeclined("setup", "Java module dependency")
+            K2Reference.library(directInput(testServices, library))
+        }
+        return DirectInput(input.module, input.kotlinFiles, input.sources, libraries.values + input.classpath, input.configuration,
+            libraries.filterKeys { it.relation == DependencyRelation.FriendDependency }.values.toList())
     }
 }

@@ -70,6 +70,7 @@ class ProtoSource(
                 return ClassType(symbol, inputs, p.nullable, extension(p), contexts = contexts(p))
             }
             val symbol = library.classOrNull(id) ?: decline("missing class $id")
+            if (args.size != symbol.parameterCount) decline("different classes of one name")
             if (annotated(p) { library.isScopeMarker("L${names(it)};") }) decline("scope marker on a type")
             val written = p.abbreviatedType(table)?.takeIf { it.hasTypeAliasName() }?.let { a -> alias(this@ProtoSource.names.getQualifiedClassName(a.typeAliasName))?.let { Written(it, a.argumentList.map(::arg), a.nullable) } }
             if (args.isEmpty()) return if (written == null) symbol.plain(p.nullable) else ClassType(symbol, args, p.nullable, written = written)
@@ -179,6 +180,7 @@ class ProtoSource(
             "Lkotlin/DeprecatedSinceKotlin;" ->
                 if (reached(a.values["hiddenSince"])) symbol.hidden = true else if (reached(a.values["errorSince"])) symbol.optIn = symbol.optIn + FORBIDDEN
             "Lkotlin/internal/LowPriorityInOverloadResolution;" -> symbol.lowPriority = true
+            "Lkotlin/PublishedApi;" -> symbol.published = true
             "Lkotlin/internal/HidesMembers;" -> symbol.hidesMembers = true
             "Lkotlin/OverloadResolutionByLambdaReturnType;" -> (symbol as? FunctionSymbol)?.lambdaOverload = true
             else -> if (library.isOptInMarker(a.desc)) symbol.optIn = symbol.optIn + a.name
@@ -200,6 +202,8 @@ class ProtoSource(
 
     fun optIn(a: ProtoBuf.TypeAlias): List<String> = optIn(a.annotationList.map { data(it) })
     fun scopeMarkers(a: ProtoBuf.TypeAlias): List<String> = scopeMarkers(a.annotationList.map { data(it) })
+
+    private val generated = setOf("hashCode", "toString", "equals")
 
     fun function(f: ProtoBuf.Function, owner: KotlinClass?): FunctionSymbol {
         val scope = scope(f.typeParameterList, owner?.scope)
@@ -227,10 +231,12 @@ class ProtoSource(
         if (file != null) {
             val signature = JvmProtoBufUtil.getJvmMethodSignature(f, names, table)
             if (signature != null) {
-                symbol.jvmName = signature.name
-                symbol.jvmDesc = signature.desc
+                // The metadata of a value class does not say where the code of a generated member is.
+                val held = if (owner?.value == true && signature.name in generated) file.methods.singleOrNull { it.name == signature.name + "-impl" } else null
+                symbol.jvmName = held?.name ?: signature.name
+                symbol.jvmDesc = held?.desc ?: signature.desc
                 symbol.body = file.name
-                file.method(signature.name, signature.desc)?.let { m ->
+                (held ?: file.method(signature.name, signature.desc))?.let { m ->
                     annotate(symbol, m.annotations)
                     if (m.annotations.any { it.desc == static }) symbol.traits = Traits().also { it.static = true }
                     // An inline-only function is private in the class file. A call has no choice but to inline it.
@@ -308,8 +314,8 @@ class ProtoSource(
             symbol.fieldName = field.name
             symbol.fieldDesc = field.desc
             symbol.hasField = true
-            // The fields of a companion are static fields of the class around it.
-            val moved = owner != null && owner.companionObject && !JvmProtoBufUtil.isMovedFromInterfaceCompanion(p)
+            // The fields of a companion are static fields of the class around it. An interface only has some of them.
+            val moved = owner != null && owner.companionObject && (!owner.outer!!.isInterface || JvmProtoBufUtil.isMovedFromInterfaceCompanion(p))
             symbol.fieldOwner = if (moved) owner.outer!!.jvmName else symbol.jvmOwner
             symbol.fieldStatic = owner == null || owner.isObject
             if (symbol.isConst) {
@@ -377,6 +383,7 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     override val functional = Flags.IS_FUN_INTERFACE.get(proto.flags)
     override val restrictsSuspension: Boolean get() = source.restrictsSuspension
     override val ownScopeMarkers: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { source.scopeMarkers(source.classAnnotations(proto)) }
+    override val published: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) { visibility == Visibility.INTERNAL && source.classAnnotations(proto).any { it.desc == "Lkotlin/PublishedApi;" } }
     override val optIn: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { source.optIn(source.classAnnotations(proto)) + outer?.optIn.orEmpty() }
     override val subclassOptIn: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         library.subclassMarkers(source.classAnnotations(proto))
@@ -390,6 +397,7 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
         source.scope(proto.typeParameterList, if (inner) (outer as KotlinClass).scope else null)
     }
     override val params: List<TypeParam> by lazy(LazyThreadSafetyMode.PUBLICATION) { if (inner) scope.own + outer!!.params else scope.own }
+    override val parameterCount: Int get() = proto.typeParameterCount + if (inner) outer!!.parameterCount else 0
     override val supertypes: List<ClassType> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val list = proto.supertypes(source.table).mapTo(ArrayList()) { scope.type(it) as ClassType }
         // Java makes some builtin classes serializable, which their Kotlin declaration does not say.
@@ -400,10 +408,20 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     override val constructors: List<FunctionSymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) { proto.constructorList.map { source.constructor(it, this) } }
     private val functions: Map<String, List<FunctionSymbol>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val declared = proto.functionList.map { source.function(it, this) }
+        if (data) shareMarkers(declared)
         (if (isArray(this)) declared + copying() else declared).groupBy { it.name }
     }
     private val properties: Map<String, List<PropertySymbol>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         proto.propertyList.map { source.property(it, this) }.groupBy { it.name }
+    }
+
+    /** Who reads a property through its component needs the same opt-in. */
+    private fun shareMarkers(functions: List<FunctionSymbol>) {
+        val primary = proto.constructorList.firstOrNull { !Flags.IS_SECONDARY.get(it.flags) } ?: return
+        for ((i, p) in primary.valueParameterList.withIndex()) {
+            val markers = properties[source.names.getString(p.name)]?.singleOrNull { it.receiver == null }?.optIn.orEmpty() - FORBIDDEN
+            if (markers.isNotEmpty()) functions.find { it.name == "component${i + 1}" && it.params.isEmpty() && it.receiver == null }?.let { it.optIn += markers }
+        }
     }
 
     /** The `clone` of an array, which its declaration leaves out. */

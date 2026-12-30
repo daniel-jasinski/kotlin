@@ -64,6 +64,8 @@ compiler/testData/codegen/box/casts/functions/reifiedAsFunKBig.kt
 compiler/testData/codegen/box/casts/functions/reifiedAsFunKSmall.kt
 compiler/testData/codegen/box/casts/functions/reifiedIsFunKBig.kt
 compiler/testData/codegen/box/casts/functions/reifiedIsFunKSmall.kt
+compiler/testData/codegen/box/casts/functions/reifiedSafeAsFunKBig.kt
+compiler/testData/codegen/box/casts/functions/reifiedSafeAsFunKSmall.kt
 compiler/testData/codegen/box/casts/functions/safeAsFunKBig.kt
 compiler/testData/codegen/box/casts/functions/safeAsFunKSmall.kt
 compiler/testData/codegen/box/casts/kt53677.kt
@@ -73,7 +75,9 @@ compiler/testData/codegen/box/casts/kt68509.kt
 compiler/testData/codegen/box/casts/mutableCollections/asWithMutable.kt
 compiler/testData/codegen/box/casts/mutableCollections/reifiedAsWithMutable.kt
 compiler/testData/codegen/box/casts/mutableCollections/reifiedIsWithMutable.kt
+compiler/testData/codegen/box/casts/mutableCollections/reifiedSafeAsWithMutable.kt
 compiler/testData/codegen/box/casts/mutableCollections/safeAsWithMutable.kt
+compiler/testData/codegen/box/casts/mutableCollections/weirdMutableCasts.kt
 compiler/testData/codegen/box/checkcastOptimization/kt19246.kt
 compiler/testData/codegen/box/classDelegation/multipleModules.kt
 compiler/testData/codegen/box/classLiteral/classEquality.kt
@@ -693,6 +697,7 @@ compiler/testData/codegen/box/mangling/internal.kt
 compiler/testData/codegen/box/nameClashes/constructorLocalVar.kt
 compiler/testData/codegen/box/nonLocalReturns/returnInsideTwoLambdas.kt
 compiler/testData/codegen/box/nullCheckOptimization/isNullable.kt
+compiler/testData/codegen/box/nullCheckOptimization/kt22410.kt
 compiler/testData/codegen/box/nullCheckOptimization/kt7774.kt
 compiler/testData/codegen/box/nullCheckOptimization/trivialInstanceOf.kt
 compiler/testData/codegen/box/objectExpression/multipleAnonymousObjectsInsideInlineFunction.kt
@@ -810,6 +815,7 @@ compiler/testData/codegen/box/reified/reifiedIntersectionTypeArgumentCrossModule
 compiler/testData/codegen/box/reified/reifiedNullableNothing1.kt
 compiler/testData/codegen/box/reified/reifiedNullableNothing2.kt
 compiler/testData/codegen/box/reified/reifiedTypeArgumentWithRecursion.kt
+compiler/testData/codegen/box/reified/safecast.kt
 compiler/testData/codegen/box/reified/sameIndexRecursive.kt
 compiler/testData/codegen/box/reified/spreads.kt
 compiler/testData/codegen/box/reified/vararg.kt
@@ -1469,12 +1475,14 @@ compiler/testData/codegen/boxInline/reified/arrayOf.kt
 compiler/testData/codegen/boxInline/reified/capturedLambda.kt
 compiler/testData/codegen/boxInline/reified/capturedLambda2.kt
 compiler/testData/codegen/boxInline/reified/checkCast/chain.kt
+compiler/testData/codegen/boxInline/reified/checkCast/kt26435.kt
 compiler/testData/codegen/boxInline/reified/checkCast/kt26435_2.kt
 compiler/testData/codegen/boxInline/reified/checkCast/kt26435_3.kt
 compiler/testData/codegen/boxInline/reified/checkCast/kt8043.kt
 compiler/testData/codegen/boxInline/reified/checkCast/maxStack.kt
 compiler/testData/codegen/boxInline/reified/checkCast/nullable.kt
 compiler/testData/codegen/boxInline/reified/checkCast/simple.kt
+compiler/testData/codegen/boxInline/reified/checkCast/simpleSafe.kt
 compiler/testData/codegen/boxInline/reified/checkCast/simple_1_3.kt
 compiler/testData/codegen/boxInline/reified/defaultLambda/chain.kt
 compiler/testData/codegen/boxInline/reified/defaultLambda/nested.kt
@@ -1631,6 +1639,7 @@ compiler/testData/codegen/boxInline/suspend/debugMetadataCrossinline.kt
 compiler/testData/codegen/boxInline/suspend/defaultParameter/defaultValueCrossinline.kt
 compiler/testData/codegen/boxInline/suspend/defaultParameter/defaultValueInClass.kt
 compiler/testData/codegen/boxInline/suspend/defaultParameter/defaultValueInline.kt
+compiler/testData/codegen/boxInline/suspend/defaultParameter/defaultValueInlineFromMultiFileFacade.kt
 compiler/testData/codegen/boxInline/suspend/delegatedPropertiesWithForbidExposingLessVisibleTypesInInline.kt
 compiler/testData/codegen/boxInline/suspend/delegatedPropertiesWithForbidExposingLessVisibleTypesInInlineDisabled.kt
 compiler/testData/codegen/boxInline/suspend/doubleRegenerationWithNonSuspendingLambda.kt

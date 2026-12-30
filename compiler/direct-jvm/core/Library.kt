@@ -101,6 +101,9 @@ open class Library(val path: ClassPath, private val parent: Library? = null) {
     /** Whether there is a class file of this JVM name. */
     open fun hasClass(name: String): Boolean = present.getOrPut(name) { path.has("$name.class") }
 
+    /** Whether something read so far names this class of the library or one inside it. */
+    fun uses(id: String): Boolean = markers.containsKey(id) || classes.any { (name, found) -> found is ClassSymbol && (name == id || name.startsWith("$id.")) }
+
     open fun classOrNull(id: String): ClassSymbol? = when (val known = classes[id]) {
         // Two threads can load a class at once. Only one of the symbols may survive.
         null -> (parent?.classOrNull(id) ?: load(id) ?: Missing).let { classes.putIfAbsent(id, it) ?: it } as? ClassSymbol
@@ -210,14 +213,22 @@ open class Library(val path: ClassPath, private val parent: Library? = null) {
         notes.any { it.desc == "Ljava/lang/annotation/Target;" && "TYPE_USE" in it.values["value"] as List<*> || it.desc == "Lkotlin/annotation/Target;" && "TYPE" in it.values["allowedTargets"] as List<*> }
     }
 
-    private val defaults = ConcurrentHashMap<String, Boolean>()
+    private val packageNotes = ConcurrentHashMap<String, List<AnnotationData>>()
 
-    /** Whether an annotation says for all types in a declaration whether they admit null, or a package has such an annotation. */
-    open fun marksDefaults(name: String, isPackage: Boolean = false): Boolean = defaults.getOrPut(if (isPackage) "$name/" else name) {
-        if (isPackage) name.isNotEmpty() && !name.startsWith("java/") && classFile("$name/package-info")?.annotations.orEmpty().any { marksDefaults(it.name) }
-        else name.startsWith("org/jspecify/") && (name.endsWith("/NullMarked") || name.endsWith("/NullUnmarked")) ||
-            // A project can turn the warnings of its own annotations into errors.
-            !name.startsWith("java/") && !name.startsWith("org/jetbrains/") && classFile(name)?.annotations.orEmpty().any { it.desc == "Lkotlin/annotations/jvm/UnderMigration;" }
+    /** The annotations of a Java package. */
+    open fun packageAnnotations(name: String): List<AnnotationData> = packageNotes.getOrPut(name) {
+        if (name.isEmpty() || name.startsWith("java/")) emptyList() else classFile("$name/package-info")?.annotations.orEmpty()
+    }
+
+    private val migrating = ConcurrentHashMap<String, Boolean>()
+
+    /** Whether an annotation says that no type in a declaration admits null, or false if it takes that back. Null for any other annotation. */
+    open fun marksDefaults(name: String): Boolean? = when {
+        name.startsWith("java/") || name.startsWith("org/jetbrains/") -> null
+        name.startsWith("org/jspecify/") -> if (name.endsWith("/NullMarked")) true else false.takeIf { name.endsWith("/NullUnmarked") }
+        // A project can turn the warnings of its own annotations into errors.
+        migrating.getOrPut(name) { classFile(name)?.annotations.orEmpty().any { it.desc == "Lkotlin/annotations/jvm/UnderMigration;" } } -> decline("nullness of a whole Java class")
+        else -> null
     }
 
     internal fun idOf(id: org.jetbrains.kotlin.name.ClassId): String =

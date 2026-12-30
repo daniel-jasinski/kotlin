@@ -58,11 +58,14 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     protected lateinit var frame: Frame
 
     /** A lambda or reference argument that waits for its parameter type. */
-    protected inner class Postponed(val expr: Deferred, val wanted: Type, val scope: Scope, val flow: Flow, val inlined: Boolean, val inPlace: Boolean, val call: Any) {
+    protected inner class Postponed(val expr: Deferred, val wanted: Type, val scope: Scope, val flow: Flow, val inlined: Boolean, val inPlace: Boolean, val call: Any, val promises: Boolean) {
         val frame = this@CallResolver.frame
     }
 
     protected val postponed = ArrayList<Postponed>()
+
+    /** Whether the code is in a lambda whose result has a type around a type variable of the call. */
+    protected var promised = false
 
     /** Checks that wait until every type variable has its type. */
     private val afterwards = ArrayList<() -> Unit>()
@@ -468,7 +471,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         is ClassSymbol -> when {
             // Something visible of the same name takes the call, or nothing does.
             !module.visible(found, scope, file) -> emptyList()
-            found.kind == ClassKind.ANNOTATION -> found.constructors.map { Candidate(it, null, null, null) }
+            found.kind == ClassKind.ANNOTATION -> found.constructors.filter { !it.hidden }.map { Candidate(it, null, null, null) }
             found.isInterface -> if (found.functional) listOf(Candidate(samConstructor(found), null, null, null)) else emptyList()
             found.inner -> implicits().firstOrNull { e -> memberTypes(e.type).any { it.symbol.ancestry.containsKey(found.outer!!) } }?.let { self -> innerConstructors(found, self) }.orEmpty()
             else -> found.constructors.filter { !found.isObject && canSee(it, null) }.map { Candidate(it, null, null, null) }
@@ -527,11 +530,11 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val method = single(t.symbol) ?: return null
         val f = method.symbol
         if (f.typeParams.isNotEmpty()) return null
-        if (f.isSuspend) decline("functional interface with a suspend function")
         if (f.contexts > 0) decline("functional interface with context parameters")
         val subst = (substOf(method.owner)).then(parameterOf(t))
         val inputs = listOfNotNull(f.receiver).plus(f.params.map { it.type }).map { Arg(Variance.INV, subst(it)) }
-        return ClassType(library.classOrNull("kotlin/Function${inputs.size}")!!, inputs + Arg(Variance.INV, subst(f.result)), false, f.receiver != null)
+        val function = library.classOrNull((if (f.isSuspend) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + inputs.size) ?: decline("large function type")
+        return ClassType(function, inputs + Arg(Variance.INV, subst(f.result)), false, f.receiver != null)
     }
 
     /** The type a lambda for `Consumer<in T>` implements uses T itself. */
@@ -722,6 +725,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         if (memberTypes(infer.zonk(e.type).let { if (it is VarType || it is FlexType && it.lower is VarType) return false else it }).none { it.symbol is FunctionClass || it.symbol.ancestry.keys.any { a -> a is FunctionClass } }) return false
         if (t.symbol is FunctionClass) return false
         val target = functionType(t, fn) ?: return false
+        if (target.symbol.isSuspendFunction && memberTypes(infer.zonk(e.type)).none { it.symbol.isSuspendFunction }) decline("function for a suspend functional interface")
         return infer.sub(e.type, target)
     }
 
@@ -1234,6 +1238,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val savedScope = scope
         val savedFlow = flow
         val savedFrame = frame
+        val savedPromise = promised
+        promised = p.promises
         scope = p.scope
         flow = p.flow
         frame = p.frame
@@ -1276,6 +1282,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             p.expr.actual = lambda
         }
         p.expr.type = p.expr.actual!!.type
+        promised = savedPromise
         scope = savedScope
         frame = savedFrame
         flow = if (p.inPlace) savedFlow.withAssignments(flow) else savedFlow

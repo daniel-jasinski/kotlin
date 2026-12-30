@@ -387,7 +387,7 @@ class Checks(private val module: Module) {
         fun open(p: PropertySymbol) = p.isLateinit || p.isConst || p.jvmField
         for (p in (c.companion as? SourceClass)?.allDeclaredProperties.orEmpty()) if (open(p) && c.allDeclaredProperties.any { it.name == p.name && open(it) }) decline("name of a JVM field")
         if (c.allDeclaredProperties.any { it.name.startsWith("\$\$delegate") }) decline("name of a JVM field")
-        for (p in c.allDeclaredProperties) if (p.hasField && (c.isObject && p.name == "INSTANCE" || p.name.substringAfterLast('$', "").toIntOrNull() != null)) decline("name of a JVM field")
+        for (p in c.allDeclaredProperties) if (p.hasField && (c.isObject && !c.companionObject && p.name == "INSTANCE" || p.name.substringAfterLast('$', "").toIntOrNull() != null)) decline("name of a JVM field")
         // `foo(t: T?)` of a generic parent has the signature of `foo(t: String)` here, but none overrides the other.
         for (f in c.allDeclaredFunctions) for (m in c.allFunctions(f.name)) {
             val g = m.symbol
@@ -524,7 +524,7 @@ class Checks(private val module: Module) {
             val list = if (s is FunctionSymbol) t.symbol.allFunctions(s.name) else t.symbol.allProperties(s.name)
             list.map { Member<CallableSymbol>(it.symbol, subst(it.owner) as ClassType) }
         }.filter { o ->
-            o.symbol !== s && o.symbol.visibility != Visibility.PRIVATE && (if (s is FunctionSymbol) overrides(s, substOf(m.owner), o.symbol as FunctionSymbol, substOf(o.owner)) else overridesProperty(s as PropertySymbol, substOf(m.owner), o.symbol as PropertySymbol, substOf(o.owner)))
+            o.symbol !== s && o.symbol.visibility != Visibility.PRIVATE && listOf(s, o.symbol).none { it.visibility == Visibility.INTERNAL && it.origin == Origin.KOTLIN && !module.isOwn(it) } && (if (s is FunctionSymbol) overrides(s, substOf(m.owner), o.symbol as FunctionSymbol, substOf(o.owner)) else overridesProperty(s as PropertySymbol, substOf(m.owner), o.symbol as PropertySymbol, substOf(o.owner)))
         }
         for (o in others) {
             if (s.owner!!.ancestry.containsKey(o.symbol.owner!!)) continue
@@ -583,10 +583,17 @@ class Checks(private val module: Module) {
 
     private fun rank(v: Visibility) = when (v) { Visibility.PUBLIC -> 3; Visibility.PROTECTED -> 2; Visibility.INTERNAL -> 2; Visibility.PACKAGE -> 1; else -> 0 }
 
+    /** What a member overrides. */
     private fun overridden(c: SourceClass, s: CallableSymbol): List<Member<out CallableSymbol>> = c.supertypes.flatMap { t ->
         val subst = substOf(t)
-        if (s is FunctionSymbol) t.symbol.allFunctions(s.name).map { Member(it.symbol, subst(it.owner) as ClassType) }.filter { overrides(s, Subst.NONE, it.symbol, substOf(it.owner)) }
-        else t.symbol.allProperties(s.name).map { Member(it.symbol, subst(it.owner) as ClassType) }.filter { overridesProperty(s as PropertySymbol, Subst.NONE, it.symbol, substOf(it.owner)) }
+        if (s is FunctionSymbol) t.symbol.allFunctions(s.name).map { Member(it.symbol, subst(it.owner) as ClassType) }.filter { matches(s, Subst.NONE, it.symbol, substOf(it.owner)) }
+        else t.symbol.allProperties(s.name).map { Member(it.symbol, subst(it.owner) as ClassType) }.filter { matchesProperty(s as PropertySymbol, Subst.NONE, it.symbol, substOf(it.owner)) }
+    }.filter { m ->
+        val o = m.symbol
+        // What is internal to another module is not there for this one, and its JVM name has the name of the module.
+        if (o.visibility != Visibility.INTERNAL || o.origin == Origin.SOURCE) return@filter true
+        if (module.isOwn(o) || accessors(o).any { it in accessors(s) }) decline("override of an internal member of another module")
+        false
     }
 
     private fun functionOverrides(c: SourceClass, f: FunctionSymbol) {
@@ -620,6 +627,9 @@ class Checks(private val module: Module) {
             if (t.symbol.allFunctions(accessor).any { it.symbol.origin == Origin.JAVA && it.symbol.params.size <= 1 }) decline("accidental override")
         }
     }
+
+    /** The names of the JVM methods of a member. */
+    private fun accessors(s: CallableSymbol): List<String> = if (s is FunctionSymbol) listOf(s.binaryName()) else listOfNotNull((s as PropertySymbol).getter?.name, s.setter?.name)
 
     private fun common(c: SourceClass, s: CallableSymbol, above: List<Member<out CallableSymbol>>) {
         val visible = above.filter { it.symbol.visibility != Visibility.PRIVATE }
@@ -687,7 +697,7 @@ class Checks(private val module: Module) {
         if (a.target.classType?.symbol?.kind == ClassKind.ANNOTATION) decline("alias of an annotation")
     }
 
-    private fun hidden(c: ClassSymbol, file: SourceFile): Boolean = c.visibility == Visibility.PRIVATE && (c as? SourceClass)?.file !== file || c.visibility == Visibility.PROTECTED || c.origin != Origin.SOURCE && c.visibility == Visibility.INTERNAL || c.visibility == Visibility.PACKAGE
+    private fun hidden(c: ClassSymbol, file: SourceFile): Boolean = c.visibility == Visibility.PRIVATE && (c as? SourceClass)?.file !== file || c.visibility == Visibility.PROTECTED || c.visibility == Visibility.INTERNAL && !module.isOwn(c) || c.visibility == Visibility.PACKAGE
 
     private fun import(file: SourceFile, i: Import) {
         val around = module.classifierByPath(if (i.star) i.path else i.path.substringBeforeLast('/', "")) as? ClassSymbol
@@ -714,7 +724,7 @@ class Checks(private val module: Module) {
         if (hidden && !known) decline("invisible import")
         (module.classifierByPath(home) as? ClassSymbol)?.let { c ->
             val members = if (c.isObject) c.allFunctions(name).map { it.symbol } + c.allProperties(name).map { it.symbol } else c.staticFunctions(name) + c.staticProperties(name)
-            if (members.isNotEmpty()) { if (members.any { offered(it) }) known = true else decline("invisible import") }
+            if (members.isNotEmpty()) { if (members.any { module.offered(it) }) known = true else decline("invisible import") }
         }
         if (!known) decline("unresolved import")
         val alias = i.alias ?: name
@@ -858,6 +868,8 @@ class Checks(private val module: Module) {
     /** The rules for the JVM annotations of a function or accessor. */
     fun traits(t: Traits, s: CallableSymbol, c: SourceClass?, visibility: Visibility = s.visibility) {
         if (t.static) shared(s, c, visibility)
+        // The copies in other classes would be hidden as well.
+        if (t.synthetic && c != null && c.isInterface) decline("synthetic member of an interface")
         if (t.synchronized && (s.isInline || s is FunctionSymbol && s.isSuspend || s.modality == Modality.ABSTRACT || c != null && (c.isInterface || c.value))) decline("synchronized method")
         if (c?.kind == ClassKind.ANNOTATION) decline("JVM annotation in an annotation class")
         if (!t.overloads) return
@@ -933,7 +945,7 @@ class Checks(private val module: Module) {
         if (p.isLateinit) {
             if (!p.isVar || initialized || p.customGetter || p.setterNode >= 0 && p.setterFrame != null || p.delegated || p.receiver != null || admitsNull(p.type) || p.type.classType?.symbol.let { it != null && (it.id in primitives || it.value) }) decline("lateinit property")
         }
-        if (p.jvmField && (p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true && (c.anonymous || c.companionObject && c.outer!!.isInterface) || p.type.classType?.symbol?.value == true)) decline("JvmField")
+        if (p.jvmField && (p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true && (c.anonymous || c.companionObject && c.outer!!.isInterface && !c.movesFields) || p.type.classType?.symbol?.value == true)) decline("JvmField")
         if (p.setterNode >= 0 && ast.modifier(p.setterNode, KW_PROTECTED) && (c == null || c.isObject || c.kind == ClassKind.ENUM_ENTRY)) decline("setter visibility")
         if (p.isVar && (rank(p.setterVisibility) > rank(p.visibility) || setOf(p.setterVisibility, p.visibility) == setOf(Visibility.PROTECTED, Visibility.INTERNAL))) decline("setter visibility")
         if (c?.isInterface == true && p.setterVisibility != p.visibility && p.modality == Modality.ABSTRACT) decline("setter visibility")
@@ -971,7 +983,7 @@ class Checks(private val module: Module) {
     private fun exposure(t: Type, level: Seen, what: String, inside: ClassSymbol?) {
         when (t) {
             is ClassType -> {
-                if (t.symbol is JavaClass && !effective(t.symbol).covers(level)) decline("exposed $what type")
+                if (t.symbol !is SourceClass && !effective(t.symbol).covers(level)) decline("exposed $what type")
                 if (t.symbol is SourceClass) {
                     // Private declarations of one place may show each other.
                     if (!effective(t.symbol).covers(level)) decline("exposed $what type")

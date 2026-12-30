@@ -26,6 +26,9 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
 
     /** Own parameters, then those of the outer classes an inner class can see. */
     abstract val params: List<TypeParam>
+
+    /** How many parameters there are, which can be known before what bounds them. */
+    open val parameterCount: Int get() = params.size
     abstract val supertypes: List<ClassType>
     abstract val constructors: List<FunctionSymbol>
     abstract fun functions(name: String): List<FunctionSymbol>
@@ -177,7 +180,7 @@ private fun capture(arg: Arg, param: TypeParam, t: ClassType): CapturedType {
     }
     // The bound `Enum<E>` of `E` says more about the captured type than `Enum<*>` does.
     val exact = param.bounds.singleOrNull()?.takeIf { b -> mentionsParam(b) { it === param } && !mentionsParam(b) { it !== param } }
-    return CapturedType(arg, upper, bound = if (exact == null) null else ({ c -> Subst.of(listOf(param), listOf(c))(exact) }))
+    return CapturedType(arg, upper, bound = if (exact == null) null else ({ c -> Subst.of(listOf(param), listOf(c))(exact) }), real = declared != null && !admitsNull(declared))
 }
 
 /** What the [bound] of a parameter says about an argument of [t] that is not known. */
@@ -204,7 +207,15 @@ internal fun mentionsParam(t: Type, wanted: (TypeParam) -> Boolean): Boolean = w
     else -> false
 }
 
-internal fun overrides(f: FunctionSymbol, fs: Subst, g: FunctionSymbol, gs: Subst): Boolean {
+/** What is internal to another module is not there for the members of this one. */
+private fun isOutOfReach(f: CallableSymbol, g: CallableSymbol) = g.visibility == Visibility.INTERNAL && g.origin == Origin.KOTLIN && f.origin == Origin.SOURCE
+
+internal fun overrides(f: FunctionSymbol, fs: Subst, g: FunctionSymbol, gs: Subst): Boolean = !isOutOfReach(f, g) && matches(f, fs, g, gs)
+
+internal fun overridesProperty(f: PropertySymbol, fs: Subst, g: PropertySymbol, gs: Subst): Boolean = !isOutOfReach(f, g) && matchesProperty(f, fs, g, gs)
+
+/** Whether [f] would override [g] if it could see it. */
+internal fun matches(f: FunctionSymbol, fs: Subst, g: FunctionSymbol, gs: Subst): Boolean {
     if (f.params.size != g.params.size || f.typeParams.size != g.typeParams.size || (f.receiver == null) != (g.receiver == null)) return false
     if (f.contexts != g.contexts) return false
     if (f.origin == Origin.JAVA && g.origin == Origin.JAVA && f.jvmDesc != null && f.jvmDesc == g.jvmDesc && f.isStatic == g.isStatic && f.owner !== g.owner) return true
@@ -217,7 +228,7 @@ internal fun sameParams(f: FunctionSymbol, fs: Subst, g: FunctionSymbol, gs: Sub
     return f.params.indices.all { sameParam(fs(f.params[it].type), generic(g.params[it].type)) }
 }
 
-internal fun overridesProperty(f: PropertySymbol, fs: Subst, g: PropertySymbol, gs: Subst): Boolean {
+internal fun matchesProperty(f: PropertySymbol, fs: Subst, g: PropertySymbol, gs: Subst): Boolean {
     if ((f.receiver == null) != (g.receiver == null) || f.contexts != g.contexts) return false
     // A Java field hides a field, but no property.
     if (f.origin == Origin.JAVA && f.getter == null && (g.origin != Origin.JAVA || g.getter != null)) return false
@@ -327,6 +338,9 @@ class Traits {
     /** The class of an object has the method without an instance, or the class around a companion has another one that is. */
     var static = false
     var synchronized = false
+
+    /** Only compiled code sees the method. */
+    var synthetic = false
 
     /** Java gets a method for each number of arguments that the defaults allow. */
     var overloads = false

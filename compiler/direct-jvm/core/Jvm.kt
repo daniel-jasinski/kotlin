@@ -241,7 +241,7 @@ internal fun boxDesc(s: CallableSymbol, desc: String): String = if (s.onValue &&
 
 /** Puts the hash behind the declared name. The mark of an internal member stays last. */
 internal fun mangle(jvmName: String, name: String, hash: String?): String {
-    if ('-' in jvmName) return if (jvmName.substringAfterLast('-') == (hash ?: "impl")) jvmName else decline("override of a mangled member")
+    if ('-' in jvmName) return if (jvmName.endsWith("-" + (hash ?: "impl"))) jvmName else decline("override of a mangled member")
     val end = if (jvmName.startsWith("$name$")) name.length else jvmName.length
     return jvmName.substring(0, end) + "-" + (hash ?: "impl") + jvmName.substring(end)
 }

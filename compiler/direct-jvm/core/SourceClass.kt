@@ -87,6 +87,14 @@ class SourceClass(
     /** What an annotation class tells Java about itself. */
     var javaNotes: List<Note> = emptyList()
 
+    /** Whether a companion keeps its state in fields of the class around it. An interface only has room for the ones that all can see. */
+    val movesFields: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        companionObject && (!outer!!.isInterface || delegates.isEmpty() && allDeclaredProperties.isNotEmpty() && allDeclaredProperties.all { it.jvmField && !it.isVar && it.visibility == Visibility.PUBLIC && it.modality == Modality.FINAL })
+    }
+
+    /** What the class says that holds the repetitions of an annotation, if the compiler has to add it. */
+    var container: List<Note>? = null
+
     /** The fields behind `by` supertypes. */
     val delegates = ArrayList<Pair<ClassType, PropertySymbol>>()
 
@@ -250,6 +258,7 @@ class SourceClass(
             else -> Visibility.PUBLIC
         }
         f.published = n >= 0 && module.published(file, n, outside)
+        f.hidden = n >= 0 && module.hidden(ast, n)
         return f
     }
 
@@ -359,6 +368,7 @@ class SourceClass(
             val f = synthetic("component${i + 1}", p.type, emptyList(), "data:component$i")
             f.isOperator = true
             f.visibility = propertyList[i].visibility
+            f.isOverride = supertypes.any { t -> t.symbol.allFunctions(f.name).any { it.symbol.params.isEmpty() && it.symbol.receiver == null && it.symbol.visibility != Visibility.PRIVATE } }
             if (functionTable["component${i + 1}"]?.any { it.params.isEmpty() } == true) decline("conflicting overloads")
             add(f)
         }

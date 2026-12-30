@@ -1,0 +1,26 @@
+// K2: cannot infer type for type parameter 'T'. Specify it explicitly.
+// FILE: io/reactivex/rxjava3/annotations/NonNull.java
+package io.reactivex.rxjava3.annotations;
+import java.lang.annotation.*;
+@Target({ElementType.FIELD, ElementType.METHOD, ElementType.PARAMETER, ElementType.LOCAL_VARIABLE, ElementType.TYPE_USE, ElementType.TYPE_PARAMETER}) @Retention(RetentionPolicy.CLASS) public @interface NonNull {}
+// FILE: io/reactivex/rxjava3/annotations/Nullable.java
+package io.reactivex.rxjava3.annotations;
+import java.lang.annotation.*;
+@Target({ElementType.FIELD, ElementType.METHOD, ElementType.PARAMETER, ElementType.LOCAL_VARIABLE, ElementType.TYPE_USE, ElementType.TYPE_PARAMETER}) @Retention(RetentionPolicy.CLASS) public @interface Nullable {}
+// FILE: jv/Obs.java
+package jv;
+import io.reactivex.rxjava3.annotations.*;
+import java.util.*;
+public abstract class Obs<@NonNull T> {
+  public abstract T get();
+  public T some() { return null; }
+  public static <@NonNull T> Obs<T> just(@NonNull T x) { return new Obs<T>() { public T get() { return x; } }; }
+  public static <@NonNull T> Obs<T> of(T x) { return new Obs<T>() { public T get() { return x; } }; }
+  public <@NonNull R> Obs<R> map(R r) { return of(r); }
+  public void put(T t) {}
+  public List<@NonNull T> list() { return new ArrayList<>(); }
+  public @Nullable T maybe() { return null; }
+}
+// FILE: main.kt
+import jv.*
+fun <T> f(x: T) = Obs.just(x)

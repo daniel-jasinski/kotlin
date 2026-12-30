@@ -57,7 +57,7 @@ private fun judge(path: String): Finding {
         // The test data can be newer than the framework, which then rejects a directive it does not know.
         failure != null && !run.reachedFacade -> Finding(Verdict.SKIPPED, "framework: ${failure.summary()}")
         failure != null -> Finding(Verdict.CRASH, failure.summary())
-        run.acceptedModules > 0 -> Finding(Verdict.ACCEPTED)
+        run.acceptedModules > 0 -> Finding(Verdict.ACCEPTED, run.declines.firstOrNull().orEmpty())
         run.declines.isNotEmpty() -> Finding(Verdict.DECLINED, run.declines.first())
         else -> Finding(Verdict.SKIPPED, "no module reached the compiler")
     }

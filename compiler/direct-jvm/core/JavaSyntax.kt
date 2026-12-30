@@ -61,6 +61,8 @@ class JavaFile(source: String) {
     val text: String = if ("\\u" in source) unescaped(source) else source
     var pack: String = ""
         private set
+    var packageNotes: List<JavaNote> = emptyList()
+        private set
     val imports = ArrayList<JavaImport>()
     val classes = ArrayList<JavaDeclaration>()
 
@@ -72,7 +74,7 @@ class JavaFile(source: String) {
         next()
         val notes = notes()
         if (isWord("package")) {
-            if (notes.isNotEmpty()) decline("annotation of a Java package")
+            packageNotes = notes
             next()
             pack = path().replace('.', '/')
             expect(';')
@@ -87,7 +89,7 @@ class JavaFile(source: String) {
             expect(';')
             imports.add(JavaImport(name, star, static))
         }
-        var first = notes
+        var first = if (packageNotes.isEmpty()) notes else emptyList()
         while (kind != EOF) {
             if (accept(';')) continue
             if (pack.isEmpty() && (isWord("module") || isWord("open")) && classes.isEmpty() && peekWord()) decline("Java module declaration")

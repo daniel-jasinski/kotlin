@@ -13,6 +13,7 @@ class JavaSources(private val module: Module, private val library: Library, file
     private val declarations = HashMap<String, JavaDeclaration>()
     private val ids = HashMap<String, String>()
     private val packages = HashSet<String>()
+    private val annotated = HashMap<String, JavaFile>()
     private val shapes = ConcurrentHashMap<String, JavaShape>()
     private val symbols = ConcurrentHashMap<String, JavaClass>()
     private val kotlin: Map<String, SourceClass> by lazy(LazyThreadSafetyMode.PUBLICATION) { module.allClasses().associateBy { it.jvmName } }
@@ -25,6 +26,7 @@ class JavaSources(private val module: Module, private val library: Library, file
         }
         for (file in files) {
             for (c in file.classes) add(c, c.jvmName)
+            if (file.packageNotes.isNotEmpty() && annotated.put(file.pack, file) != null) decline("package with annotations in two files")
             var pack = file.pack
             while (packages.add(pack) && pack.isNotEmpty()) pack = pack.substringBeforeLast('/', "")
         }
@@ -32,6 +34,17 @@ class JavaSources(private val module: Module, private val library: Library, file
 
     /** Refuses a class that the Kotlin sources declare too. */
     fun check() { for (name in declarations.keys) if (name in kotlin) decline("redeclaration") }
+
+    /** The classes that hide one of the library. */
+    fun hiding(): List<String> = declarations.values.filter { it.outer == null && library.hasClass(it.jvmName) }.map { it.jvmName }
+
+    override fun packageAnnotations(name: String): List<AnnotationData> {
+        val beside = library.packageAnnotations(name)
+        val file = annotated[name] ?: return beside
+        if (beside.isNotEmpty()) decline("package with annotations in two files")
+        val scope = JavaScope(this, file, null, emptyList())
+        return file.packageNotes.mapNotNull(scope::annotation)
+    }
 
     override fun hasPackage(name: String): Boolean = name in packages || library.hasPackage(name)
     override fun classFile(name: String): ClassInfo? = shape(name) ?: library.classFile(name)
@@ -245,8 +258,14 @@ internal class JavaScope(private val sources: JavaSources, private val file: Jav
     // ---- annotations ----
 
     fun annotation(note: JavaNote): AnnotationData? {
-        val name = resolve(note.name.split('.')) ?: return null
+        val name = resolve(note.name.split('.')) ?: return null.also { missing(note.name.replace('.', '/')) }
         return JavaAnnotation("L$name;", note, this, sources, file, owner)
+    }
+
+    /** K2 goes by the name of an annotation that says something about null, also when it finds no such class. */
+    private fun missing(name: String) {
+        val names = if ('/' in name) listOf(name) else file.imports.map { if (it.star) "${it.path}/$name" else it.path }.filter { it.endsWith("/$name") } + "${file.pack}/$name"
+        if (names.any { it.startsWith("org/jspecify/") || saysNullness(it) }) decline("missing annotation about null")
     }
 
     /** Collects the annotations of the type and what it consists of, with the way to each as a class file has it. */
@@ -346,7 +365,7 @@ class JavaShape(private val d: JavaDeclaration, private val sources: JavaSources
     override val typeNotes: List<TypeNote> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val result = ArrayList<TypeNote>(0)
         header.boundNotes(d.typeParams, result)
-        for (t in d.interfaces + listOfNotNull(d.superclass)) header.typeNotes(t, BOUNDS, "", result)
+        for ((i, t) in (listOf(d.superclass) + d.interfaces).withIndex()) if (t != null) header.typeNotes(t, superIndex(i), "", result)
         result
     }
 

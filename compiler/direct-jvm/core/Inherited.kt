@@ -3,6 +3,7 @@ package org.jetbrains.kotlin.direct
 import org.jetbrains.kotlin.load.java.JvmAbi
 import org.jetbrains.org.objectweb.asm.Label
 import org.jetbrains.org.objectweb.asm.Opcodes
+import org.jetbrains.org.objectweb.asm.Type as AsmType
 
 // Methods the compiler adds to a class for members that the class inherits.
 
@@ -18,11 +19,15 @@ private fun ClassGen.annotate(copy: CallableSymbol, s: CallableSymbol) {
     if (s.origin != Origin.KOTLIN && s.origin != Origin.JAVA) return
     for (m in methods(s)) {
         val method = module.classFile(s.owner!!.jvmName)?.method(m.name, raw(m.desc)) ?: continue
-        fun notes(all: List<AnnotationData>) = all.filter { !it.desc.startsWith("Lorg/jetbrains/annotations/") }.map {
-            if (s.origin == Origin.JAVA) decline("annotation of an inherited member")
-            module.module.library.note(it)
+        fun notes(all: List<AnnotationData>) = all.filter { it.desc != "Lorg/jetbrains/annotations/NotNull;" && it.desc != "Lorg/jetbrains/annotations/Nullable;" }.mapNotNull { a ->
+            if (s.origin == Origin.JAVA && module.module.library.classFile(a.name) == null && module.module.classifierByPath(a.name.replace('$', '.')) != null) decline("annotation of an inherited member")
+            module.module.library.let { if (s.origin == Origin.JAVA) it.javaNote(a) else it.note(a) } }
+        for ((i, all) in method.paramAnnotations) {
+            val notes = notes(all)
+            if (notes.isEmpty()) continue
+            if (s.origin != Origin.JAVA || copy !is FunctionSymbol) decline("annotation of an inherited member")
+            copy.params[i].notes = notes
         }
-        if (method.paramAnnotations.values.any { notes(it).isNotEmpty() }) decline("annotation of an inherited member")
         val notes = notes(method.annotations)
         if (copy is FunctionSymbol) copy.notes = notes else if (m.setter) (copy as PropertySymbol).setterNotes = notes else (copy as PropertySymbol).getterNotes = notes
     }
@@ -30,10 +35,26 @@ private fun ClassGen.annotate(copy: CallableSymbol, s: CallableSymbol) {
 
 private fun Library.note(a: AnnotationData): Note = Note(a.name.replace('$', '.'), a.visible, a.values.map { (name, value) -> name to argument(value, a.enums[name]) }, classByJavaName(a.name))
 
+/** An annotation of a Java member as K2 has it, which looks at the declaration of the annotation as if it was one of Kotlin. Without a declaration there is none. */
+private fun Library.javaNote(a: AnnotationData): Note? {
+    if (a.name == "java/lang/Deprecated") return Note("kotlin/Deprecated", true, listOf("message" to "Deprecated in Java"), classByJavaName("kotlin/Deprecated"))
+    val kept = (classFile(a.name) ?: return null).annotations.find { it.name == "java/lang/annotation/Retention" || it.name == "kotlin/annotation/Retention" }?.values?.get("value")
+    return note(a).let { Note(it.id, kept == null || kept == "RUNTIME", it.args, it.symbol) }
+}
+
 private fun Library.argument(value: Any?, enum: String?): Any = when {
     value is List<*> -> value.map { argument(it, enum) }
     enum != null -> EntryValue(classByJavaName(enum.substring(1, enum.length - 1)) ?: decline("annotation of an inherited member"), value as String)
     value is AnnotationData -> note(value)
+    value is AsmType && value.sort == AsmType.OBJECT -> ClassValue(classByJavaName(value.internalName)?.takeIf { it.jvmName == value.internalName && !it.value }?.plain(false) ?: decline("annotation of an inherited member"))
+    value is IntArray -> value.toList()
+    value is LongArray -> value.toList()
+    value is ByteArray -> value.toList()
+    value is ShortArray -> value.toList()
+    value is CharArray -> value.toList()
+    value is BooleanArray -> value.toList()
+    value is FloatArray -> value.toList()
+    value is DoubleArray -> value.toList()
     value is String || value is Number || value is Boolean || value is Char -> value
     else -> decline("annotation of an inherited member")
 }
@@ -160,11 +181,15 @@ internal fun ClassGen.delegated(c: SourceClass) {
             fromDelegates.add(copy)
             for ((own, target) in methods(copy).zip(methods(s))) method(visibility(own) or varargs(copy), own.name, own.desc, null, header = headerOf(own)) { g ->
                 guards(g, own)
+                val promises = s.origin == Origin.JAVA && copy is FunctionSymbol
+                // Java promises that these are not null, and here code of Kotlin relies on it.
+                if (promises) { var at = 1; for ((i, d) in paramDescs(own.desc).withIndex()) { if (!isPrimitive(raw(d)) && isPromised(copy.params[i].type)) check(g, at, copy.params[i].name); at += sizeOf(d) } }
                 if (!field.fieldStatic) g.load(OBJECT, 0)
                 g.mv.visitFieldInsn(if (field.fieldStatic) Opcodes.GETSTATIC else Opcodes.GETFIELD, field.fieldOwner, field.fieldName, fieldDesc(field))
                 g.coerce(fieldDesc(field), "L${s.owner!!.jvmName};")
                 arguments(g, own.desc, target.desc, 1)
                 g.iface(s.owner!!.jvmName, target.name, target.desc)
+                if (promises && isPromised(copy.result) && copy.result.symbol != null) g.checkResult("${s.name}(...)")
                 giveBack(g, target.desc, own.desc)
             }
         }
@@ -258,6 +283,8 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
     private val out: ClassGen by lazy(LazyThreadSafetyMode.NONE) { gen.module.defaultImpls(gen) }
 
     fun write() {
+        // The members of an annotation have no code, but what stands on them needs a place.
+        if (c.kind == ClassKind.ANNOTATION) { for (p in c.allDeclaredProperties) if (p.annotated) out.annotationsOf(p); return }
         for (f in c.allDeclaredFunctions) {
             if (f.visibility == Visibility.PRIVATE) continue
             if (f.modality != Modality.ABSTRACT) for (m in methods(f)) add(m, m)
@@ -287,22 +314,30 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
         val s = own.symbol
         val full = "(L${gen.name};" + own.desc.substring(1)
         val name = "access$${own.name}\$jd"
-        gen.method(PUBLIC or STATIC or SYNTHETIC, name, full, null) { g ->
+        val there = gen.elsewhere(target.symbol, target)
+        if (!there) gen.method(PUBLIC or STATIC or SYNTHETIC, name, full, null) { g ->
             gen.atClass(g)
             g.load(OBJECT, 0)
             arguments(g, own.desc, target.desc, 1)
-            if (gen.elsewhere(target.symbol, target)) g.static("${target.symbol.owner!!.jvmName}\$DefaultImpls", target.name, "(L${target.symbol.owner!!.jvmName};" + target.desc.substring(1))
-            else g.special(gen.name, target.name, target.desc, true)
+            g.special(gen.name, target.name, target.desc, true)
             giveBack(g, target.desc, own.desc)
         }
         val inner = gen.headerOf(own)
-        val header = Header(gen.staticSignature(c, s, own.setter), inner.result, listOf(if (c.isLocal || s.isHidden) null else NOT_NULL) + inner.params, inner.notes + Note("java/lang/Deprecated", true, emptyList()), deprecated = true, hidden = s.isHidden,
+        // A library of an older mode has nothing but such a method itself, so the one here is not old either.
+        val header = Header(gen.staticSignature(c, s, own.setter), inner.result, listOf(if (c.isLocal || s.isHidden) null else NOT_NULL) + inner.params, if (there) inner.notes else inner.notes + Note("java/lang/Deprecated", true, emptyList()), deprecated = !there, hidden = s.isHidden,
             paramNotes = if (inner.paramNotes.isEmpty()) emptyList() else listOf(emptyList<Note>()) + inner.paramNotes)
         out.method(PUBLIC or STATIC or varargs(s), own.name, full, null, header = header) { g ->
             gen.atClass(g)
-            arguments(g, full, full, 0)
-            g.static(gen.name, name, full, true)
-            g.ret(full.substringAfter(')'))
+            if (there) {
+                g.load(OBJECT, 0)
+                arguments(g, own.desc, target.desc, 1)
+                g.static("${target.symbol.owner!!.jvmName}\$DefaultImpls", target.name, "(L${target.symbol.owner!!.jvmName};" + target.desc.substring(1))
+                giveBack(g, target.desc, own.desc)
+            } else {
+                arguments(g, full, full, 0)
+                g.static(gen.name, name, full, true)
+                g.ret(full.substringAfter(')'))
+            }
         }
     }
 }
@@ -537,8 +572,7 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
             if (!own && parent != null && parent.ancestry.containsKey(s.owner!!) && shapes.any { it.name == shape.name && it.desc == shape.desc && parent.ancestry.containsKey(it.symbol.owner!!) }) continue
             if (shape.name + shape.desc in blocked || shape.name == name && shape.desc == desc || gen.declares(shape.name, shape.desc)) continue
             if (shape.symbol.modality == Modality.FINAL || closed(shape)) continue
-            val access = if (visibility(m) == Opcodes.ACC_PROTECTED) Opcodes.ACC_PROTECTED else PUBLIC
-            lead(access or SYNTHETIC or BRIDGE, shape.name, shape.desc, name, desc, null, null, noted, gen.throws(shape).ifEmpty { throws })
+            lead(PUBLIC or SYNTHETIC or BRIDGE, shape.name, shape.desc, name, desc, null, null, noted, gen.throws(shape).ifEmpty { throws })
         }
     }
 

@@ -85,6 +85,18 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
         }
     }
 
+    /** The code of the `finally` block whose handler of all exceptions is [t]. K2 marks both ends of it. */
+    fun finally(t: TryCatchBlockNode): IntRange {
+        val list = node.instructions
+        val start = (list.indexOf(t.handler) until list.size()).first { list[it].opcode >= 0 && list[it].opcode != Opcodes.ASTORE } + 1
+        val depth = list[start - 1].constant
+        if (!isFinallyMarker(list[start]) || depth == null) decline("finally block of an inline function")
+        val end = (start until list.size()).firstOrNull { isFinallyMarker(list[it]) && (list[it] as MethodInsnNode).name == "finallyEnd" && list[it - 1].constant == depth } ?: decline("finally block of an inline function")
+        val inside = start + 1..end - 2
+        if (node.tryCatchBlocks.any { list.indexOf(it.start) in inside }) decline("try in a finally block of an inline function")
+        return inside
+    }
+
     private fun use(owner: String) {
         if (isNameless(owner)) nameless.add(owner) else if (isHelper(owner)) problem = "helper class in an inline function"
     }
@@ -188,7 +200,6 @@ internal class InlinePlans(private val module: Module) {
             code == null && f.isSuspend -> "inline suspend function"
             code == null -> "inline body is missing"
             code.problem != null -> code.problem
-            out && code.catches -> "return through an inline function that catches"
             else -> null
         }
         if (problem != null) { if (must) decline(problem) else return null }

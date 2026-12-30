@@ -7,6 +7,7 @@ import org.jetbrains.org.objectweb.asm.Handle
 import org.jetbrains.org.objectweb.asm.Label
 import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
+import org.jetbrains.org.objectweb.asm.Type as AsmType
 import org.jetbrains.org.objectweb.asm.commons.ClassRemapper
 import org.jetbrains.org.objectweb.asm.commons.Remapper
 import org.jetbrains.org.objectweb.asm.commons.SignatureRemapper
@@ -68,25 +69,26 @@ internal class Copied(val name: String, private val bytes: ByteArray) {
 
     /**
      * Writes the class to [to] with every class in [names] under its new name.
-     * [types] has the signatures for the type parameters around it, and [tested] gives the class for `is` with one of them.
+     * [types] has the signatures for the type parameters around it, and [operation] writes what depends on a reified one of them.
      */
-    fun write(to: ClassVisitor, target: Int, access: Int, names: Map<String, String>, types: Map<String, String>, tested: (String) -> String) {
+    fun write(to: ClassVisitor, target: Int, access: Int, names: Map<String, String>, types: Map<String, String>, operation: (MethodVisitor, Int, String, Int) -> Unit) {
         val own = object : ClassVisitor(API, to) {
             override fun visit(version: Int, a: Int, name: String, signature: String?, superName: String?, interfaces: Array<out String>?) = super.visit(target, access, name, signature, superName, interfaces)
             override fun visitOuterClass(owner: String, name: String?, descriptor: String?) {}
             override fun visitInnerClass(name: String, outerName: String?, innerName: String?, access: Int) { if (!isHelper(name) && name !in names.values) super.visitInnerClass(name, outerName, innerName, access) }
             override fun visitAnnotation(descriptor: String, visible: Boolean): AnnotationVisitor = Renamed(super.visitAnnotation(descriptor, visible), names)
             override fun visitMethod(access: Int, name: String, descriptor: String, signature: String?, exceptions: Array<out String>?): MethodVisitor? =
-                if (name.endsWith(FOR_INLINE)) null else super.visitMethod(access, name, descriptor, signature, exceptions)?.let { Reified(it, tested) }
+                if (name.endsWith(FOR_INLINE)) null else super.visitMethod(access, name, descriptor, signature, exceptions)?.let { Reified(it, operation) }
         }
         ClassReader(bytes).accept(ClassRemapper(own, Names(names, types)), ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
     }
 
-    /** Drops the markers of `is` with a type parameter and tests for the type that the caller gives. */
-    private class Reified(to: MethodVisitor, private val tested: (String) -> String) : MethodVisitor(API, to) {
+    /** Replaces the marked operations on a type parameter by those on the type that the caller gives. */
+    private class Reified(private val to: MethodVisitor, private val operation: (MethodVisitor, Int, String, Int) -> Unit) : MethodVisitor(API, to) {
         private var kind = -1
         private var param: String? = null
         private var next: String? = null
+        private var pending = -1
 
         /** The two constants before a marker are only known as such at the marker. */
         private fun flush() {
@@ -98,21 +100,28 @@ internal class Copied(val name: String, private val bytes: ByteArray) {
         }
 
         override fun visitInsn(opcode: Int) { flush(); if (opcode in Opcodes.ICONST_0..Opcodes.ICONST_5) kind = opcode - Opcodes.ICONST_0 else super.visitInsn(opcode) }
-        override fun visitLdcInsn(value: Any?) { if (value is String && kind >= 0 && param == null && next == null) param = value else { flush(); super.visitLdcInsn(value) } }
+        override fun visitLdcInsn(value: Any?) {
+            val t = next
+            if (t != null && pending == 4 && value is AsmType) { next = null; operation(to, 4, t, Opcodes.LDC) }
+            else if (value is String && kind >= 0 && param == null && next == null) param = value
+            else { flush(); super.visitLdcInsn(value) }
+        }
         override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, isInterface: Boolean) {
-            if (name == "needClassReification") decline("class reification")
+            // Every class gets a copy, also one without such operations.
+            if (name == "needClassReification") return flush()
             if (name != "reifiedOperationMarker") { flush(); return super.visitMethodInsn(opcode, owner, name, descriptor, isInterface) }
-            if (kind != 3) decline("class reification")
-            next = tested(param!!)
+            if (kind !in 0..4) decline("class reification")
+            next = param!!
+            pending = kind
             kind = -1
             param = null
         }
         override fun visitTypeInsn(opcode: Int, type: String) {
             val t = next
             if (t == null) { flush(); return super.visitTypeInsn(opcode, type) }
-            if (opcode != Opcodes.INSTANCEOF) decline("class reification")
+            if (opcode == Opcodes.NEW || pending == 4) decline("class reification")
             next = null
-            super.visitTypeInsn(opcode, t)
+            operation(to, pending, t, opcode)
         }
         override fun visitVarInsn(opcode: Int, varIndex: Int) { flush(); super.visitVarInsn(opcode, varIndex) }
         override fun visitIntInsn(opcode: Int, operand: Int) { flush(); super.visitIntInsn(opcode, operand) }
@@ -126,7 +135,8 @@ internal class Copied(val name: String, private val bytes: ByteArray) {
         override fun visitMultiANewArrayInsn(descriptor: String, dimensions: Int) { flush(); super.visitMultiANewArrayInsn(descriptor, dimensions) }
     }
 
-    private class Names(private val names: Map<String, String>, private val types: Map<String, String>) : Remapper() {
+    /** Gives the classes in [names] their new name, also where a descriptor has them. */
+    class Names(private val names: Map<String, String>, private val types: Map<String, String> = emptyMap()) : Remapper() {
         /** The type parameters of the class itself, whose signature comes first. */
         private var own: Set<String>? = null
 

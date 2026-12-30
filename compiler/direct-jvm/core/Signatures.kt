@@ -82,7 +82,8 @@ internal class SignatureWriter(private val suppress: Boolean? = null) {
         when (val t = settled(type)) {
             is ParamType -> { generic = true; out.append('T').append(t.param.name).append(';') }
             is ClassType -> classType(t, mode, boxed)
-            is FlexType -> type(t.upper, mode, boxed)
+            // A mutable collection keeps the wildcards that the declaration of a read-only one makes needless.
+            is FlexType -> if (isRaw(t)) out.append(referenceDesc(t)) else type(if (t.lower is ClassType && t.lower.symbol !== t.upper.symbol) t.lower.with(t.upper.nullable) else t.upper, mode, boxed)
             is CapturedType -> type(if (t.nullable) t.upper.with(true) else t.upper, mode, boxed)
             else -> out.append(if (boxed) referenceDesc(t) else raw(descOf(t)))
         }
@@ -281,13 +282,13 @@ internal class Header(
     val access = (if (traits?.synchronized == true) Opcodes.ACC_SYNCHRONIZED else 0) or (if (deprecated || notes.any { it.id == "kotlin/Deprecated" }) Opcodes.ACC_DEPRECATED else 0) or if (hidden || hides(notes)) Opcodes.ACC_SYNTHETIC else 0
 
     fun write(mv: org.jetbrains.org.objectweb.asm.MethodVisitor) {
-        for (n in notes) write(n) { desc, visible -> mv.visitAnnotation(desc, visible) }
+        for (n in packed(notes)) write(n) { desc, visible -> mv.visitAnnotation(desc, visible) }
         result?.let { mv.visitAnnotation(it, false).visitEnd() }
         default?.let { v -> mv.visitAnnotationDefault().let { value(it, null, v); it.visitEnd() } }
         if (params.any { it != null } || paramNotes.any { it.isNotEmpty() }) {
             mv.visitAnnotableParameterCount(params.size, false)
             if (paramNotes.any { it.isNotEmpty() }) mv.visitAnnotableParameterCount(params.size, true)
-            paramNotes.forEachIndexed { i, list -> for (n in list) write(n) { desc, visible -> mv.visitParameterAnnotation(i, desc, visible) } }
+            paramNotes.forEachIndexed { i, list -> for (n in packed(list)) write(n) { desc, visible -> mv.visitParameterAnnotation(i, desc, visible) } }
             params.forEachIndexed { i, a -> a?.let { mv.visitParameterAnnotation(i, it, false).visitEnd() } }
         }
     }
@@ -305,6 +306,7 @@ private fun value(to: org.jetbrains.org.objectweb.asm.AnnotationVisitor, name: S
         is Note -> fill(to.visitAnnotation(name, descOf(v)), v)
         is List<*> -> to.visitArray(name).let { list -> for (e in v) value(list, null, e!!); list.visitEnd() }
         is EntryValue -> to.visitEnum(name, "L${v.enum.jvmName};", v.name)
+        is ClassName -> to.visit(name, org.jetbrains.org.objectweb.asm.Type.getObjectType(v.name))
         is ClassValue -> to.visit(name, org.jetbrains.org.objectweb.asm.Type.getType(if (v.type.symbol.value) "L${v.type.symbol.jvmName};" else raw(descOf(v.type))))
         is UnsignedValue -> to.visit(name, v.number)
         else -> to.visit(name, v)

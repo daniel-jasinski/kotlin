@@ -86,15 +86,15 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     /** The components of a record, which Kotlin reads as properties. */
     val components: List<String> get() = file.components.orEmpty()
 
-    private val own: List<TypeParam> by lazy(LazyThreadSafetyMode.PUBLICATION) { check(file.typeNotes, emptyList()); file.signature?.let { Reader(it, enclosing).params(file.typeNotes) }.orEmpty() }
+    private val own: List<TypeParam> by lazy(LazyThreadSafetyMode.PUBLICATION) { check(file.typeNotes); file.signature?.let { Reader(it, enclosing).params(file.typeNotes) }.orEmpty() }
     private val enclosing: List<TypeParam> get() = if (inner) outer!!.params else emptyList()
     override val params: List<TypeParam> by lazy(LazyThreadSafetyMode.PUBLICATION) { own + enclosing }
     override val supertypes: List<ClassType> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val signature = file.signature
-        val parents = if (signature == null) (listOfNotNull(file.superName) + file.interfaces).map { Reader("L$it;", emptyList()).supertype() } else {
+        val parents = if (signature == null) (listOfNotNull(file.superName) + file.interfaces).map { Reader("L$it;", emptyList()).supertype(0) } else {
             val reader = Reader(signature, params)
             reader.skipParams()
-            ArrayList<ClassType>().also { while (!reader.done) it.add(reader.supertype()) }
+            ArrayList<ClassType>().also { while (!reader.done) it.add(reader.supertype(it.size)) }
         }
         // K2 refuses some uses of a class that inherits from a private one of Kotlin.
         if (parents.any { it.symbol is SourceClass && it.symbol.visibility == Visibility.PRIVATE }) decline("Java class with a private Kotlin supertype")
@@ -119,7 +119,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     }
 
     /** Reads one generic signature or descriptor. Every type in it is flexible, except in [supertype]. */
-    private inner class Reader(private val text: String, private val scope: List<TypeParam>, private var at: Int = 0) {
+    private inner class Reader(private val text: String, private val scope: List<TypeParam>, private var at: Int = 0, private val strict: Boolean = marked) {
         /** Annotations inside the type that is read next, and the way from it to the current place. */
         private var notes: List<TypeNote> = emptyList()
         private var path = ""
@@ -127,7 +127,9 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         val done: Boolean get() = at >= text.length
 
         /** Reads the declared type parameters. Their bounds can mention any of them, and the class itself. */
-        fun params(notes: List<TypeNote> = emptyList()): List<TypeParam> {
+        fun params(all: List<TypeNote> = emptyList()): List<TypeParam> {
+            // What stands on a type parameter is about each of its bounds.
+            val notes = if (all.none { it.index < 0 && it.index - Int.MIN_VALUE < 256 }) all else all.flatMap { n -> (n.index - Int.MIN_VALUE).let { i -> if (n.index < 0 && i < 256) listOf(0, 1).map { TypeNote(boundIndex(i, it), "", n.note) } else listOf(n) } }
             if (text[at] != '<') return emptyList()
             at++
             val result = ArrayList<TypeParam>()
@@ -137,7 +139,8 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
                 val p = TypeParam(text.substring(at, colon), Variance.INV)
                 val index = result.size
                 result.add(p)
-                p.boundsBy { Reader(text, scope, colon).also { it.local = result }.bounds(notes, index) }
+                p.boundsBy { Reader(text, scope, colon, strict).also { it.local = result }.bounds(notes, index) }
+                p.nullnessBy { Reader(text, scope, colon, strict).also { it.local = result }.nullness(notes, index) }
                 at = colon
                 while (text[at] == ':') {
                     at++
@@ -153,10 +156,37 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
             var number = 0
             while (text[at] == ':') {
                 at++
-                if (text[at] != ':') result.add(boundIndex(param, number).let { i -> declared(type(notes, i), null, notes, i) })
+                if (text[at] != ':') result.add(boundIndex(param, number).let { i -> declared(type(notes, i), null, notes, i, strict) })
                 number++
             }
             return result.ifEmpty { listOf(flexible(Builtins.any, Builtins.anyOrNull)) }
+        }
+
+        /** What the bounds of a type parameter say about null in the types that stand for it. */
+        private fun nullness(notes: List<TypeNote>, param: Int): BoundNullness? {
+            val known = ArrayList<Pair<NullabilityQualifier?, Boolean>>()
+            var proper = false
+            var number = 0
+            while (text[at] == ':') {
+                at++
+                if (text[at] != ':') {
+                    val own = boundIndex(param, number).let { i -> notes.filter { it.index == i && it.path.isEmpty() }.map { it.note } }
+                    val name = if (text[at] == 'T') text.substring(at + 1, text.indexOf(';', at)) else null
+                    val says = nullnessOf(own) ?: NullabilityQualifier.NOT_NULL.takeIf { strict || name != null && variable(name).nullness == it }
+                    if (says == NullabilityQualifier.NOT_NULL && (name == null || variable(name).nullness == says)) proper = true
+                    known.add(says.takeIf { it != NullabilityQualifier.FORCE_FLEXIBILITY } to own.none { it.name in placed })
+                    skip()
+                }
+                number++
+            }
+            val said = known.filter { it.first != null }
+            return when {
+                said.isEmpty() -> null
+                said.none { it.second } -> BoundNullness(NullabilityQualifier.FORCE_FLEXIBILITY, false)
+                said.any { it.first == NullabilityQualifier.NOT_NULL } -> BoundNullness(NullabilityQualifier.NOT_NULL, proper)
+                said.size < known.size -> decline("bounds that differ in what they say about null")
+                else -> BoundNullness(NullabilityQualifier.NULLABLE, false)
+            }
         }
 
         fun skipParams() {
@@ -214,9 +244,10 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
             return read().also { path = before }
         }
 
-        fun type(): Type {
+        /** Reads a type inside another one, where it stands for the parameter [of] of a class. */
+        private fun type(of: TypeParam?): Type {
             val t = plain()
-            return if (notes.isEmpty()) t else enhanced(t, notes.filter { it.path == path }.map { it.note })
+            return known(t, if (notes.isEmpty()) emptyList() else notes.filter { it.path == path }.map { it.note }, strict, of)
         }
 
         private fun plain(): Type {
@@ -228,7 +259,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
                         val array = library.classOrNull(it + "Array")!!
                         return FlexType(array.plain(false), array.plain(true))
                     }
-                    val element = step("[") { type() }
+                    val element = step("[") { type(null) }
                     return FlexType(Builtins.array(element), Builtins.array(element, Variance.OUT).with(true))
                 }
                 'T' -> {
@@ -241,7 +272,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
                     val (symbol, args) = classRef()
                     val upper = ClassTypeOf(symbol, args.ifEmpty { symbol.params.map { Arg(Variance.STAR, Builtins.anyOrNull) } })
                     val mutable = readOnly[symbol.id]?.let { library.classOrNull(it) } ?: symbol
-                    val lower = ClassTypeOf(mutable, args.ifEmpty { mutable.params.map { Arg(Variance.INV, erased(it)) } })
+                    val lower = ClassTypeOf(mutable, args.ifEmpty { mutable.params.map { Arg(Variance.INV, known(erased(it), emptyList(), strict, it)) } })
                     return FlexType(lower, upper.with(true))
                 }
                 else -> {
@@ -269,7 +300,8 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
                         name += text.substring(if (name.isEmpty()) start else lastPart, at)
                         at++
                         val level = ArrayList<Arg>()
-                        while (text[at] != '>') level.add(step("${level.size};") { arg() })
+                        val params = library.classByJavaName(name)?.params.orEmpty()
+                        while (text[at] != '>') level.add(step("${level.size};") { arg(params.getOrNull(level.size)) })
                         at++
                         args.addAll(0, level)
                         lastPart = at
@@ -289,23 +321,26 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
                 }
             }
             val symbol = library.classByJavaName(name) ?: decline("missing Java class $name")
-            return symbol to if (args.size == symbol.params.size) args else emptyList()
+            if (args.size == symbol.params.size) return symbol to args
+            return symbol to emptyList()
         }
 
         private var lastPart = 0
 
-        private fun arg(): Arg = when (text[at]) {
-            '*' -> { at++; Arg(Variance.STAR, Builtins.anyOrNull) }
-            '+' -> { at++; Arg(Variance.OUT, step("*") { type() }) }
-            '-' -> { at++; Arg(Variance.IN, step("*") { type() }) }
-            else -> Arg(Variance.INV, type())
+        private fun arg(of: TypeParam?): Arg = when (text[at]) {
+            '*' -> { at++; if (!strict && of?.nullness == NullabilityQualifier.FORCE_FLEXIBILITY) decline("wildcard for a type parameter that can be null") else Arg(Variance.STAR, Builtins.anyOrNull) }
+            '+' -> { at++; Arg(Variance.OUT, step("*") { type(of) }) }
+            '-' -> { at++; Arg(Variance.IN, step("*") { type(of) }) }
+            else -> Arg(Variance.INV, type(of))
         }
 
-        fun supertype(): ClassType {
+        /** Reads the supertype [number], counted from the superclass on. */
+        fun supertype(number: Int): ClassType {
+            notes = file.typeNotes.filter { it.index == superIndex(number) && it.path.isNotEmpty() }
             val (symbol, args) = classRef()
             if (symbol.id == "kotlin/Any" && isInterface) return Builtins.any
             val mutable = readOnly[symbol.id]?.let { library.classOrNull(it) } ?: symbol
-            return ClassTypeOf(mutable, args.ifEmpty { mutable.params.map { Arg(Variance.INV, erased(it)) } })
+            return ClassTypeOf(mutable, args.ifEmpty { mutable.params.map { Arg(Variance.INV, known(erased(it), emptyList(), strict, it)) } })
         }
     }
 
@@ -313,12 +348,27 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         if (args.isEmpty()) symbol.plain(false) else ClassType(symbol, args, false)
 
     /** The type of a declaration with these annotations. Those of the [inside] of its type at the [index] can stand in front of it too. */
-    private fun declared(type: Type, annotations: List<AnnotationData>?, inside: List<TypeNote>, index: Int): Type {
-        if (type !is FlexType || annotations.isNullOrEmpty() && inside.isEmpty()) return type
+    private fun declared(type: Type, annotations: List<AnnotationData>?, inside: List<TypeNote>, index: Int, strict: Boolean): Type {
+        if (type !is FlexType) return type
         // In front of an array, an annotation of types is about the elements.
         val isArray = type.classType?.symbol?.id.let { it == "kotlin/Array" || it in primitiveArrays }
         val outside = annotations.orEmpty().filter { !isArray || !library.marksTypes(it.name) }
-        return enhanced(type, outside + inside.filter { it.index == index && it.path.isEmpty() }.map { it.note })
+        return known(type, outside + inside.filter { it.index == index && it.path.isEmpty() }.map { it.note }, strict, null)
+    }
+
+    /**
+     * A type with what its [annotations] say. Without any it is not null in
+     * code that says so for all types, for a type parameter whose bounds are
+     * not null, or for an argument that such a parameter [of] a class takes.
+     */
+    private fun known(type: Type, annotations: List<AnnotationData>, strict: Boolean, of: TypeParam?): Type {
+        val said = enhanced(type, annotations)
+        if (type !is FlexType || nullnessOf(annotations) != null) return said
+        val param = (type.lower as? ParamType)?.param
+        val firm = param?.nullness == NullabilityQualifier.NOT_NULL
+        if (!strict && !firm && of?.nullness != NullabilityQualifier.NOT_NULL) return said
+        val low = (said as FlexType).lower
+        return promised(if (low !is ParamType) within(said, low) else if (firm && !param.proper) definite(low) else low)
     }
 
     /** What annotations at one place of a Java type say about null, and about writing to a collection. */
@@ -337,15 +387,20 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     }
 
     /** Refuses what annotations say at places that this compiler does not look at. */
-    private fun check(inside: List<TypeNote>, annotations: List<AnnotationData>) {
-        if (marked) decline("nullness of a whole Java class")
-        for (n in inside) if ((n.index == BOUNDS || '.' in n.path) && (nullnessOf(n.note) != null || nullness[n.note.name] is MutabilityQualifier)) decline("annotation inside a Java type")
-        for (a in annotations) if (library.marksDefaults(a.name)) decline("nullness of a whole Java method")
+    private fun check(inside: List<TypeNote>) {
+        for (n in inside) if (('.' in n.path || n.index < 0 && n.index - Int.MIN_VALUE < 256 && (nullnessOf(n.note) != NullabilityQualifier.NOT_NULL || n.note.name in placed)) && (nullnessOf(n.note) != null || nullness[n.note.name] is MutabilityQualifier)) decline("annotation inside a Java type")
     }
 
-    /** Whether an annotation of the class or something around it changes all types in it. */
+    /** Whether types without an annotation do not admit null in the class. */
     private val marked: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        file.annotations.any { library.marksDefaults(it.name) } || (outer as? JavaClass)?.marked ?: library.marksDefaults(this.pack, isPackage = true)
+        strict(file.annotations) { (outer as? JavaClass)?.marked ?: strict(library.packageAnnotations(this.pack)) { false } }
+    }
+
+    /** Whether the [annotations] of a declaration say that its types do not admit null, or what is said [around] it. */
+    private inline fun strict(annotations: List<AnnotationData>, around: () -> Boolean): Boolean {
+        val says = annotations.mapNotNullTo(HashSet()) { library.marksDefaults(it.name) }
+        if (says.size > 1 || false in says) decline("Java code that takes back what it says about null")
+        return if (says.isEmpty()) around() else true
     }
 
     /** The type that is known to be [inner] at least, but can still be what the read-only type of [outer] allows. */
@@ -370,8 +425,9 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     private fun method(m: ClassFileMethod): FunctionSymbol {
         val symbol = FunctionSymbol(m.name)
         val inside = m.typeNotes
-        check(inside, m.annotations)
-        val reader = Reader(m.signature ?: m.desc, this.params)
+        check(inside)
+        val strict = strict(m.annotations) { marked }
+        val reader = Reader(m.signature ?: m.desc, this.params, strict = strict)
         val params = reader.params(inside)
         // Without a generic signature, the constructor of an inner class shows the instance around it.
         val types = reader.methodParams(inside).drop(if (inner && m.signature == null && m.name == "<init>") 1 else 0)
@@ -381,7 +437,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         // A generic signature of an enum or inner class constructor leaves out the synthetic parameters.
         val varargs = m.access and Opcodes.ACC_VARARGS != 0
         symbol.params = types.mapIndexed { i, t ->
-            val type = declared(t, m.paramAnnotations[i], inside, i)
+            val type = declared(t, m.paramAnnotations[i], inside, i, strict)
             val vararg = if (varargs && i == types.lastIndex) elementOf(type) else null
             Param(m.names?.getOrNull(i) ?: "p$i", type, vararg = vararg)
         }
@@ -401,7 +457,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         if (m.name == "<init>") {
             symbol.isConstructor = true
             symbol.result = self
-        } else symbol.result = declared(reader.type(inside, -1), m.annotations, inside, -1)
+        } else symbol.result = declared(reader.type(inside, -1), m.annotations, inside, -1, strict)
         PREDEFINED_FUNCTION_ENHANCEMENT_INFO_BY_SIGNATURE["$jvmName.${m.name}${m.desc}"]?.let { known ->
             symbol.params = symbol.params.mapIndexed { i, p -> known.parametersInfo.getOrNull(i)?.let { Param(p.name, qualified(p.type, it.map), vararg = p.vararg) } ?: p }
             known.returnTypeInfo?.let { symbol.result = qualified(symbol.result, it.map) }
@@ -428,7 +484,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     }
 
     /** A Java override does not say again what the declarations that it overrides say about null and about writing to collections. */
-    private fun inherit(f: FunctionSymbol): FunctionSymbol {
+    private fun inherit(f: FunctionSymbol, strict: Boolean): FunctionSymbol {
         if (f.params.all { isPrimitive(it.type) } && isPrimitive(f.result)) return f
         val above = ArrayList<Pair<FunctionSymbol, Subst>>()
         for (parent in supertypes) {
@@ -443,10 +499,10 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         }
         if (above.isEmpty()) return f
         f.params = f.params.mapIndexed { i, p ->
-            val type = inherit(p.type, above.map { (g, s) -> s(g.params[i].type) }, covariant = false)
+            val type = inherit(p.type, above.map { (g, s) -> s(g.params[i].type) }, covariant = false, strict)
             Param(p.name, type, vararg = if (p.vararg == null) null else elementOf(type))
         }
-        f.result = inherit(f.result, above.map { (g, s) -> s(g.result) }, covariant = true)
+        f.result = inherit(f.result, above.map { (g, s) -> s(g.result) }, covariant = true, strict)
         return f
     }
 
@@ -455,7 +511,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
      * They have to agree with each other and with the type itself, but a result
      * can be more precise than theirs.
      */
-    private fun inherit(own: Type, above: List<Type>, covariant: Boolean): Type {
+    private fun inherit(own: Type, above: List<Type>, covariant: Boolean, strict: Boolean): Type {
         if (isPrimitive(own)) return own
         val lower = if (own is FlexType) own.lower else own
         val upper = if (own is FlexType) own.upper else own
@@ -464,7 +520,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         if (lower is ParamType) {
             val plain = lower.param.type
             return when (nullness) {
-                NullabilityQualifier.NOT_NULL -> if (says == nullness) own else if (above.any { it is ParamType && it.definite || it is FlexType && it.lower is ParamType && it.lower.definite }) promised(definite(plain)) else plain
+                NullabilityQualifier.NOT_NULL -> if (above.any { it is ParamType && it.definite || it is FlexType && it.lower is ParamType && it.lower.definite }) promised(definite(plain)) else if (says == nullness) own else plain
                 NullabilityQualifier.NULLABLE -> plain.with(true)
                 else -> flexible(plain, plain.with(true))
             }
@@ -473,9 +529,9 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         // What a more precise result has for arguments need not be the arguments of the result above it.
         val same = !covariant || opened(own).let { mine -> above.all { alike(mine, it.with(false)) || alike(mine, it.with(true)) } }
         val args = lower.args.mapIndexed { i, a ->
-            if (a.variance == Variance.STAR) a
+            if (a.variance == Variance.STAR || !same && strict) a
             else if (!same) Arg(a.variance, opened(a.type), a.name)
-            else Arg(a.variance, inherit(a.type, above.mapNotNull { t -> t.classType?.args?.getOrNull(i)?.takeIf { it.variance != Variance.STAR }?.type }, covariant = false), a.name)
+            else Arg(a.variance, inherit(a.type, above.mapNotNull { t -> t.classType?.args?.getOrNull(i)?.takeIf { it.variance != Variance.STAR }?.type }, covariant = false, strict), a.name)
         }
         val writes = writesOf(own)
         val writable = select(above.mapNotNullTo(HashSet()) { writesOf(it) }, true, false, writes, covariant)
@@ -529,8 +585,9 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     }
 
     private val methodsByName: Map<String, List<ClassFileMethod>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        // Private methods can mention classes that the JDK does not show. An interface that declares a method of Object again adds nothing to it.
-        file.methods.filter { it.access and (Opcodes.ACC_SYNTHETIC or Opcodes.ACC_BRIDGE or Opcodes.ACC_PRIVATE) == 0 && it.name != "<clinit>" && !(isInterface && ofObject(it)) }.groupBy { it.name }
+        // Methods that nobody else can use can mention classes that the JDK does not show. An interface that declares a method of Object again adds nothing to it.
+        file.methods.filter { it.access and (Opcodes.ACC_SYNTHETIC or Opcodes.ACC_BRIDGE or Opcodes.ACC_PRIVATE) == 0 && it.name != "<clinit>" && !(isInterface && ofObject(it)) &&
+            !(file.name.startsWith("java/") && it.access and (Opcodes.ACC_PUBLIC or Opcodes.ACC_PROTECTED or Opcodes.ACC_ABSTRACT) == 0) }.groupBy { it.name }
     }
     private fun ofObject(m: ClassFileMethod): Boolean = when (m.name) {
         "toString", "hashCode" -> m.desc.startsWith("()")
@@ -551,7 +608,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
             ) return@filter false
             true
         }.onEach { m -> if (!file.name.startsWith("java/") && m.access and Opcodes.ACC_STATIC == 0 && renamers.any { renames(m, it) && hasAncestor(it) }) decline("Java method with the name of a builtin member") }
-            .map { method(it).let { f -> if (f.isStatic) f else inherit(f) } }
+            .map { method(it).let { f -> if (f.isStatic) f else inherit(f, strict(it.annotations) { marked }) } }
     }
 
     /**
@@ -608,14 +665,31 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         f.isConstructor = true
         f.result = self
         f.params = file.methods.filter { it.access and Opcodes.ACC_ABSTRACT != 0 }.sortedBy { it.name != "value" }.map { m ->
-            val type = plain(Reader(m.signature ?: m.desc, params).let { it.params(); it.methodParams(); it.type() })
+            val type = plain(Reader(m.signature ?: m.desc, params, strict = false).let { it.params(); it.methodParams(); it.type(emptyList(), -1) })
             Param(m.name, type, m.hasDefault, vararg = if (m.name == "value" && m.desc.startsWith("()[")) elementOf(type) else null)
         }
         return f
     }
 
+    /** What an annotation holds. Kotlin has properties for its methods and nothing else. */
+    private val annotationMembers: List<PropertySymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (kind != ClassKind.ANNOTATION) return@lazy emptyList()
+        val params = constructors.single().params
+        file.methods.filter { it.access and Opcodes.ACC_ABSTRACT != 0 }.map { m ->
+            PropertySymbol(m.name).also {
+                it.owner = this
+                it.origin = Origin.JAVA
+                it.type = params.first { p -> p.name == m.name }.type
+                it.getter = Accessor(m.name, m.desc)
+                it.jvmOwner = jvmName
+                it.optIn = markers(m.annotations)
+            }
+        }
+    }
+
     override fun functions(name: String): List<FunctionSymbol> {
         if (chance) decline("Java method for a builtin member by chance")
+        if (kind == ClassKind.ANNOTATION) return emptyList()
         if (!mixed) return load(name).filter { !it.isStatic }
         if (load(name).isEmpty()) hiddenAbove(name)
         return load(name).filter { !it.isStatic && !implements(it) }
@@ -673,7 +747,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         p.isOverride = true
         p.visibility = getter.visibility
         p.modality = getter.modality
-        p.type = inherit(getter.result, above.map { (q, s) -> s(q.type) }, covariant = !isVar)
+        p.type = inherit(getter.result, above.map { (q, s) -> s(q.type) }, covariant = !isVar, marked)
         p.isVar = isVar
         p.javaGetter = getter
         p.getter = Accessor(getterName, getter.jvmDesc)
@@ -703,7 +777,8 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
 
     /** The property for a field that code reaches through the class [holder]. */
     private fun field(f: ClassFileField, holder: String): PropertySymbol {
-        check(f.typeNotes, f.annotations)
+        check(f.typeNotes)
+        val strict = strict(f.annotations) { marked }
         return PropertySymbol(f.name).also {
             it.optIn = markers(f.annotations)
             it.owner = this
@@ -712,7 +787,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
             it.setterVisibility = it.visibility
             it.isVar = f.access and Opcodes.ACC_FINAL == 0
             it.isStatic = f.access and Opcodes.ACC_STATIC != 0
-            it.type = declared(Reader(f.signature ?: f.desc, params).type(f.typeNotes, -1), f.annotations, f.typeNotes, -1)
+            it.type = declared(Reader(f.signature ?: f.desc, params, strict = strict).type(f.typeNotes, -1), f.annotations, f.typeNotes, -1, strict)
                 .let { t -> if (t is FlexType && (f.access and Opcodes.ACC_ENUM != 0 || f.value is String && it.isStatic)) t.lower.with(false) else t }
             it.hasField = true
             it.fieldStatic = it.isStatic
@@ -728,7 +803,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         }
     }
 
-    override fun properties(name: String): List<PropertySymbol> = fields.filter { it.name == name && !it.isStatic } + if (mixed) implementing(name) else emptyList()
+    override fun properties(name: String): List<PropertySymbol> = fields.filter { it.name == name && !it.isStatic } + annotationMembers.filter { it.name == name } + if (mixed) implementing(name) else emptyList()
     override fun staticProperties(name: String): List<PropertySymbol> =
         fields.filter { it.name == name && it.isStatic }.onEach { if (it.constant === Unsure) decline("Java constant") }.ifEmpty { staticFields.getOrPut(name) {
             if (name == "entries" && kind == ClassKind.ENUM) listOf(entryList(this, library)) else
@@ -798,6 +873,9 @@ private fun nullnessOf(a: AnnotationData): NullabilityQualifier? {
 internal fun saysNullness(name: String): Boolean = AnnotationData("L$name;").let { nullnessOf(it); nullness[name] != Unit }
 
 /** What the annotations say together, which is nothing when they contradict each other. */
+/** Annotations that say nothing about the types that stand for a type parameter with such a bound. */
+private val placed = setOf("org/jspecify/annotations/NonNull", "org/jspecify/annotations/Nullable", "org/chromium/build/annotations/NonNull", "org/chromium/build/annotations/Nullable")
+
 private fun nullnessOf(all: List<AnnotationData>): NullabilityQualifier? = all.mapNotNullTo(HashSet()) { nullnessOf(it) }.singleOrNull()
 
 /** Whether the annotations let a collection be written, null if they do not say. */
