@@ -135,7 +135,11 @@ internal class Annotations(private val module: Module, private val resolver: (So
         if (all.any { it.site != null || !it.fits("EXPRESSION") }) decline("annotation of an expression")
     }
 
-    fun alias(a: AliasSymbol) { if (plain(a.file!!, a.node, (a.owner as SourceClass?)?.staticInside ?: a.file!!.scope, "TYPEALIAS").isNotEmpty()) decline("annotation of an alias") }
+    fun alias(a: AliasSymbol) {
+        val file = a.file!!
+        a.notes = plain(file, a.node, (a.owner as SourceClass?)?.staticInside ?: file.scope, "TYPEALIAS")
+        a.annotated = file.ast.has(file.ast.child(a.node, MODIFIER_LIST), ANNOTATION_ENTRY)
+    }
 
     fun constructor(c: SourceClass, f: FunctionSymbol) {
         if (f.node >= 0) {

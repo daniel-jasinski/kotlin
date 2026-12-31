@@ -8,8 +8,8 @@ data="$root/testData/headers"
 "${compiler[@]}" -nowarn -classpath "$KOTLIN_CP" "$data"/library/*.kt -d library
 # Gradle names modules like this. K2 leaves the name "main" out of the metadata.
 module=direct:header-check
-"${compiler[@]}" -nowarn -module-name "$module" -classpath "$KOTLIN_CP:library" "$data"/user/*.kt -d k2 & stock=$!
+"${compiler[@]}" -nowarn -module-name "$module" -classpath "$KOTLIN_CP:library" "$data"/{user,forms}/*.kt -d k2 & stock=$!
 wait $tools
-"${vm[@]}" -Xss8m -Dmodule="$module" -cp "headers.jar:core.jar:frontend.jar:$KOTLIN_CP" SelfKt "$KOTLIN_CP:$out/library" direct "$data"/user/*.kt
+"${vm[@]}" -Xss8m -Dmodule="$module" -cp "headers.jar:core.jar:frontend.jar:$KOTLIN_CP" SelfKt "$KOTLIN_CP:$out/library" direct "$data"/{user,forms}/*.kt
 wait $stock
 "${vm[@]}" -cp "headers.jar:$KOTLIN_CP" HeadersKt k2 direct

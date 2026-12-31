@@ -29,7 +29,11 @@ class ProtoSource(
     var proto: ProtoBuf.Package? = null
 
     /** Type parameters in scope. Ids are unique along the chain of enclosing declarations. */
-    inner class Scope(val own: List<TypeParam>, private val ids: IntArray, private val names: List<String>, private val parent: Scope?) {
+    inner class Scope(val own: List<TypeParam>, private val ids: IntArray, private val names: List<String>, private val parent: Scope?, private val lenient: Boolean = false) {
+        /** A class that the declaration names and the class path lacks. Only a use of the declaration needs it. */
+        var lacking: String? = null
+            private set
+
         private fun param(id: Int): TypeParam {
             for (i in ids.indices) if (ids[i] == id) return own[i]
             return parent?.param(id) ?: decline("unknown type parameter in metadata")
@@ -66,10 +70,11 @@ class ProtoSource(
                 // Encoded as a function that takes a continuation and returns Any?.
                 val continuation = args[args.size - 2].type as ClassType
                 val inputs = args.dropLast(2) + continuation.args.single().let { Arg(Variance.INV, it.type) }
-                val symbol = library.classOrNull("kotlin/coroutines/SuspendFunction${inputs.size - 1}")!!
+                val function = "kotlin/coroutines/SuspendFunction${inputs.size - 1}"
+                val symbol = if (lenient && library.isLargeFunction(function)) AbsentClass(function, inputs.size).also { lacking = function } else library.classOrNull(function)!!
                 return ClassType(symbol, inputs, p.nullable, extension(p), contexts = contexts(p))
             }
-            val symbol = library.classOrNull(id) ?: decline("missing class $id")
+            val symbol = (if (lenient && library.isLargeFunction(id)) null else library.classOrNull(id)) ?: if (lenient) AbsentClass(id, args.size).also { lacking = id } else decline("missing class $id")
             if (args.size != symbol.parameterCount) decline("different classes of one name")
             if (annotated(p) { library.isScopeMarker("L${names(it)};") }) decline("scope marker on a type")
             val written = p.abbreviatedType(table)?.takeIf { it.hasTypeAliasName() }?.let { a -> alias(this@ProtoSource.names.getQualifiedClassName(a.typeAliasName))?.let { Written(it, a.argumentList.map(::arg), a.nullable) } }
@@ -112,8 +117,8 @@ class ProtoSource(
     private fun annotated(p: ProtoBuf.Type, test: (ProtoBuf.Annotation) -> Boolean): Boolean =
         p.annotationList.any(test) || p.getExtension(BuiltInSerializerProtocol.typeAnnotation).any(test)
 
-    fun scope(params: List<ProtoBuf.TypeParameter>, parent: Scope?): Scope {
-        if (params.isEmpty()) return parent?.let { Scope(emptyList(), IntArray(0), emptyList(), it) } ?: Scope(emptyList(), IntArray(0), emptyList(), null)
+    fun scope(params: List<ProtoBuf.TypeParameter>, parent: Scope?, lenient: Boolean = false): Scope {
+        if (params.isEmpty()) return Scope(emptyList(), IntArray(0), emptyList(), parent, lenient)
         val own = params.map {
             val variance = when (it.variance) {
                 ProtoBuf.TypeParameter.Variance.IN -> Variance.IN
@@ -122,7 +127,7 @@ class ProtoSource(
             }
             TypeParam(names.getString(it.name), variance, it.reified)
         }
-        val scope = Scope(own, IntArray(params.size) { params[it].id }, own.map { it.name }, parent)
+        val scope = Scope(own, IntArray(params.size) { params[it].id }, own.map { it.name }, parent, lenient)
         for (i in params.indices) own[i].bounds = params[i].upperBounds(table).map { scope.type(it) }.ifEmpty { listOf(Builtins.anyOrNull) }
         return scope
     }
@@ -206,8 +211,9 @@ class ProtoSource(
     private val generated = setOf("hashCode", "toString", "equals")
 
     fun function(f: ProtoBuf.Function, owner: KotlinClass?): FunctionSymbol {
-        val scope = scope(f.typeParameterList, owner?.scope)
+        val scope = scope(f.typeParameterList, owner?.scope, lenient = true)
         val symbol = FunctionSymbol(names.getString(f.name))
+        symbol.lacking = scope::lacking
         symbol.owner = owner
         symbol.origin = origin
         symbol.typeParams = scope.own
@@ -253,8 +259,9 @@ class ProtoSource(
     }
 
     fun property(p: ProtoBuf.Property, owner: KotlinClass?): PropertySymbol {
-        val scope = scope(p.typeParameterList, owner?.scope)
+        val scope = scope(p.typeParameterList, owner?.scope, lenient = true)
         val symbol = PropertySymbol(names.getString(p.name))
+        symbol.lacking = scope::lacking
         symbol.owner = owner
         symbol.origin = origin
         symbol.typeParams = scope.own
@@ -363,6 +370,23 @@ internal fun builtinGetter(name: String, owner: String?): String = when {
     else -> JvmAbi.getterName(name)
 }
 
+/** Stands in a signature for a class that the class path lacks, or for a function type with too many parameters. Nothing that the program has is a value of it. */
+private class AbsentClass(id: String, arity: Int) : ClassSymbol(id, Origin.KOTLIN) {
+    override val kind get() = ClassKind.CLASS
+    override val modality get() = Modality.FINAL
+    override val visibility get() = Visibility.PUBLIC
+    override val outer: ClassSymbol? get() = null
+    override val params: List<TypeParam> = List(arity) { TypeParam("T$it", Variance.INV).also { p -> p.bounds = listOf(Builtins.anyOrNull) } }
+    override val supertypes: List<ClassType> get() = emptyList()
+    override val constructors: List<FunctionSymbol> get() = emptyList()
+    override fun functions(name: String): List<FunctionSymbol> = emptyList()
+    override fun properties(name: String): List<PropertySymbol> = emptyList()
+    override fun nested(name: String): ClassSymbol? = null
+    override val companion: ClassSymbol? get() = null
+    override val memberNames: Set<String> get() = emptySet()
+    override val jvmName: String get() = id.replace('.', '$')
+}
+
 class KotlinClass(id: String, private val source: ProtoSource, private val proto: ProtoBuf.Class, private val library: Library) :
     ClassSymbol(id, source.origin) {
     override val outer: ClassSymbol? by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -452,7 +476,7 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
             val name = source.names.getString(a.name)
             val inner = source.scope(a.typeParameterList, scope)
             name to AliasSymbol("$id.$name", inner.own) { source.aliased(a.expandedType(source.table), inner) }
-                .also { it.owner = this; it.optIn = source.optIn(a); it.scopeMarkers = source.scopeMarkers(a); it.visibility = source.visibility(a.flags) }
+                .also { it.owner = this; it.needs = { source.optIn(a) }; it.marks = { source.scopeMarkers(a) }; it.visibility = source.visibility(a.flags) }
         }
     }
     override fun alias(name: String): AliasSymbol? = if (proto.typeAliasCount == 0) null else aliases[name]

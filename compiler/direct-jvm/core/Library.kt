@@ -34,8 +34,14 @@ class AliasSymbol(val id: String, val params: List<TypeParam>, expand: () -> Typ
 
     /** The class that declares the alias. */
     var owner: ClassSymbol? = null
-    var optIn: List<String> = emptyList()
-    var scopeMarkers: List<String> = emptyList()
+    var needs: () -> List<String> = { emptyList() }
+    val optIn: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { needs() }
+    var marks: () -> List<String> = { emptyList() }
+    val scopeMarkers: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { marks() }
+    var notes: List<Note> = emptyList()
+
+    /** Whether the source has annotations for it, which do not all have to reach the class file. */
+    var annotated = false
     private var expanding = false
     val target: Type by lazy(LazyThreadSafetyMode.PUBLICATION) {
         if (expanding && file != null) decline("recursive alias")
@@ -151,17 +157,27 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
         return KotlinClass(id, ProtoSource(this, names, TypeTable(proto.typeTable), file, file.name, Origin.KOTLIN), proto, this)
     }
 
-    private fun functionClass(id: String): ClassSymbol? {
+    /** Whether [id] is a function type that the JVM would need an array of arguments for. */
+    fun isLargeFunction(id: String): Boolean {
+        val (prefix, kind) = functionFamily(id) ?: return false
+        return id.removePrefix(prefix).toIntOrNull()?.let { it > (if (kind >= 2) 21 else 22) } == true
+    }
+
+    private fun functionFamily(id: String): Pair<String, Int>? {
         if (!id.startsWith("kotlin/")) return null
-        val (prefix, kind) = when {
+        return when {
             id.startsWith("kotlin/Function") -> "kotlin/Function" to 0
             id.startsWith("kotlin/reflect/KFunction") -> "kotlin/reflect/KFunction" to 1
             id.startsWith("kotlin/coroutines/SuspendFunction") -> "kotlin/coroutines/SuspendFunction" to 2
             id.startsWith("kotlin/reflect/KSuspendFunction") -> "kotlin/reflect/KSuspendFunction" to 3
-            else -> return null
+            else -> null
         }
+    }
+
+    private fun functionClass(id: String): ClassSymbol? {
+        val (prefix, kind) = functionFamily(id) ?: return null
         val arity = id.removePrefix(prefix).toIntOrNull() ?: return null
-        if (arity > (if (kind >= 2) 21 else 22)) decline("large function type")
+        if (isLargeFunction(id)) decline("large function type")
         return FunctionClass(id, arity, kind, this)
     }
 
@@ -282,7 +298,7 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
             for (s in sources) for (a in s.proto!!.typeAliasList) {
                 val alias = s.names.getString(a.name)
                 val scope = s.scope(a.typeParameterList, null)
-                index[alias] = AliasSymbol("$name/$alias", scope.own) { s.aliased(a.expandedType(s.table), scope) }.also { it.optIn = s.optIn(a); it.scopeMarkers = s.scopeMarkers(a); it.visibility = s.visibility(a.flags) }
+                index[alias] = AliasSymbol("$name/$alias", scope.own) { s.aliased(a.expandedType(s.table), scope) }.also { it.needs = { s.optIn(a) }; it.marks = { s.scopeMarkers(a) }; it.visibility = s.visibility(a.flags) }
             }
             index
         }

@@ -88,6 +88,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     protected abstract fun extensionValue(p: PropertySymbol, receiver: Expr): Expr?
     protected abstract fun readProperty(p: PropertySymbol, owner: ClassType?, dispatch: Expr?, receiver: Expr?, called: Boolean = false): Expr
     protected abstract fun readLocal(l: Local): Expr
+
+    protected abstract fun callee(l: Local): Expr
     protected abstract fun canSee(s: CallableSymbol, dispatch: Expr?, visibility: Visibility = s.visibility): Boolean
 
     // ---- receivers and members ----
@@ -218,8 +220,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     private fun scopeMarkers(t: Type): Set<String> {
         val own = memberTypes(infer.zonk(t))
-        if (own.all { it.symbol.scopeMarkers.isEmpty() && it.written?.alias?.scopeMarkers.isNullOrEmpty() }) return emptySet()
-        return own.flatMapTo(HashSet()) { it.symbol.scopeMarkers + it.written?.alias?.scopeMarkers.orEmpty() }
+        if (own.all { it.symbol.scopeMarkers.isEmpty() && it.written?.alias == null }) return emptySet()
+        return own.flatMapTo(HashSet()) { c -> c.symbol.scopeMarkers + generateSequence(c.written?.alias) { (it.target as? ClassType)?.written?.alias }.flatMap { it.scopeMarkers } }
     }
 
     /**
@@ -286,7 +288,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         for (step in steps) when (step) {
             is LocalStep -> (step.scope as? LocalScope)?.let { s ->
                 yield(s.functions[name].orEmpty().filter { it.receiver == null }.map { Candidate(it, null, null, null) } + constructors(s.classes[name]))
-                s.variables[name]?.let { call(listOf(readLocal(it))) }
+                s.variables[name]?.let { call(listOf(callee(it))) }
             }
             is SelfStep -> {
                 val self = valueOf(step)
@@ -345,7 +347,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         for (step in tower()) when (step) {
             is LocalStep -> (step.scope as? LocalScope)?.let { s ->
                 yield(s.functions[name].orEmpty().filter { it.receiver != null }.map { Candidate(it, null, null, receiver) })
-                s.variables[name]?.let { v -> yield(invokeOn(readLocal(v), receiver)) }
+                s.variables[name]?.let { v -> yield(invokeOn(callee(v), receiver)) }
             }
             is SelfStep -> {
                 val self = valueOf(step)
@@ -375,7 +377,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     }
 
     /** Calls the `invoke` of an object or companion named like a function. */
-    private fun invokeObject(found: Any?): Sequence<List<Candidate>> {
+    protected fun invokeObject(found: Any?): Sequence<List<Candidate>> {
         if (found is SourceClass && !module.visible(found, scope, file)) decline("invisible class")
         val c = found as? ClassSymbol ?: return emptySequence()
         val value = objectRef((if (c.isObject) c else c.companion) ?: return emptySequence())
@@ -674,7 +676,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val t = infer.zonk(wanted)
         if (e !is Deferred) return infer.takes(wanted, e.type) || samArgument(e, wanted, fn) || suspended(e, wanted, declared) != null
         if (isBranched(e)) return t is VarType || t.classType?.symbol.let { it is FunctionClass && !it.isSuspendFunction && !it.reflective } || decline("lambda in a branch")
-        if (ast.kind(e.node) != CALLABLE_REFERENCE_EXPRESSION && (t.classType?.symbol as? FunctionClass)?.reflective == true) decline("lambda as a reference")
+        if (ast.kind(e.node) != CALLABLE_REFERENCE_EXPRESSION && (t.classType?.symbol as? FunctionClass)?.reflective == true) return false
         if (t.classType?.symbol?.isSuspendFunction == true && ast.kind(e.node) == FUNCTION) decline("anonymous function as a suspend function")
         // What a type argument of the call says about the parameter is no functional interface that a lambda could become.
         if (t !is VarType && ((declared as? FlexType)?.lower ?: declared).let { it is ParamType && it.param in fn.typeParams } && t.classType?.symbol.let { it != null && it !is FunctionClass && it.functional }) return false
@@ -772,36 +774,51 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     /** Whether the parameter takes values of every type, so that the call applies whatever the argument turns out to be. */
     private fun takesAll(a: Applied, slot: Int): Boolean = a.candidate.fn.params[slot].let { p -> (a.subst(p.vararg ?: p.type) as? VarType)?.v }.let { v -> v != null && v in a.vars && v.bounds == 0 }
 
-    /**
-     * The candidate that takes the references. K2 prefers function types to
-     * functional interfaces and then a reference that fits as it is.
-     */
-    private fun byReference(all: List<Applied>, args: List<CallArg>, types: List<Type>?): Applied {
+    /** The candidates that take the references, without those that K2 turns into something else for it when another takes them as they are. */
+    private fun byReference(all: List<Applied>, args: List<CallArg>, types: List<Type>?): List<Applied> {
         val at = args.indices.filter { isReference(args[it]) }
-        val interfaces = HashSet<Applied>()
         val fits = HashMap<Applied, Fit>()
         for (a in all) {
             val m = infer.mark()
             val fresh = apply(a.candidate, args, types)!!
-            val fit = at.maxOf { i ->
-                val wanted = given(fresh, i, args[i])
-                if (infer.zonk(wanted).classType?.let { it.symbol !is FunctionClass && samType(it) != null } == true) interfaces.add(a)
-                fit((args[i].expr as Deferred).node, wanted).also { if (it == Fit.NOT) fits[a] = it }
-            }
-            fits.putIfAbsent(a, fit)
+            val found = at.map { i -> fit((args[i].expr as Deferred).node, given(fresh, i, args[i])) }
+            fits[a] = if (Fit.NOT in found) Fit.NOT else found.max()
             infer.rollback(m)
         }
-        val fitting = all.filter { fits[it] != Fit.NOT }
-        fitting.singleOrNull()?.let { return it }
-        val plain = fitting.filter { it !in interfaces }
-        if (plain.isNotEmpty() && plain.size < fitting.size && plain.any { fits[it] == Fit.RESHAPED }) decline("overload by reference")
-        val best = plain.ifEmpty { fitting }
-        best.singleOrNull()?.let { return it }
-        val exact = best.filter { fits[it] == Fit.AS_IS }
-        exact.singleOrNull()?.let { return it }
-        if (exact.size != best.size) decline("overload by reference")
-        return mostSpecific(best, args, false) ?: mostSpecific(best, args, true) ?: decline("overload by reference")
+        val fitting = behindInterfaces(all.filter { fits[it] != Fit.NOT }, args)
+        return fitting.filter { fits[it] == Fit.AS_IS }.ifEmpty { fitting }
     }
+
+    /** A Kotlin function that turns an argument into a functional interface of Java gives way to any other. */
+    private fun behindInterfaces(all: List<Applied>, args: List<CallArg>): List<Applied> {
+        if (all.size < 2) return all
+        fun late(a: Applied): Boolean {
+            val fn = a.candidate.fn
+            if (fn.origin == Origin.JAVA || args.indices.none { converted(a, it, args[it]) != null }) return false
+            // K2 asks the parameter itself, so that one for any number of interfaces does not count.
+            if (args.indices.none { i -> fn.params[a.slots[i]].type.classType?.let { it.symbol.origin == Origin.JAVA && samType(it) != null } == true }) return false
+            if (fn.owner?.ancestry?.keys.orEmpty().any { it.origin == Origin.JAVA }) decline("overload on a functional interface")
+            return true
+        }
+        return all.filterNot(::late).ifEmpty { all }
+    }
+
+    /** The type that the function declares for the argument [i]. */
+    private fun declared(a: Applied, i: Int, arg: CallArg): Type = a.candidate.fn.params[a.slots[i]].let { if (it.vararg != null && !arg.spreads(it)) it.vararg else it.type }
+
+    /** The function type that stands for the functional interface which the argument [i] becomes, or null if it stays what it is. */
+    private fun converted(a: Applied, i: Int, arg: CallArg): Type? {
+        val p = declared(a, i, arg)
+        val sam = p.classType?.let { samType(it) } ?: return null
+        if (arg.expr !is Deferred) {
+            val own = infer.zonk(arg.expr.type)
+            if (infer.check { infer.takes(given(a, i, arg), own) }) return null
+            if (own.mentionsVar()) decline("overload on a functional interface")
+        }
+        return if (p is FlexType) FlexType(sam, sam.with(true)) else sam.with(admitsNull(p))
+    }
+
+    private fun converts(a: Applied, args: List<CallArg>) = a.candidate.fn.intrinsic == "sam" || args.indices.any { converted(a, it, args[it]) != null }
 
     private fun isBranched(e: Deferred): Boolean = ast.kind(e.node).let { it != LAMBDA_EXPRESSION && it != FUNCTION && it != CALLABLE_REFERENCE_EXPRESSION }
 
@@ -813,24 +830,33 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     /** The type that the argument [i] has to have. */
     private fun given(a: Applied, i: Int, arg: CallArg): Type = a.candidate.fn.params[a.slots[i]].let { p -> p.vararg?.takeIf { !arg.spreads(p) } }?.let { a.subst(it) } ?: a.paramTypes[a.slots[i]]
 
+    /** A function at the top level hides one of a library that has the same name in the same package and takes the same. */
+    private fun withoutRepeated(all: List<Applied>): List<Applied> {
+        val own = all.filter { it.candidate.fn.let { f -> f.owner == null && f.origin == Origin.SOURCE && f.visibility != Visibility.LOCAL } }
+        if (own.isEmpty()) return all
+        return all.filterNot { a ->
+            val f = a.candidate.fn
+            f.owner == null && f.origin == Origin.KOTLIN && own.any { b -> val g = b.candidate.fn; g.pack == f.pack && g.name == f.name && f.typeParams.isEmpty() && matches(g, Subst.NONE, f, Subst.NONE) && a.slots.contentEquals(b.slots) }
+        }
+    }
+
     private fun specific(all: List<Applied>, args: List<CallArg>, types: List<Type>?): Applied {
         if (all.size == 1) return all[0]
-        val distinct = all.distinctBy { it.candidate.fn }
+        val distinct = withoutRepeated(all.distinctBy { it.candidate.fn })
         if (distinct.size == 1) return distinct[0]
         if (args.any { a -> a.expr.let { it is Deferred && isBranched(it) } }) decline("overload by a lambda in a branch")
-        if (args.any(::isReference)) {
-            return byReference(distinct, args, types)
+        var left = if (args.any(::isReference)) byReference(distinct, args, types) else behindInterfaces(distinct, args)
+        left.singleOrNull()?.let { return it }
+        (mostSpecific(left, args, false) ?: mostSpecific(left, args, true))?.let { return it }
+        val plain = left.filterNot { converts(it, args) }
+        if (plain.isNotEmpty() && plain.size < left.size) {
+            left = plain
+            (left.singleOrNull() ?: mostSpecific(left, args, false) ?: mostSpecific(left, args, true))?.let { return it }
         }
-        for ((i, arg) in args.withIndex()) if (arg.expr is Deferred) {
-            val wanted = distinct.map { infer.zonk(given(it, i, arg)) }
-            fun interfaces(java: Boolean) = wanted.any { t -> t.classType?.symbol.let { it != null && it !is FunctionClass && (it.origin == Origin.JAVA) == java && it.functional } }
-            if (interfaces(true) && wanted.any { it is VarType || it.isClass("kotlin/Any") }) decline("overload on a functional interface")
-            if (interfaces(false) && wanted.any { it.classType?.symbol is FunctionClass } && distinct.any { unfilled(it) > 0 }) decline("overload on a functional interface")
-        }
-        mostSpecific(distinct, args, false)?.let { return it }
-        mostSpecific(distinct, args, true)?.let { return it }
-        if (distinct.none { it.candidate.fn.lambdaOverload }) decline("ambiguous call: ${distinct[0].candidate.fn.name}")
-        val fitting = byLambdaResult(distinct, args, types)
+        if (plain.isEmpty()) mostSpecific(left, args, false, true)?.let { return it }
+        if (args.any(::isReference)) decline("overload by reference")
+        if (left.none { it.candidate.fn.lambdaOverload }) decline("ambiguous call: ${left[0].candidate.fn.name}")
+        val fitting = byLambdaResult(left, args, types)
         if (fitting.size == 1) return fitting[0]
         (mostSpecific(fitting, args, false) ?: mostSpecific(fitting, args, true))?.let { return it }
         return fitting.singleOrNull { !it.candidate.fn.lambdaOverload } ?: decline("overload by lambda result")
@@ -904,10 +930,10 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     protected abstract fun runsOnce(node: Int)
 
     /** The candidate at least as specific as every other. Among equals the one without varargs and with fewer defaults wins. */
-    private fun mostSpecific(all: List<Applied>, args: List<CallArg>, preferPlain: Boolean): Applied? {
+    private fun mostSpecific(all: List<Applied>, args: List<CallArg>, preferPlain: Boolean, interfaces: Boolean = false): Applied? {
         fun generic(a: Applied) = a.candidate.fn.let { f -> if (a.candidate.alias != null) a.candidate.alias.params.isNotEmpty() else if (f.isConstructor) f.owner!!.params.isNotEmpty() else f.typeParams.isNotEmpty() }
         val best = all.filter { a ->
-            all.all { b -> a === b || if (preferPlain && (generic(a) || generic(b))) !generic(a) else noLessSpecific(a, b, args) }
+            all.all { b -> a === b || if (preferPlain && (generic(a) || generic(b))) !generic(a) else noLessSpecific(a, b, args, false) && (!interfaces || noLessSpecific(a, b, args, true)) }
         }
         fun beats(a: Applied, b: Applied): Boolean {
             val x = a.candidate.fn.params.any { it.vararg != null }
@@ -920,7 +946,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     private fun unfilled(a: Applied): Int = (a.candidate.fn.contexts until a.candidate.fn.params.size).count { it !in a.slots && a.candidate.fn.params[it].vararg == null }
 
-    private fun noLessSpecific(a: Applied, b: Applied, args: List<CallArg>): Boolean {
+    /** With [interfaces] it compares the functional interfaces that arguments become, and otherwise the function types they stand for. */
+    private fun noLessSpecific(a: Applied, b: Applied, args: List<CallArg>, interfaces: Boolean): Boolean {
         val f = a.candidate.fn
         val g = b.candidate.fn
         val alias = b.candidate.alias
@@ -931,8 +958,11 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         return infer.check {
             own.indices.all { i -> own[i].bounds.all { it == Builtins.anyOrNull || infer.sub(vars[i].type, gs(it)) } } &&
                 (f.receiver == null || g.receiver == null || infer.sub(fs(f.receiver!!), gs(g.receiver!!))) && args.indices.all { i ->
-                val p = f.params[a.slots[i]].let { if (it.vararg != null && !args[i].spreads(it)) it.vararg else it.type }
-                val q = g.params[b.slots[i]].let { if (it.vararg != null && !args[i].spreads(it)) it.vararg else it.type }
+                val x = converted(a, i, args[i])
+                val y = converted(b, i, args[i])
+                if (interfaces && (x == null || y == null)) return@all true
+                val p = if (interfaces || x == null) declared(a, i, args[i]) else x
+                val q = if (interfaces || y == null) declared(b, i, args[i]) else y
                 moreSpecific(fs(p), gs(q), args[i].expr)
             }
         }
@@ -952,15 +982,9 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             "kotlin/UShort" -> if (general == "kotlin/UByte") return true
         }
         if (arg is Deferred || memberTypesOrEmpty(arg.type).any { it.symbol is FunctionClass }) {
-            // A Kotlin function type is more specific than a functional interface.
             val a = p.classType ?: return false
             val b = q.classType ?: return false
             if (a.symbol.isSuspendFunction != b.symbol.isSuspendFunction) decline("overload on a suspend function")
-            if (a.symbol is FunctionClass && b.symbol !is FunctionClass && b.symbol.functional) {
-                val sam = samType(b)
-                if (sam != null && !(sam.args.size == a.args.size && infer.check { (0 until sam.args.size - 1).all { infer.sub(a.args[it].type, sam.args[it].type) && infer.sub(sam.args[it].type, a.args[it].type) } })) decline("overload on a functional interface")
-                return true
-            }
         }
         return false
     }
@@ -1005,8 +1029,10 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 }
                 if (postponed.size > firstLambda) {
                     // K2 settles this one first, without what the lambda will tell.
-                    if (vars.any { infer.solve(it) != null }) decline("builder inference")
-                    build(firstLambda)
+                    val first = vars.filter { infer.solve(it) != null }
+                    if (first.size > 1) decline("builder inference")
+                    if (first.isEmpty()) build(firstLambda)
+                    else if (!infer.fix(first[0], infer.solve(first[0])!!)) decline("type mismatch")
                     continue
                 }
                 // The lambda around the call can still determine these.
@@ -1081,19 +1107,19 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     /** Resolves lambdas such as that of `buildList` while the types of their inputs are open. Their bodies then say what they are. */
     private fun build(firstLambda: Int) {
         if (vague) decline("builder in a branch without a type")
-        val ready = (firstLambda until postponed.size).filter { ast.kind(postponed[it].expr.node) == LAMBDA_EXPRESSION && functionType(infer.zonk(postponed[it].wanted), null) != null }
-        if (postponed.size != firstLambda + ready.size) decline("not enough information to infer a type")
-        // An input that is nothing but an open type has no members to learn from.
-        if (ready.any { i -> functionType(infer.zonk(postponed[i].wanted), null)!!.args.dropLast(1).any { infer.zonk(it.type) is VarType } }) decline("not enough information to infer a type")
+        if ((firstLambda until postponed.size).any { ast.kind(postponed[it].expr.node) != LAMBDA_EXPRESSION || functionType(infer.zonk(postponed[it].wanted), null) == null }) decline("not enough information to infer a type")
+        // An input that is nothing but an open type has no members to learn from. Such a lambda waits for what the others say.
+        val ready = (firstLambda until postponed.size).filter { i -> functionType(infer.zonk(postponed[i].wanted), null)!!.args.dropLast(1).any { a -> infer.zonk(a.type).let { it !is VarType && variables(it).isNotEmpty() } } }
+        if (ready.isEmpty()) decline("not enough information to infer a type")
         if (ready.any { i -> functionType(infer.zonk(postponed[i].wanted), null)!!.args.dropLast(1).any { p -> infer.zonk(p.type).classType?.args.orEmpty().any { it.variance != Variance.INV && it.variance != Variance.STAR && infer.zonk(it.type) is VarType } } }) decline("projected type in builder inference")
         val lambdas = ready.map { postponed[it] }
-        while (postponed.size > firstLambda) postponed.removeLast()
+        for (i in ready.asReversed()) postponed.removeAt(i)
         val before = HashSet(builders)
         val around = outside
         outside = before
         for (p in lambdas) {
             val inputs = functionType(infer.zonk(p.wanted), null)!!.args.dropLast(1)
-            if (inputs.any { it.variance != Variance.INV || infer.zonk(it.type) is VarType }) decline("not enough information to infer a type")
+            if (inputs.any { it.variance != Variance.INV }) decline("not enough information to infer a type")
             val built = inputVars(p)
             // K2 settles `if (b) buildSet { … } else null` without the call, which it cannot.
             if (open.any { v -> v !in built && v.fixed == null && v.lowers.size > 1 && v.lowers.any { l -> infer.zonk(l).let { it is ClassType && built.any { b -> mentions(it, b) } } } }) decline("builder in a branch")
@@ -1245,6 +1271,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         frame = p.frame
         val wanted = infer.zonk(p.wanted)
         val n = p.expr.node
+        // Only what the function declares makes a functional interface of a lambda, not what a type argument turns out to be.
+        if (p.wanted is VarType && wanted.classType?.let { it.symbol !is FunctionClass && samType(it) != null } == true) decline("type mismatch")
         if (ast.kind(n) == CALLABLE_REFERENCE_EXPRESSION) {
             // Neither a type variable nor `Any` says anything about the function.
             val open = wanted is VarType || wanted.isClass("kotlin/Any")

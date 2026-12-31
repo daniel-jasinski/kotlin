@@ -17,13 +17,22 @@ internal class TypeOf(private val g: MethodGen) {
     private val saved = HashMap<TypeParam, Int>()
 
     fun write(type: Type) {
+        val whole = written(settled(type))
         val count = LinkedHashMap<TypeParam, Int>()
-        count(settled(type), false, count)
+        count(whole, false, count)
         // Type parameters that occur more than once can be in their own bounds, so they come first.
         val several = count.filter { it.value > 1 }.keys
         for (p in several) { parameter(p); saved[p] = g.alloc(OBJECT).also { g.store(PARAMETER, it) } }
         for (p in several) { g.load(PARAMETER, saved.getValue(p)); bounds(p) }
-        value(settled(type), false)
+        value(whole, false)
+    }
+
+    private fun written(t: Type): Type = when (t) {
+        is ClassType -> ClassType(t.symbol, t.args.mapIndexed { i, a ->
+            if (a.type is InterType && (a.variance == Variance.IN || t.symbol.params[i].variance == Variance.IN)) Arg(a.variance, a.type.taken) else Arg(a.variance, written(a.type))
+        }, t.nullable, t.ext, t.written, t.contexts)
+        is FlexType -> t.map(::written)
+        else -> t
     }
 
     private fun count(t: Type, inBound: Boolean, to: MutableMap<TypeParam, Int>) {

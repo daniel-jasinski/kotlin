@@ -3,6 +3,7 @@ package org.jetbrains.kotlin.direct
 import java.util.concurrent.ConcurrentHashMap
 
 internal const val OBJECT = "Ljava/lang/Object;"
+const val STRING = "Ljava/lang/String;"
 internal const val UNIT = "Lkotlin/Unit;"
 
 /** The JVM type of `Nothing?` in a signature. Code holds such a value as a plain object. */

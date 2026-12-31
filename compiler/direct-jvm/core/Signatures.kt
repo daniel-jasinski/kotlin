@@ -3,7 +3,7 @@ package org.jetbrains.kotlin.direct
 import org.jetbrains.org.objectweb.asm.Opcodes
 
 internal const val NOT_NULL = "Lorg/jetbrains/annotations/NotNull;"
-private const val NULLABLE = "Lorg/jetbrains/annotations/Nullable;"
+internal const val NULLABLE = "Lorg/jetbrains/annotations/Nullable;"
 
 /**
  * How a type argument shows the variance its class declares. Java has only
@@ -227,7 +227,7 @@ internal fun nullability(type: Type): String? {
     val t = settled(type)
     return when {
         t is ParamType -> if (t.nullable) NULLABLE else if (admitsNull(t)) null else NOT_NULL
-        t is FlexType -> if (admitsNull(t.lower)) NULLABLE else if (admitsNull(t.upper)) null else NOT_NULL
+        t is FlexType -> if (t.lower is ParamType) nullability(t.lower).takeIf { it == NULLABLE || !admitsNull(t.upper) } else if (admitsNull(t.lower)) NULLABLE else if (admitsNull(t.upper)) null else NOT_NULL
         else -> if (admitsNull(t)) NULLABLE else NOT_NULL
     }
 }

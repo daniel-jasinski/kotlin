@@ -103,6 +103,33 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         else -> false
     }
 
+    /** The parameters of lambdas that leave their types to another branch. */
+    private val hints = HashMap<Int, List<Type>>()
+
+    /** Notes what lambdas without types take, if every branch of [n] gives a lambda or nothing and those with types agree. */
+    private fun alike(n: Int) {
+        if (n in hints || !givesLambda(n)) return
+        val lambdas = ArrayList<Int>()
+        fun collect(e: Int): Boolean = e >= 0 && when (ast.kind(e)) {
+            LAMBDA_EXPRESSION -> { lambdas.add(e); true }
+            IF -> collect(ast.first(ast.child(e, THEN))) && ast.has(e, KW_ELSE) && collect(ast.first(ast.child(e, ELSE)))
+            WHEN -> ast.children(e, WHEN_ENTRY).all { collect(ast.last(it)) }
+            BLOCK, PARENTHESIZED -> collect(ast.last(e))
+            NULL, THROW, RETURN, BREAK, CONTINUE -> true
+            else -> false
+        }
+        if (!collect(n) || lambdas.size < 2) return
+        fun list(l: Int) = ast.child(ast.child(l, FUNCTION_LITERAL), VALUE_PARAMETER_LIST)
+        fun params(l: Int) = list(l).let { if (it < 0) emptyList() else ast.children(it, VALUE_PARAMETER) }
+        val (typed, open) = lambdas.partition { l -> params(l).let { it.isNotEmpty() && it.all { p -> ast.has(p, TYPE_REFERENCE) } } }
+        if (typed.isEmpty() || open.isEmpty()) return
+        val types = typed.map { l -> params(l).map { written(ast.child(it, TYPE_REFERENCE)) } }.distinct().singleOrNull() ?: decline("lambdas with different parameters in the branches")
+        for (l in open) {
+            if (params(l).size != types.size && (types.size != 1 || list(l) >= 0 || ast.has(ast.child(l, FUNCTION_LITERAL), ARROW))) decline("lambdas with different parameters in the branches")
+            hints[l] = types
+        }
+    }
+
     override fun branched(n: Int, wanted: Type): Expr = resolve(n, wanted, wanted.mentionsVar())
 
     /** Whether a call left its type to what is around it, and has nothing to say about it. */
@@ -110,17 +137,23 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     /** Resolves a whole expression, including the calls a dependent argument would leave open. With [part] a type that only the rest can tell stays open. */
     fun full(n: Int, expected: Type?, part: Boolean = false): Expr {
+        if (branches(n)) alike(n)
         val vars = open.size
         val lambdas = postponed.size
         val e = resolve(n, expected, expected == null && (part || branches(n)))
         if (e is Qualifier) return settle(instance(e))
         if (e is Deferred) {
-            e.actual = if (ast.kind(e.node) == CALLABLE_REFERENCE_EXPRESSION) reference(e.node, expected) ?: decline("callable reference") else {
+            val sam = interfaceOf(expected)
+            e.actual = if (ast.kind(e.node) == CALLABLE_REFERENCE_EXPRESSION) if (sam != null) decline("type mismatch") else reference(e.node, expected) ?: decline("callable reference")
+            else if (sam != null) {
+                val made = lambda(e.node, sam.args.dropLast(1).map { it.type }, sam.ext, sam.contexts, sam.args.last().type, false, false, sam.symbol.isSuspendFunction)
+                SamOrLambda(convertOrDecline(made, sam), infer.zonk(expected!!).with(false))
+            } else {
                 val shape = expected?.let { shape(it) }
                 val target = shape ?: expected?.let { functionType(infer.zonk(it), null) }
                 if (target != null && expected !== casting && (shape != null || target === expected?.classType && target.symbol is FunctionClass))
                     lambda(e.node, target.args.dropLast(1).map { if (it.variance == Variance.STAR) decline("star function") else it.type }, target.ext, target.contexts, target.args.last().type, false, false, target.symbol.isSuspendFunction)
-                else lambda(e.node, null, false, 0, null, false, false, false)
+                else lambda(e.node, hints[e.node], false, 0, null, false, false, false)
             }
             complete(vars, lambdas)
             return settle(e.actual!!)
@@ -129,6 +162,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         complete(vars, lambdas)
         return settle(e)
     }
+
+    /** The function type for the functional interface that is [expected] of a lambda which is no argument. A reference does not become one there. */
+    private fun interfaceOf(expected: Type?): ClassType? = expected?.takeIf { it !== casting }?.let { infer.zonk(it) as? ClassType }?.let(::samType)
 
     private fun settle(e: Expr): Expr {
         e.type = infer.approximate(infer.zonk(e.type), true)
@@ -145,8 +181,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val inline = of is FunctionSymbol && of.isInline
         val local = generateSequence(of.owner) { it.outer }.any { it is SourceClass && it.home != null }
         if (!local && (of.visibility != Visibility.PRIVATE || inline) && of.visibility != Visibility.LOCAL) return denoted(t)
-        // The class can mention the type parameters of the function, which mean nothing to its callers.
-        if (of.typeParams.isNotEmpty() && t.classType?.symbol.let { it is SourceClass && it.home != null }) {
+        // The class can mention the type parameters of the function, which mean nothing to its callers. One around the function cannot.
+        if (of.typeParams.isNotEmpty() && generateSequence(of.owner) { it.outer }.none { it === t.classType?.symbol } && t.classType?.symbol.let { it is SourceClass && it.home != null }) {
             // Calls that go through the overridden function do not see the class.
             if (of !is FunctionSymbol || !of.isOverride) decline("local class as the type of a generic declaration")
             of.localResult = true
@@ -158,16 +194,27 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     /** A declaration cannot have a type that nobody can write. Several types at once become what they have in common. */
     private fun declared(t: Type): Type = when (t) {
         is InterType -> declared(infer.common(t))
-        is ClassType -> if (t.args.none { it.variance != Variance.STAR && declared(it.type) !== it.type }) t else ClassType(t.symbol, t.args.mapIndexed { i, a ->
-            val inner = if (a.variance == Variance.STAR) a.type else declared(a.type)
-            if (inner === a.type) a else when {
-                a.variance == Variance.IN || t.symbol.params[i].variance == Variance.IN -> decline("intersection type of a declaration")
-                a.variance == Variance.OUT || t.symbol.params[i].variance == Variance.OUT -> Arg(a.variance, inner)
-                else -> Arg(Variance.OUT, inner)
+        is ClassType -> t.args.mapIndexed { i, a ->
+            val takes = a.variance == Variance.IN || t.symbol.params[i].variance == Variance.IN
+            // What several types compared to one another have in common is such a type again, without end.
+            if (takes && a.type is InterType) contravariant(a.variance, a.type)
+            else {
+                val inner = if (a.variance == Variance.STAR) a.type else declared(a.type)
+                if (inner === a.type) a else when {
+                    takes -> decline("intersection type of a declaration")
+                    a.variance == Variance.OUT || t.symbol.params[i].variance == Variance.OUT -> Arg(a.variance, inner)
+                    else -> Arg(Variance.OUT, inner)
+                }
             }
-        }, t.nullable, t.ext, contexts = t.contexts)
+        }.let { args -> if (args.indices.all { args[it] === t.args[it] }) t else ClassType(t.symbol, args, t.nullable, t.ext, contexts = t.contexts) }
         is FlexType -> t.map { declared(it) }
         else -> t
+    }
+
+    /** What takes values of several types at once takes nothing that has a type of its own. K2 says so with `*` only for numbers. */
+    private fun contravariant(variance: Variance, of: InterType): Arg {
+        if (of.isImpossible) return Arg(Variance.STAR, Builtins.anyOrNull)
+        return Arg(variance, of.taken)
     }
 
     private fun denoted(t: Type): Type = when (t) {
@@ -276,8 +323,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val stated = if (contract) contractCall(ast, n) else -1
         ast.each(n) { s ->
             if (s == stated) return@each
-            // Dead statements are resolved like others. The value of a dead one would have to be ignored.
-            if (flow.dead && asValue && s == last && expected != Builtins.unit) decline("unreachable value")
+            // Dead statements are resolved like others. The value of a dead one says nothing about the type of the block.
+            if (flow.dead && asValue && s == last && expected != Builtins.unit && (expected == null || dependent || expected.mentionsVar())) decline("unreachable value")
             if (asValue && s == last && isExpression(s)) {
                 val e = value(s, expected, dependent)
                 body.add(e.also { it.line = lineOf(s) })
@@ -373,9 +420,20 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun copied(t: Type) {
+        /** Whether the code around makes the class, or it is part of another class that this code makes. */
+        fun madeHere(c: SourceClass): Boolean {
+            val around = generateSequence(frame) { it.parent }.toList()
+            var home = c.home
+            while (home != null) {
+                val chain = generateSequence(home) { it.parent }.toList()
+                if (chain[0] in around) return true
+                home = (chain.last().owner as? SourceClass)?.let { k -> if (around.any { it.owner === k }) return true else k.home }
+            }
+            return false
+        }
         when (t) {
             is ClassType -> {
-                if (t.symbol is SourceClass && !(t.symbol.home != null && generateSequence(frame) { it.parent }.any { it === t.symbol.home }) && reach() > 0 && reachOf(t.symbol).let { it == 0 || it < 3 && reach() == 2 })
+                if (t.symbol is SourceClass && !madeHere(t.symbol) && reach() > 0 && reachOf(t.symbol).let { it == 0 || it < 3 && reach() == 2 })
                     decline("hidden type in an inline function")
                 if (generateSequence(t.symbol) { it.outer }.none { it is SourceClass && it.home != null } && !effective(t.symbol).covers(limits().effective)) decline("type hidden from an inline function")
                 for (a in t.args) if (a.variance != Variance.STAR) copied(a.type)
@@ -471,6 +529,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         p.file = file
         val (holder, getter) = delegate(ast.last(ast.child(n, PROPERTY_DELEGATE)), p, Const(null, Builtins.nothingOrNull), declared)
         val hidden = Local("$name\$delegate", holder.type, false)
+        hidden.delegates = p
         define(hidden)
         val read = getter(GetLocal(hidden, hidden.type))
         if (declared != null) convertOrDecline(read, declared)
@@ -978,7 +1037,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             operand >= 0 && target.isLambda && expected == null -> unsettled(operand, null, target).also { target.returned.add(it.type) }
             operand >= 0 && target.isLambda && infer.zonk(expected!!).mentionsVar() -> unsettled(operand, expected, target).also {
                 // What is still open can follow from the other results.
-                if (!infer.sub(it.type, expected)) decline("type mismatch")
+                if (!infer.takes(expected, it.type)) decline("type mismatch")
             }
             operand >= 0 -> convertOrDecline(full(operand, expected), expected!!)
             expected == null -> { target.returned.add(Builtins.unit); null }
@@ -1406,6 +1465,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return t
     }
 
+    /** A parameter that the default of another one names too early. It is only wrong to call it. */
+    override fun callee(l: Local): Expr = if (l.ahead) GetLocal(l, l.type) else readLocal(l)
+
     override fun readLocal(l: Local): Expr {
         l.delegate?.let { d ->
             val e = settle(delegateRead(GetLocal(d.holder, d.holder.type), d.property, Const(null, Builtins.nothingOrNull)))
@@ -1413,6 +1475,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         if (l.ahead || l.uninitialized && !l.lateinit && l !in flow.assigned) decline("variable must be initialized")
         if (l.never && flow.dead) decline("variable of the type Nothing")
+        // The code around the variable can opt in to its type without the code that uses it.
+        checkUse(listOf(l.type), if (here >= 0) here else root)
         val e = GetLocal(l, refine(l.alias.takeIf { it != null } ?: if (stable(l)) l else null, refine(if (stable(l)) l else null, l.type)))
         if (l.type == Builtins.nothingOrNull && e.type == Builtins.nothing) decline("value of an impossible type")
         flow.implied[l]?.takeIf { stable(l) && l.raced.isEmpty() }?.let { i ->
@@ -1522,7 +1586,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             is SelfStep -> selectOrNull(valueOf(step), name, forWrite)?.let { return it }
             is StaticStep -> {
                 staticProperties(step.owner, name).firstOrNull()?.let { return readProperty(it, null, null, null) }
-                if (!values) step.owner.classifier(name)?.let { return Qualifier(target(it), null, it is AliasSymbol) }
+                if (!values) step.owner.classifier(name)?.let { return Qualifier(target(it), null, it as? AliasSymbol) }
             }
             is FileStep -> {
                 val s = step.scope
@@ -1532,9 +1596,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                     val own = level.filter { it.receiver == null && supplied(it, null) }
                     if (own.size > 1) decline("ambiguous property")
                     own.singleOrNull()?.let { return topProperty(it) }
-                    if (i == at) return Qualifier(target(found!!), null, found is AliasSymbol)
+                    if (i == at) return Qualifier(target(found!!), null, found as? AliasSymbol)
                 }
-                found?.let { return Qualifier(target(it), null, it is AliasSymbol) }
+                found?.let { return Qualifier(target(it), null, it as? AliasSymbol) }
             }
         }
         return null
@@ -1561,18 +1625,18 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val props = module.properties(pack, name).filter { it.receiver == null && file.sees(it) }
             if (props.size > 1) decline("ambiguous property")
             props.singleOrNull()?.let { return readProperty(it, null, null, null) }
-            module.classifier(pack, name)?.let { return Qualifier(target(it), null, it is AliasSymbol) }
+            module.classifier(pack, name)?.let { return Qualifier(target(it), null, it as? AliasSymbol) }
             if (module.hasPackage("$pack/$name")) return Qualifier(null, "$pack/$name")
             decline("unresolved reference: $name")
         }
-        if (c.isObject) selectOrNull(ObjectRef(c), name, forWrite)?.let { return it }
         val nested = c.nested(name)
+        if (c.isObject) selectOrNull(ObjectRef(c), name, forWrite)?.let { if (nested != null && it is GetProp && it.prop.lowPriority) decline("property of low priority"); return it }
         if (q.aliased && (nested != null || c.alias(name) != null)) decline("nested class by an alias of the outer one")
         if (nested != null && c.origin == Origin.JAVA && staticProperties(c, name).isNotEmpty()) decline("field and class of one name")
         // A nested object named `entries` hides the list of entries.
         if (nested != null && name == "entries") return Qualifier(target(nested), null)
         staticProperties(c, name).firstOrNull()?.let { return readProperty(it, null, null, null) }
-        (nested ?: c.alias(name))?.let { return Qualifier(target(it), null, it is AliasSymbol) }
+        (nested ?: c.alias(name))?.let { return Qualifier(target(it), null, it as? AliasSymbol) }
         c.companion?.let { k -> if (privateTo(k)) decline("invisible companion"); selectOrNull(ObjectRef(k), name, forWrite)?.let { return it } }
         decline("unresolved reference: $name")
     }
@@ -1587,15 +1651,22 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         own.singleOrNull()?.let { return it }
         synthetic(receiver, name)?.let { return it }
         // Extensions that are members of an instance in sight, then those of the file.
+        val low = ArrayList<List<PropertySymbol>>(0)
         for (step in tower()) when (step) {
             is SelfStep -> {
                 val self = valueOf(step)
                 val found = members(infer.zonk(self.type), name) { c, n -> c.allProperties(n) }.filter { (p, _) -> p.receiver != null && canSee(p, self) }
                 for ((p, owner) in found) extensionRead(p, owner, self, receiver)?.let { return it }
             }
-            is FileStep -> for (level in step.scope.propertyLevels(name)) extensionProperty(level, receiver)?.let { return it }
+            is FileStep -> for (level in step.scope.propertyLevels(name)) {
+                val (last, first) = level.partition { it.lowPriority }
+                extensionProperty(first, receiver)?.let { return it }
+                if (last.isNotEmpty()) low.add(last)
+            }
             else -> Unit
         }
+        // One of low priority only counts if no other scope has a normal one.
+        for (level in low) extensionProperty(level, receiver)?.let { return it }
         return null
     }
 
@@ -1611,9 +1682,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val found = all.filter { p -> infer.check { extensionFor(p, holder(p)?.first, receiver) != null } }
         if (found.isEmpty()) return null
         if (found.size == 1) return extensionValue(found[0], receiver)
-        if (found.any { it.contexts > 0 }) decline("overload with context parameters")
         fun suits(p: PropertySymbol, q: PropertySymbol) = infer.check { moreSpecific(p.receiver!!, Subst.of(q.typeParams, q.typeParams.map { InferVar(it).type })(q.receiver!!), receiver) }
         val best = found.filter { p -> found.all { q -> p === q || suits(p, q) } }.let { all ->
+            if (all.size != 1 && found.any { it.contexts > 0 }) decline("overload with context parameters")
             // Of equals the one without type parameters wins.
             if (all.size == 1) all else found.filter { p -> found.all { q -> p === q || if (p.typeParams.isEmpty() && q.typeParams.isEmpty()) suits(p, q) else p.typeParams.isEmpty() } }
         }
@@ -1629,15 +1700,26 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val self = infer.zonk(receiver.type).let { if (it is LitType) it.default() else infer.captured(receiver.type) }
         if (!infer.sub(self, subst(p.receiver!!))) return null
         val values = p.contextParams.map { contextValue(subst(it.type)) ?: return null }
+        val place = use
+        if (place != null && p.typeParams.size == 1 && (infer.zonk(p.type.let(subst::invoke)) as? ClassType)?.args?.singleOrNull()?.type.let { it is VarType && it.v === vars[0] } && (subst(p.receiver!!) as? ClassType)?.args?.singleOrNull()?.type.let { it is VarType && it.definite }) {
+            // `T::class.java` is a Class of T or of its part without null, whichever its place asks for.
+            val t = subst(p.type)
+            if (place.expected != null && infer.check { infer.sub(t, place.expected) }) infer.sub(t, place.expected)
+            if (place.dependent && vars[0].fixed == null) { open.add(vars[0]); return subst to values }
+        }
         for (v in vars) if (v.fixed == null && !infer.fix(v, infer.solve(v) ?: decline("not enough information to infer a type"))) return null
         return subst to values
     }
+
+    /** What the place of a property asks of it. */
+    private class Use(val expected: Type?, val dependent: Boolean)
+    private var use: Use? = null
 
     private fun extensionRead(p: PropertySymbol, owner: ClassType?, dispatch: Expr?, receiver: Expr): Expr? {
         val m = infer.mark()
         val (subst, values) = extensionFor(p, owner, receiver) ?: run { infer.rollback(m); return null }
         if (p.delegated && p.origin == Origin.SOURCE && initializing in 0..p.node && readsNow() && (constructing?.let { p.owner === it && isBuilt(dispatch, it) } ?: (p.owner == null && p.file === file))) decline("property must be initialized")
-        checkUse(p)
+        checkUse(p, dispatch)
         checkAccessor(p, setter = false)
         reached(p, dispatch, receiver)
         if (limits().limited) copied(p)
@@ -1725,9 +1807,17 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return null
     }
 
-    private fun checkUse(s: CallableSymbol) {
+    private fun checkUse(s: CallableSymbol, dispatch: Expr? = null) {
         if (s is FunctionSymbol && s.isOverride && s.origin == Origin.SOURCE && s.typeParams.isNotEmpty() && s.run { result; localResult }) decline("local class as the type of a generic declaration")
-        module.checkUse(file, if (here >= 0) here else root, module.needs(s))
+        s.complete()
+        module.checkUse(file, if (here >= 0) here else root, module.needs(s, inherited = s.owner != null && dispatch?.let { infer.zonk(it.type).classType?.symbol }.let { it != null && it !== s.owner }))
+    }
+
+    /** Refuses types that the code at [n] cannot use, which come from code that can. */
+    private fun checkUse(types: List<Type>, n: Int) {
+        if (!file.optsInWithin) return
+        val needed = ArrayList<String>().also { for (t in types) markers(infer.zonk(t), it) }
+        if (needed.isNotEmpty()) module.checkUse(file, n, Needs(emptyList(), needed))
     }
 
     private fun checkAccessor(p: PropertySymbol, setter: Boolean) {
@@ -1743,7 +1833,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private var here = -1
 
     override fun readProperty(p: PropertySymbol, owner: ClassType?, dispatch: Expr?, receiver: Expr?, called: Boolean): Expr {
-        checkUse(p)
+        checkUse(p, dispatch)
         checkAccessor(p, setter = false)
         shadowed(p, dispatch)
         existing(dispatch)
@@ -1880,8 +1970,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             resolve(ast.last(n), expected, dependent, statement)
         }
         OBJECT_LITERAL -> objectLiteral(n)
-        FUNCTION -> anonymousFunction(n, expected)
-        CALLABLE_REFERENCE_EXPRESSION -> if (dependent) Deferred(n, Builtins.nothing) else reference(n, expected) ?: decline("callable reference")
+        FUNCTION -> {
+            val made = anonymousFunction(n, expected)
+            val sam = if (dependent) null else interfaceOf(expected)
+            if (sam == null) made else SamOrLambda(convertOrDecline(made, sam), infer.zonk(expected!!).with(false))
+        }
+        CALLABLE_REFERENCE_EXPRESSION -> if (dependent) Deferred(n, Builtins.nothing) else if (interfaceOf(expected) != null) decline("type mismatch") else reference(n, expected) ?: decline("callable reference")
         CLASS_LITERAL_EXPRESSION -> classLiteral(n)
         FOR, WHILE, DO_WHILE -> decline("loop as an expression")
         SUPER_EXPRESSION -> decline("super as a value")
@@ -2107,9 +2201,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (!elvis && types.any { it is LitType && !it.unsigned } && types.any { it is LitType && it.unsigned || it.classType?.symbol?.id in unsignedIntegers }) decline("literal beside an unsigned number")
         if (types.any { it is LitType } && types.any { t -> t is ParamType && t.param.bounds.any { it.classType?.symbol?.id in integers } }) decline("literal beside a type parameter")
         if (expected != null && !expected.mentionsVar() && types.all { t -> infer.sub(t, expected) }) {
-            return if (types.none { it.mentionsVar() }) infer.join(types).let { j -> if (j is InterType || j is LitType) expected else if (infer.check { infer.sub(j, expected) }) j else expected } else expected
+            return if (types.none { it.mentionsVar() }) infer.approximate(infer.joinValues(types), true).let { j -> if (j is InterType || j is LitType) expected else if (infer.check { infer.sub(j, expected) }) j else expected } else expected
         }
-        if (types.none { it.mentionsVar() }) return infer.join(types.map { infer.approximate(it, true) })
+        if (types.none { it.mentionsVar() }) return infer.approximate(infer.joinValues(types.map { infer.approximate(it, true) }), true)
         // Leave the choice to the call around the expression.
         val v = InferVar(TypeParam("K", Variance.INV).also { it.bounds = listOf(Builtins.anyOrNull) })
         open.add(v)
@@ -2314,6 +2408,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun tryExpression(n: Int, expected: Type?, dependent: Boolean, statement: Boolean): Expr {
         val asValue = !statement
+        if (asValue && (givesLambda(ast.child(n, BLOCK)) || ast.children(n, CATCH).any { givesLambda(ast.child(it, BLOCK)) }) && interfaceOf(expected) != null) decline("lambda in a try for a functional interface")
         val before = flow
         val changed = assignedNames(ast, n)
         val jumps = loops.map { Triple(it, it.broken, it.continued) }
@@ -2381,7 +2476,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun selector(receiver: Expr, right: Int, expected: Type?, dependent: Boolean): Expr = when (ast.kind(right)) {
-        REFERENCE_EXPRESSION -> selectName(receiver, ast.name(right))
+        REFERENCE_EXPRESSION -> {
+            use = Use(expected, dependent)
+            try { selectName(receiver, ast.name(right)) } finally { use = null }
+        }
         CALL_EXPRESSION -> call(right, receiver, expected, dependent)
         else -> decline("selector ${kindNames[ast.kind(right)]}")
     }
@@ -2489,10 +2587,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun qualifiedLevels(q: Qualifier, name: String): Sequence<List<Candidate>> = sequence {
         val c = q.symbol
         if (c == null) {
-            yield(module.functions(q.pack!!, name).filter { it.receiver == null && file.sees(it) }.map { Candidate(it, null, null, null) } + constructors(module.classifier(q.pack, name)))
+            val found = module.classifier(q.pack!!, name)
+            yield(module.functions(q.pack, name).filter { it.receiver == null && file.sees(it) }.map { Candidate(it, null, null, null) } + constructors(found))
             val values = module.properties(q.pack, name).filter { it.receiver == null && file.sees(it) }.map { readProperty(it, null, null, null) }
             yield(values.flatMap { invokeOn(it, null) })
             for (v in values) yieldAll(outerInvokes(v))
+            yieldAll(invokeObject(found))
             return@sequence
         }
         if (q.aliased && (c.nested(name) != null || c.alias(name) != null)) decline("nested class by an alias of the outer one")
@@ -2501,6 +2601,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         c.nested(name)?.let { if (!it.inner) yield(constructors(it.also { k -> if (!module.visible(k, scope, file)) decline("invisible class") })) }
         c.alias(name)?.let { yield(constructors(it)) }
         for (p in staticProperties(c, name)) readProperty(p, null, null, null).let { yield(invokeOn(it, null)); yieldAll(outerInvokes(it)) }
+        yieldAll(invokeObject(c.nested(name)?.takeIf { !it.inner }))
         val self = if (c.isObject) c else c.companion
         if (self != null && privateTo(self)) decline("invisible companion")
         if (self != null) yieldAll(levels(name, ObjectRef(self)))
@@ -2583,7 +2684,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun unsafely(fn: FunctionSymbol, a: Applied) {
         val (given, from) = when (val e = a.candidate.dispatch?.real) { is Call -> e.fn.result to e.dispatch; is GetProp -> e.prop.type to e.dispatch; else -> return }
         if (given !is ParamType || from == null || infer.zonk(from.type).classType?.args.orEmpty().none { it.variance != Variance.INV }) return
-        val open = infer.zonk(a.candidate.dispatch.type).classType?.args.orEmpty().any { it.variance != Variance.INV }
+        val open = infer.zonk(from.type).classType!!.symbol.params.any { p -> p.bounds.any { b -> mentionsParam(b) { it !== p } } } || infer.zonk(a.candidate.dispatch.type).classType?.args.orEmpty().any { it.variance != Variance.INV }
         for ((i, p) in fn.owner!!.params.withIndex()) if (p.variance == Variance.OUT && fn.params.any { mentions(it.type, p) } && (open || a.candidate.owner?.args?.getOrNull(i)?.type?.classType?.args.orEmpty().any { it.variance != Variance.INV })) decline("covariant parameter of a captured type")
     }
 
@@ -2610,7 +2711,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     /** Checks that the call may use the function and its receivers. */
     private fun allowed(fn: FunctionSymbol, a: Applied, args: List<CallArg>, types: List<Type>?) {
-        checkUse(fn)
+        checkUse(fn, a.candidate.dispatch)
+        if (file.optsInWithin) (if (here >= 0) here else root).let { n -> later { checkUse(a.vars.map { it.type } + a.candidate.owner?.args.orEmpty().map { it.type } + listOfNotNull(a.candidate.receiver?.type), n) } }
         if (fn.origin == Origin.JAVA && (fn.typeParams.isNotEmpty() || fn.params.any { it.type.classType?.args.orEmpty().isNotEmpty() }) && a.candidate.dispatch?.let { isRaw(infer.zonk(it.type)) } == true) decline("generic method of a raw type")
         existing(a.candidate.dispatch)
         existing(a.candidate.receiver)
@@ -2634,12 +2736,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (nesting && mixed(args.filter { it.expr !is Deferred }.map { it.expr.type })) decline("two builders in one call")
         if (fn.typeParams.isNotEmpty() && fn.receiver !is ParamType && a.candidate.receiver?.let { infer.zonk(it.type) }.let { it != null && !it.nullable && it.isClass("kotlin/Nothing") }) decline("generic call on Nothing")
         // K2 finds Nothing for `out E` from a type parameter that is still open and has a bound that names it.
-        for ((i, slot) in a.slots.withIndex()) if (slot >= 0 && fn.params[slot].type.classType?.args.orEmpty().any { it.variance == Variance.OUT && it.type is ParamType } &&
+        for ((i, slot) in a.slots.withIndex()) if (slot >= 0 && fn.params[slot].let { p -> p.vararg?.takeIf { !args[i].spreads(p) } ?: p.type }.classType?.args.orEmpty().any { it.variance == Variance.OUT && it.type is ParamType } &&
             variables(infer.zonk(args[i].expr.type)).any { v -> v.param.bounds.any { b -> mentions(b, v.param) } }) decline("projection of an open type")
         if (fn.intrinsic == "sam") single(fn.result.classType!!.symbol)?.let { checkUse(it.symbol) }
     }
 
-    private fun unset(e: Expr?): Boolean = e?.real.let { it is GetProp && it.unset }
+    private fun unset(e: Expr?): Boolean = e?.real.let { it is GetProp && it.unset || it is GetLocal && it.local.ahead }
 
     /** Whether Java says nothing about null where the type names a type parameter. */
     private fun unsaid(t: Type): Boolean = when (t) {
@@ -2809,7 +2911,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun found(v: InferVar, t: Type) {
-        if ((v.lowers + v.equals + v.uppers).none { u -> infer.zonk(u).let { infer.approximate(it, true) }.let { i -> if (i is LitType) i.default() == t else infer.check { infer.equal(i, t) } } }) decline("search for a type that is not an operand's")
+        fun same(i: Type): Boolean = if (i is LitType) i.default() == t else infer.check { infer.equal(i, t) } || infer.check { infer.sub(i, t) && infer.sub(t, i) }
+        if ((v.lowers + v.equals + v.uppers).none { u -> same(infer.approximate(infer.zonk(u), true)) }) decline("search for a type that is not an operand's")
     }
 
     /** Arguments of reified parameters must be known at run time. */
@@ -2953,6 +3056,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         // The assigned value is the last parameter, even when `set` has defaults before it.
         val list = args.mapIndexed { i, it -> CallArg(null, false, it, name == "set" && i == args.lastIndex) }
         val applied = choose(operators(name, receiver), list, null, null) ?: return null
+        if (name == "set" && args.last() is Deferred && interfaceOf(applied.paramTypes.last()) != null) decline("type mismatch")
         return finish(applied, list, expected, false, minOf(vars, open.size), minOf(lambdas, postponed.size), null)
     }
 
@@ -3299,11 +3403,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (open.isNotEmpty()) {
                 f.returned.removeAll(open)
                 if (f.returned.all { infer.zonk(it).isClass("kotlin/Nothing") }) decline("not enough information to infer a type")
-                val known = infer.join(f.returned.map { t -> infer.approximate(infer.zonk(t), true) })
+                val known = infer.approximate(infer.joinValues(f.returned.map { t -> infer.approximate(infer.zonk(t), true) }), true)
                 if (known is LitType || open.any { !infer.sub(it, known) }) decline("type mismatch")
             }
         }
-        if (result == null) f.result = infer.join(f.returned.map { infer.approximate(infer.zonk(it), true) }).let { if (it is LitType) it.default() else it }
+        if (result == null) f.result = infer.approximate(infer.joinValues(f.returned.map { infer.approximate(infer.zonk(it), true) }), true).let { if (it is LitType) it.default() else it }
         // One `return` without a value makes the lambda return Unit, and then no other can have one.
         if (f.bare && (f.explicit.any { infer.zonk(it) != Builtins.unit } || infer.zonk(f.result!!).let { it !is VarType && it != Builtins.unit })) decline("lambda returns a value or none")
         f.body = if (setup.isEmpty()) body else Block(setup + body, body.type)
@@ -3366,8 +3470,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (wanted == Builtins.unit) unbuilt(e, last)
             // K2 still wants to know what such a function returns.
             if (ends && ((e as? Block)?.body?.lastOrNull() ?: e).let { if (it is Discard) it.value else it }.let { it is Deferred || infer.zonk(it.type).classType?.symbol is FunctionClass }) decline("function for the Unit of a lambda")
-            if (flow.dead && wanted != Builtins.unit) decline("unreachable value")
-            if (flow.dead) return e
+            if (flow.dead) {
+                // A lambda that ends in a loop without an end is for Unit, but one behind code that jumps can be for nothing.
+                if (wanted != Builtins.unit) {
+                    if (ast.kind(last) != WHILE && ast.kind(last) != DO_WHILE || f.returned.isNotEmpty() || wanted != null && !infer.sub(Builtins.unit, wanted)) decline("unreachable value")
+                    f.returned.add(Builtins.unit)
+                }
+                return e
+            }
             if (wanted != null && !infer.sub(Builtins.unit, wanted)) decline("type mismatch")
             f.returned.add(Builtins.unit)
             return e
@@ -3462,11 +3572,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 val c = e.symbol ?: decline("package class literal")
                 checkUse(c)
                 if (c.id == "kotlin/Array") decline("array class literal")
-                return literal(if (c.params.isEmpty()) c.plain(false) else ClassType(c, c.params.map { Arg(Variance.STAR, Builtins.anyOrNull) }, false))
+                return literal(e.alias?.let { a -> module.instantiate(a, a.params.map { Arg(Variance.STAR, Builtins.anyOrNull) }, scope, file) as? ClassType ?: decline("class literal of an alias") } ?: if (c.params.isEmpty()) c.plain(false) else ClassType(c, c.params.map { Arg(Variance.STAR, Builtins.anyOrNull) }, false))
             }
             return bound(e, kClass)
         }
-        if (ast.kind(operand) == CALL_EXPRESSION && ast.has(operand, TYPE_ARGUMENT_LIST) && !ast.has(operand, VALUE_ARGUMENT_LIST) && !ast.has(operand, LAMBDA_ARGUMENT)) decline("generic class literal")
+        if (ast.kind(operand) == CALL_EXPRESSION && ast.has(operand, TYPE_ARGUMENT_LIST) && !ast.has(operand, VALUE_ARGUMENT_LIST) && !ast.has(operand, LAMBDA_ARGUMENT)) return literal(arrayType(module, ast, operand, scope, ::typeAt))
         if (ast.kind(operand) == DOT_QUALIFIED_EXPRESSION && ast.last(operand).let { ast.has(it, TYPE_ARGUMENT_LIST) && !ast.has(it, VALUE_ARGUMENT_LIST) && !ast.has(it, LAMBDA_ARGUMENT) }) decline("generic class literal")
         return bound(full(operand, null), kClass)
     }
@@ -3603,20 +3713,26 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         val c: ClassSymbol
         val type: ClassType
+        // A member of a class with projected arguments must not mention its type parameters.
+        fun checkStars(c: ClassSymbol, args: List<Arg>) {
+            if (args.any { it.variance != Variance.INV } && c.allFunctions(name).map { it.symbol }.plus(c.allProperties(name).map { it.symbol }).any { s ->
+                    s.owner!!.params.isNotEmpty() && (listOfNotNull(s.receiver) + (if (s is FunctionSymbol) s.params.map { it.type } + s.result else listOf((s as PropertySymbol).type))).any { t -> Subst.of(s.owner!!.params, s.owner!!.params.map { Builtins.unit })(t) != t }
+                }) decline("projected type argument")
+        }
         if (e is Qualifier) {
             c = e.symbol ?: decline("package reference")
             if (c.isObject && !nullable) return namedOnValue(settle(instance(e)), name)
-            if (c.params.isNotEmpty()) decline("reference on a raw class")
-            type = c.plain(nullable)
+            val target = e.alias?.takeIf { it.params.isEmpty() }?.target as? ClassType
+            if (c.params.isNotEmpty() && target == null) decline("reference on a raw class")
+            type = target?.with(target.nullable || nullable) as ClassType? ?: c.plain(nullable)
+            checkStars(c, type.args)
         } else {
             c = module.classifier(calleeText(left), scope) as? ClassSymbol ?: decline("generic class reference")
             val args = ast.children(ast.child(left, TYPE_ARGUMENT_LIST), TYPE_PROJECTION).map {
                 if (ast.has(it, MODIFIER_LIST)) decline("projected type argument")
                 if (ast.has(it, MUL)) Arg(Variance.STAR, Builtins.anyOrNull) else Arg(Variance.INV, typeAt(ast.child(it, TYPE_REFERENCE)))
             }
-            if (args.any { it.variance == Variance.STAR } && c.allFunctions(name).map { it.symbol }.plus(c.allProperties(name).map { it.symbol }).any { s ->
-                    s.owner!!.params.isNotEmpty() && (listOfNotNull(s.receiver) + (if (s is FunctionSymbol) s.params.map { it.type } + s.result else listOf((s as PropertySymbol).type))).any { t -> Subst.of(s.owner!!.params, s.owner!!.params.map { Builtins.unit })(t) != t }
-                }) decline("projected type argument")
+            checkStars(c, args)
             if (args.size != c.params.size || c.inner) decline("type argument count")
             type = ClassType(c, args, nullable)
             file.bodies.checkBounds(type)
@@ -3726,18 +3842,16 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val mutable = p.isVar && canSee(p, r.bound, p.setterVisibility)
         val id = "kotlin/reflect/K" + (if (mutable) "Mutable" else "") + "Property${inputs.size}"
         val t = ClassType(library.classOrNull(id)!!, (inputs + subst(p.type)).map { Arg(Variance.INV, it) }, false)
-        if (wanted != null && !infer.sub(t, wanted)) {
-            val sam = wanted.classType?.takeIf { it.symbol !is FunctionClass }?.let { samType(it) }
-            if (sam != null && infer.check { infer.sub(t, sam) }) decline("property reference as a functional interface")
-            return null
-        }
+        val c = wanted?.classType?.takeIf { it.symbol !is FunctionClass && samType(it) != null }
+        if (wanted != null && !infer.sub(t, if (c == null) wanted else samType(c)!!)) return null
         shadowed(p, r.bound)
-        return PropertyRef(p, r.bound, t).also { it.taken = r.bound?.let { b -> taken(b, p.receiver?.let(subst::invoke)) }; it.owner = r.view; it.holder = r.holder }
+        val e = PropertyRef(p, r.bound, t).also { it.taken = r.bound?.let { b -> taken(b, p.receiver?.let(subst::invoke)) }; it.owner = r.view; it.holder = r.holder }
+        return if (c == null) e else SamWrap(e, ClassType(c.symbol, c.args.map { Arg(Variance.INV, if (it.variance == Variance.STAR) Builtins.anyOrNull else it.type) }, false))
     }
 
     private fun functionReference(f: FunctionSymbol, r: Named, subst: Subst, typeArgs: List<Type>, wanted: Type?): Expr? {
         if (f.contexts > 0) decline("reference to a function with context parameters")
-        if (f.intrinsic != null && f.origin != Origin.SOURCE && f.owner == null) decline("reference to an intrinsic")
+        if (f.intrinsic != null && f.origin != Origin.SOURCE && f.owner == null && f.intrinsic != "toString" && f.intrinsic != "enumValueOf") decline("reference to an intrinsic")
         if (f.isConstructor && f.owner!!.modality.let { it == Modality.ABSTRACT || it == Modality.SEALED }) decline("instance of an abstract class")
         val self = listOfNotNull(r.self)
         val target = wanted?.let { functionType(infer.zonk(it), null) }

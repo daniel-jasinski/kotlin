@@ -24,6 +24,7 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int) {
     val localClasses = ArrayList<SourceClass>()
     val facade: String
     internal val localNames by lazy(LazyThreadSafetyMode.NONE) { LocalNames(this) }
+    internal val optsInWithin by lazy(LazyThreadSafetyMode.NONE) { optsInWithin(ast) }
     var initFrame: Frame? = null
     val annotations = ast.child(0, FILE_ANNOTATION_LIST)
 
@@ -79,7 +80,7 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int) {
                 CLASS, OBJECT_DECLARATION -> {
                     val name = ast.name(n)
                     val id = if (pack.isEmpty()) "/$name" else "$pack/$name"
-                    classes.add(SourceClass(id, this, n, null, scope, (if (pack.isEmpty()) "" else "$pack/") + name).also { module.add(it) })
+                    classes.add(SourceClass(id, this, n, null, scope, (if (pack.isEmpty()) "" else "$pack/") + Parentheses.hide(name)).also { module.add(it) })
                 }
                 TYPEALIAS -> {
                     val alias = module.alias(this, n, "$pack/", scope)
@@ -114,6 +115,18 @@ internal fun fileName(name: String): String = buildString { for (c in name) appe
 
 internal fun sanitize(name: String): String = buildString { for (c in name) append(if (Character.isJavaIdentifierPart(c)) c else '_') }.let {
     if (it.isEmpty() || !Character.isJavaIdentifierStart(it[0])) "_$it" else it
+}
+
+/** The type that a class literal with type arguments names, which only an array of classes without any can have. */
+internal fun arrayType(module: Module, ast: Ast, n: Int, scope: Scope, type: (Int) -> Type): ClassType {
+    val name = ast.first(n)
+    val c = (if (ast.kind(name) == REFERENCE_EXPRESSION) module.classifier(ast.name(name), scope) else null) as? ClassSymbol
+    val argument = ast.children(ast.child(n, TYPE_ARGUMENT_LIST), TYPE_PROJECTION).singleOrNull()
+    if (c?.id != "kotlin/Array" || argument == null || ast.has(argument, MODIFIER_LIST) || ast.has(argument, MUL)) decline("generic class literal")
+    fun names(t: Type): Boolean = t is ClassType && t.symbol.id != "kotlin/Nothing" && (t.args.isEmpty() || t.symbol.id == "kotlin/Array" && t.args[0].variance == Variance.INV && names(t.args[0].type))
+    val element = type(ast.child(argument, TYPE_REFERENCE))
+    if (!names(element)) decline("generic class literal")
+    return ClassType(c, listOf(Arg(Variance.INV, element)), false)
 }
 
 internal fun annotationName(ast: Ast, n: Int): String {
@@ -430,21 +443,28 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         return names
     }
 
+    /** The first name can mean something in several scopes. The closest one where the others follow counts. */
     private fun named(ast: Ast, names: List<Int>, scope: Scope): Any? {
         fun name(i: Int) = ast.name(ast.child(names[i], REFERENCE_EXPRESSION))
-        var at = 0
-        var found: Any? = classifier(name(0), scope)
-        if (found == null && names.size > 1) {
-            var pack = name(0)
-            at = 1
-            while (at < names.lastIndex && classifier(pack, name(at)) == null) pack += "/" + name(at++)
-            found = classifier(pack, name(at))
+        fun inside(outer: Any?, from: Int): Any? {
+            var found = outer
+            for (i in from until names.size) found = when (found) {
+                is AliasSymbol -> decline("qualified type")
+                is ClassSymbol -> found.classifier(name(i))
+                else -> return null
+            }
+            return found
         }
-        while (at < names.lastIndex && found != null) {
-            at++
-            found = (found as? ClassSymbol ?: decline("qualified type")).classifier(name(at))
+        var s: Scope? = scope
+        while (s != null) {
+            inside(s.classifier(name(0)), 1)?.let { return it }
+            s = s.parent
         }
-        return found
+        if (names.size == 1) return null
+        var pack = name(0)
+        var at = 1
+        while (at < names.lastIndex && classifier(pack, name(at)) == null) pack += "/" + name(at++)
+        return inside(classifier(pack, name(at)), at + 1)
     }
 
     private fun userType(file: SourceFile, n: Int, scope: Scope): Type {
@@ -578,6 +598,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             it.visibility = visibility(file.ast, n)
             it.file = file
             it.node = n
+            it.needs = { markers(file, n, scope) }
+            it.marks = { scopeMarkers(file, n, scope) }
         }
     }
 
@@ -1048,21 +1070,25 @@ private fun completed(c: ClassSymbol, value: Type): ClassType {
     val from = (if (value is FlexType) value.lower else value) as? ClassType ?: decline("type argument count")
     val view = if (c === from.symbol) c.self else c.ancestry[from.symbol] ?: decline("type argument count")
     val found = HashMap<TypeParam, Arg>()
-    fun match(t: ClassType, u: ClassType) {
-        for ((i, a) in t.args.withIndex()) {
-            val p = a.type
-            val b = u.args[i]
-            if (!mentions(p, c)) continue
-            if (a.variance != Variance.INV) decline("type argument count")
-            val given = if (p.nullable && b.type.nullable) Arg(b.variance, b.type.with(false)) else if (p.nullable) decline("type argument count") else b
-            when {
-                p is ParamType -> if (found.put(p.param, given).let { it != null && it != given }) decline("type argument count")
-                p is ClassType && given.variance == Variance.INV && (given.type as? ClassType)?.symbol === p.symbol -> match(p, given.type)
-                else -> decline("type argument count")
+    // What an argument says nothing about can still follow from another one.
+    fun match(a: Arg, b: Arg) {
+        val star = b.variance == Variance.STAR
+        val p = a.type
+        when {
+            a.variance == Variance.STAR || !mentions(p, c) -> return
+            a.variance == b.variance && a.variance != Variance.INV -> match(Arg(Variance.INV, p), Arg(Variance.INV, b.type))
+            a.variance != Variance.INV -> return
+            p.nullable && !star -> if (b.type.nullable) match(Arg(a.variance, p.with(false)), Arg(b.variance, b.type.with(false)))
+            p is ParamType && p.param in c.params -> {
+                if (p.definite) decline("type argument count")
+                if (found.put(p.param, b).let { it != null && it != b }) decline("type argument count")
             }
+            b.variance != Variance.INV || b.type.nullable -> return
+            p is ClassType -> (b.type as? ClassType)?.takeIf { it.symbol === p.symbol }?.let { t -> for (i in p.args.indices) match(p.args[i], t.args[i]) }
+            else -> decline("type argument count")
         }
     }
-    match(view, from)
+    for (i in view.args.indices) match(view.args[i], from.args[i])
     return ClassType(c, c.params.map { found[it] ?: decline("type argument count") }, false)
 }
 

@@ -190,7 +190,7 @@ class SourceClass(
                 val name = ast.name(n).ifEmpty { if (ast.modifier(n, KW_COMPANION)) "Companion" else decline("nameless class") }
                 if (kind == ENUM_ENTRY) return@each
                 if (home != null && !ast.modifier(n, KW_INNER)) decline("nested class in a local class")
-                val c = SourceClass("$id.$name", file, n, this, LazyClassScope(this, ast.modifier(n, KW_INNER)), "$jvmName\$$name", home)
+                val c = SourceClass("$id.$name", file, n, this, LazyClassScope(this, ast.modifier(n, KW_INNER)), "$jvmName\$${Parentheses.hide(name)}", home)
                 if (nestedClasses.put(name, c) != null) decline("redeclaration")
             }
         }
@@ -423,7 +423,7 @@ class SourceClass(
         if (kind != ClassKind.ENUM) return@lazy emptyList()
         ast.children(body, ENUM_ENTRY).map { n ->
             val entry = ast.name(n)
-            if (ast.has(n, CLASS_BODY)) entryClasses[entry] = SourceClass("$id.$entry", file, n, this, staticInside, "$jvmName\$$entry")
+            if (ast.has(n, CLASS_BODY)) entryClasses[entry] = SourceClass("$id.$entry", file, n, this, staticInside, "$jvmName\$${Parentheses.hide(entry)}")
             PropertySymbol(entry).also {
                 it.owner = this
                 it.file = file

@@ -17,10 +17,14 @@ class Needs(val own: List<String>, val types: List<String>) {
     companion object { val none = Needs(emptyList(), emptyList()) }
 }
 
-internal fun Module.needs(s: CallableSymbol): Needs {
-    s.needs?.let { return it }
-    val types = LinkedHashSet<String>()
-    s.owner?.let { types.addAll(it.optIn) }
+/** What the use of [s] needs. With [inherited] a value of some subclass has the member, and only the types in its signature matter. */
+internal fun Module.needs(s: CallableSymbol, inherited: Boolean = false): Needs {
+    if (inherited) return if (s.owner!!.optIn.isEmpty()) needs(s) else needed(s, emptyList())
+    return s.needs ?: needed(s, s.owner?.optIn.orEmpty()).also { s.needs = it }
+}
+
+private fun Module.needed(s: CallableSymbol, owner: List<String>): Needs {
+    val types = LinkedHashSet(owner)
     s.receiver?.let { markers(it, types) }
     for (p in s.typeParams) for (b in p.bounds) markers(b, types)
     val own = if (s.origin == Origin.SOURCE) declared(s) else s.optIn
@@ -28,12 +32,13 @@ internal fun Module.needs(s: CallableSymbol): Needs {
         is FunctionSymbol -> { for (p in s.params) markers(p.type, types); markers(s.result, types) }
         is PropertySymbol -> { for (p in s.contextParams) markers(p.type, types); markers(s.type, types) }
     }
-    return (if (own.isEmpty() && types.isEmpty()) Needs.none else Needs(own, types.toList())).also { s.needs = it }
+    return if (own.isEmpty() && types.isEmpty()) Needs.none else Needs(own, types.toList())
 }
 
 internal fun markers(t: Type, into: MutableCollection<String>) {
     if (t !is ClassType) return
     into.addAll(t.symbol.optIn)
+    t.written?.alias?.let { into.addAll(it.optIn) }
     for (a in t.args) markers(a.type, into)
 }
 
@@ -147,18 +152,20 @@ internal fun Module.checkOptions() {
 /** Refuses a use at [n] unless the code around it has every marker the use needs. */
 internal fun Module.checkUse(file: SourceFile, n: Int, needs: Needs) {
     if (needs === Needs.none) return
-    for (marker in needs.own) if (!optedIn(file, marker, n, false)) refuse(marker)
-    for (marker in needs.types) if (!optedIn(file, marker, n, true)) refuse(marker)
+    for (marker in needs.own) if (!optedIn(file, marker, n)) refuse(marker)
+    for (marker in needs.types) if (!optedIn(file, marker, n)) refuse(marker)
+}
+
+/** Whether only a part of some body in the file opts in to something, so that types get out of the code that may use them. */
+internal fun optsInWithin(ast: Ast): Boolean = ast.annotations.any { a ->
+    annotationName(ast, a).let { it == "OptIn" || it !in harmless } &&
+        generateSequence(ast.parent(a)) { ast.parent(it) }.takeWhile { it >= 0 }.any { ast.kind(it) == BLOCK || ast.kind(it) == ANNOTATED_EXPRESSION }
 }
 
 private fun refuse(marker: String): Nothing = decline(if (marker == FORBIDDEN) "deprecated declaration" else "opt-in required: $marker")
 
-/**
- * Whether the file, the declaration at [n] or one around it opts in to a
- * marker or has it. With [whole], what an expression or a local declaration
- * says about itself does not count.
- */
-private fun Module.optedIn(file: SourceFile, marker: String, n: Int, whole: Boolean): Boolean {
+/** Whether the file, the code at [n] or a declaration around it opts in to a marker or has it. */
+private fun Module.optedIn(file: SourceFile, marker: String, n: Int): Boolean {
     if (marker == FORBIDDEN) return suppressed(file, n, "DEPRECATION_ERROR")
     if (marker.replace('/', '.').replace('$', '.') in options.optIn) return true
     val ast = file.ast
@@ -166,9 +173,8 @@ private fun Module.optedIn(file: SourceFile, marker: String, n: Int, whole: Bool
     var found = false
     var at = n
     while (at >= 0) {
-        if (whole && ast.kind(at) == BLOCK) found = false
         if (!found && ast.has(at, MODIFIER_LIST) && holds(ast.child(at, MODIFIER_LIST))) found = true
-        if (!whole && ast.kind(at) == ANNOTATED_EXPRESSION && holds(at)) found = true
+        if (ast.kind(at) == ANNOTATED_EXPRESSION && holds(at)) found = true
         at = ast.parent(at)
     }
     return found || holds(file.annotations)
@@ -215,7 +221,7 @@ internal fun Module.checkMarkers(file: SourceFile, a: Int) {
     }
 }
 
-/** Whether a name in the file is that of the marker. Where two classes share a simple name, only a full name tells. */
+/** Whether a name in the file is that of the marker. Where a nested class shares the simple name, only a full name tells. */
 private fun Module.means(file: SourceFile, path: List<String>, marker: String, simple: String): Boolean {
     if (path.lastOrNull() != simple) return false
     var found = if (path.size == 1) classifier(simple, file.scope) else classifier(path[0], file.scope)?.let { first ->
@@ -223,7 +229,8 @@ private fun Module.means(file: SourceFile, path: List<String>, marker: String, s
     } ?: classifierByPath(path.joinToString("/"))
     if (path.size == 1) {
         val namesakes = allClasses().filter { it.name == simple }
-        if (namesakes.any { it.jvmName != marker }) return false
+        // A class around the use can have another of that name in it. One at the top level of some other package is not meant.
+        if (namesakes.any { it.jvmName != marker && (found == null || it.outer != null) }) return false
         // The marker can be in a class around the use.
         if (found == null) found = namesakes.singleOrNull()
     }

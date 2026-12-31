@@ -165,22 +165,29 @@ internal fun FunctionSymbol.defaultSource(i: Int): Member<FunctionSymbol>? {
 class Member<S : CallableSymbol>(val symbol: S, val owner: ClassType)
 
 internal fun substOf(t: ClassType): Subst =
-    if (t.args.isEmpty()) Subst.NONE else Subst(t.symbol.params, t.args.mapIndexed { i, a ->
-        val p = t.symbol.params[i]
-        // `Out<out T>` is `Out<T>`, and `Out<*>` is `Out` of the bound.
-        if (a.variance == Variance.INV || a.variance == Variance.OUT && p.variance == Variance.OUT) a.type
-        else capture(a, p, t).let { if (a.variance == Variance.STAR && p.variance == Variance.OUT && p.bounds.size < 2) it.upper else it }
-    })
+    if (t.args.isEmpty()) Subst.NONE else ArrayList<Type>(t.args.size).let { before ->
+        t.args.forEachIndexed { i, a ->
+            val p = t.symbol.params[i]
+            // `Out<out T>` is `Out<T>`, and `Out<*>` is `Out` of the bound.
+            before.add(if (a.variance == Variance.INV || a.variance == Variance.OUT && p.variance == Variance.OUT) a.type
+            else capture(a, p, t, before).let { if (a.variance == Variance.STAR && p.variance == Variance.OUT && p.bounds.size < 2) it.upper else it })
+        }
+        Subst(t.symbol.params, before)
+    }
 
-private fun capture(arg: Arg, param: TypeParam, t: ClassType): CapturedType {
-    val declared = param.bounds.mapNotNull { bound(it, t) }.let { if (it.size > 1 && it.all { b -> b is ClassType }) InterType(it) else it.firstOrNull() }
+/** The unknown [arg] for [param] of [t], where the parameters [before] it stand for known or captured types. */
+private fun capture(arg: Arg, param: TypeParam, t: ClassType, before: List<Type>): CapturedType {
+    val earlier = t.symbol.params.subList(0, before.size)
+    fun within(b: Type) = !mentionsParam(b) { it !== param && it !in earlier }
+    val known = Subst.of(earlier, before.toList())
+    val declared = param.bounds.mapNotNull { b -> if (b is ClassType && within(b) && !mentionsParam(b) { it === param }) known(b) else bound(b, t) }.let { if (it.size > 1 && it.all { b -> b is ClassType }) InterType(it) else it.firstOrNull() }
     val upper = when (arg.variance) {
         Variance.OUT -> arg.type
         else -> declared ?: Builtins.anyOrNull
     }
     // The bound `Enum<E>` of `E` says more about the captured type than `Enum<*>` does.
-    val exact = param.bounds.singleOrNull()?.takeIf { b -> mentionsParam(b) { it === param } && !mentionsParam(b) { it !== param } }
-    return CapturedType(arg, upper, bound = if (exact == null) null else ({ c -> Subst.of(listOf(param), listOf(c))(exact) }), real = declared != null && !admitsNull(declared))
+    val exact = param.bounds.singleOrNull()?.takeIf { b -> within(b) && (mentionsParam(b) { it === param } || arg.variance == Variance.OUT && mentionsParam(b) { true }) }
+    return CapturedType(arg, upper, bound = if (exact == null) null else ({ c -> Subst.of(earlier + param, before.take(earlier.size) + c)(exact) }), real = declared != null && !admitsNull(declared))
 }
 
 /** What the [bound] of a parameter says about an argument of [t] that is not known. */
@@ -279,6 +286,17 @@ sealed class CallableSymbol(val name: String) {
     var modality = Modality.FINAL
     var typeParams: List<TypeParam> = emptyList()
     var receiver: Type? = null
+
+    /** Names a class in the signature that the class path lacks, as far as the signature is known. */
+    var lacking: (() -> String?)? = null
+
+    /** Declines what needs the whole signature when the class path does not have all of it. */
+    fun complete() {
+        val lacking = lacking ?: return
+        if (this is FunctionSymbol) result else (this as PropertySymbol).type
+        typeParams.forEach { it.bounds }
+        lacking()?.let { decline("missing class $it") }
+    }
 
     /** The number of leading parameters that a call takes from the implicit values around it. */
     var contexts = 0
@@ -492,6 +510,9 @@ class Accessor(val base: String, val desc: String?, private val mangled: (() -> 
 class Local(val name: String, var type: Type, val isVar: Boolean) {
     /** Whether some code needs the value. */
     var used = false
+
+    /** The variable whose delegate this is. */
+    var delegates: PropertySymbol? = null
 
     /** Used by a method other than the one that declares it. */
     var crossed = false

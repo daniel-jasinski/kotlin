@@ -209,16 +209,16 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
     /** The descriptor a reader derives from the Kotlin type alone. */
     private fun plainDesc(type: Type): String? {
         val t = settled(type).classType ?: return null
-        return ClassMapperLite.mapClass(if (t.symbol is SourceClass && t.symbol.isLocal) return null else t.symbol.id.removePrefix("/"))
+        return Parentheses.hide(ClassMapperLite.mapClass(if (t.symbol is SourceClass && t.symbol.isLocal) return null else t.symbol.id.removePrefix("/")))
     }
 
-    private fun Level.contexts(params: List<Param>): List<ProtoBuf.ValueParameter.Builder> = params.map { p -> valueParam(p).also { if (p.name == "_") it.name = id("<unused var>") } }
+    private fun Level.context(p: Param): ProtoBuf.ValueParameter.Builder = valueParam(p, name = if (p.name == "_") "<unused var>" else p.name)
 
-    private fun Level.valueParam(p: Param, default: Boolean = p.default): ProtoBuf.ValueParameter.Builder {
+    private fun Level.valueParam(p: Param, default: Boolean = p.default, name: String = p.name): ProtoBuf.ValueParameter.Builder {
         val result = ProtoBuf.ValueParameter.newBuilder()
         val flags = Flags.getValueParameterFlags(p.notes.isNotEmpty(), default, p.crossinline, p.noinline)
         if (flags != result.flags) result.flags = flags
-        result.name = id(p.name)
+        result.name = id(name)
         result.setType(type(p.type))
         p.vararg?.let { result.setVarargElementType(type(it)) }
         p.constant?.let { result.setAnnotationParameterDefaultValue(value(it)) }
@@ -245,9 +245,8 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         result.name = id(f.name)
         result.setReturnType(local.type(f.result))
         for (p in f.typeParams) result.addTypeParameter(local.param(p))
+        for (p in f.params.take(f.contexts)) result.addContextReceiverType(local.type(p.type)).addContextParameter(local.context(p))
         f.receiver?.let { result.setReceiverType(local.type(it, upper = false)) }
-        for (p in f.params.take(f.contexts)) result.addContextReceiverType(local.type(p.type))
-        for (p in local.contexts(f.params.take(f.contexts))) result.addContextParameter(p)
         for (p in f.params.drop(f.contexts)) result.addValueParameter(local.valueParam(p, p.default && kind != ProtoBuf.MemberKind.DELEGATION))
         f.contract?.let { result.setContract(local.contract(it, f.contexts, f.params.size - f.contexts)) }
         val plain = buildString {
@@ -365,9 +364,9 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         result.name = id(p.name)
         result.setReturnType(local.type(p.type))
         for (t in params) result.addTypeParameter(local.param(t))
+        // The table of strings has them in the order in which K2 comes to them.
+        for (c in p.contextParams) result.addContextReceiverType(local.type(c.type)).addContextParameter(local.context(c))
         p.receiver?.let { result.setReceiverType(local.type(it, upper = false)) }
-        for (c in p.contextParams) result.addContextReceiverType(local.type(c.type))
-        for (c in local.contexts(p.contextParams)) result.addContextParameter(c)
         if (!isLocal) signature(p)?.let { result.setExtension(JvmProtoBuf.propertySignature, it) }
         if (p.jvmField && (p.owner as? SourceClass)?.let { it.companionObject && it.outer!!.isInterface } == true) result.setExtension(JvmProtoBuf.flags, JvmFlags.getPropertyFlags(true))
         for (n in p.getterNotes) result.addGetterAnnotation(annotation(n))
@@ -413,7 +412,12 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
             is Note -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.ANNOTATION; result.setAnnotation(annotation(v)) }
             is List<*> -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.ARRAY; for (e in v) result.addArrayElement(value(e!!)) }
             is EntryValue -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.ENUM; result.classId = classId(v.enum); result.enumValueId = id(v.name) }
-            is ClassValue -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.CLASS; result.classId = classId(v.type.symbol) }
+            is ClassValue -> {
+                result.type = ProtoBuf.Annotation.Argument.Value.Type.CLASS
+                val levels = generateSequence(v.type) { t -> if (t.symbol.id == "kotlin/Array") t.args[0].type as ClassType else null }.toList()
+                result.classId = classId(levels.last().symbol)
+                if (levels.size > 1) result.arrayDimensionCount = levels.size - 1
+            }
             is UnsignedValue -> return value(v.number).also { it.flags = Flags.IS_UNSIGNED.toFlags(true) }
             is Float -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.FLOAT; result.floatValue = v }
             is Double -> { result.type = ProtoBuf.Annotation.Argument.Value.Type.DOUBLE; result.doubleValue = v }
@@ -517,12 +521,13 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
     private fun Level.aliasProto(a: AliasSymbol): ProtoBuf.TypeAlias.Builder {
         val result = ProtoBuf.TypeAlias.newBuilder()
         val local = inner(a.params)
-        val flags = Flags.getTypeAliasFlags(false, visibility(a.visibility))
+        val flags = Flags.getTypeAliasFlags(a.notes.isNotEmpty(), visibility(a.visibility))
         if (flags != result.flags) result.flags = flags
         result.name = id(a.id.substringAfterLast('/').substringAfterLast('.'))
         for (p in a.params) result.addTypeParameter(local.param(p))
         result.setUnderlyingType(local.type(a.target, expand = false))
         result.setExpandedType(local.type(a.target))
+        for (n in a.notes) result.addAnnotation(annotation(n))
         return result
     }
 
@@ -548,6 +553,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
             symbol != null -> annotation(gen.cw, CLASS_KIND, if (gen.travels) STABLE or PUBLIC_ABI else STABLE, JvmProtoBufUtil.writeData(classProto(symbol), strings))
             gen.literal != null -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or (if (gen.travels) PUBLIC_ABI or (ProtoBuf.Visibility.PUBLIC_VALUE shl 8) else ProtoBuf.Visibility.LOCAL_VALUE shl 8), JvmProtoBufUtil.writeData(lambdaProto(gen.literal!!), strings))
             gen.isFacade -> annotation(gen.cw, FILE_KIND, STABLE, JvmProtoBufUtil.writeData(fileProto(gen.file), strings))
+            gen.keeps != null -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or (if (gen.keeps == Keeps.PUBLIC) PUBLIC_ABI else 0) or (ProtoBuf.Visibility.PROTECTED_VALUE shl 8), null)
             gen.travels -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or PUBLIC_ABI or (ProtoBuf.Visibility.PUBLIC_VALUE shl 8), null)
             else -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or ((if (gen.known) ProtoBuf.Visibility.PUBLIC_VALUE else ProtoBuf.Visibility.LOCAL_VALUE) shl 8), null)
         }

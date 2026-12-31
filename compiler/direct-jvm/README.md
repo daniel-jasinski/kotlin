@@ -127,10 +127,12 @@ but not its exact bytes. The known differences are:
   variables over a suspension that nothing reads any more.
 * The classes of a file form a nest, so that nothing needs the `access$`
   methods with which K2 reaches private members.
-* A class in the code of an inline function is used where it is. K2 makes
-  another one for each call.
+* A class in the code of an inline function of the module is used where it
+  is, unless it depends on a reified type argument. K2 makes another one
+  for each call.
 * The methods of lambdas have other numbers in their names.
-* There is no SMAP, so a debugger sees inlined code at its call site.
+* There is no SMAP, so a debugger sees inlined code at its call site. The
+  annotation `SourceDebugExtension` with a copy of it is missing too.
 * `InnerClasses` leaves out classes that the code only refers to.
 * `val x by ::y` and `val x by SomeObject` keep a delegate field, where K2
   adds a static `getX$delegate` method.
@@ -139,16 +141,22 @@ but not its exact bytes. The known differences are:
   public `clone`.
 * Rare classes that extend a Java collection or join two builtin
   collections get other bridges.
-* Some callable references are classes where K2 uses `invokedynamic`.
+* A reference that stands for a Kotlin functional interface, or for one of
+  Java in a public inline function, is a class for the function and another
+  one for the interface. K2 makes one class of both.
 * With `-Xlambdas=class` the fields of captured values have no generic type.
 * Metadata leaves out the parameter names in the inferred type of a
   callable reference.
 * Metadata can have overloads that a class delegates in another order.
-* A `when` over an enum with an annotated condition has no `WhenMappings` class.
+* A `when` over an enum has no `WhenMappings` class. It compares with the
+  entries themselves.
 * Metadata leaves out the annotations that Java code writes on a type when
   Kotlin code infers that type.
 * Metadata can bound the inferred type of a Java collection another way.
-* Metadata can name the alias of an inferred type where K2 has only the type.
+* Metadata can name the alias of an inferred type where K2 has only the
+  type, or have only the type where K2 names the alias.
+* Metadata leaves out the JVM signature of a function where its types already
+  give the same one, which K2 sometimes writes for an inferred alias.
 * The synthetic method for the defaults of a local function can have another
   number in its name.
 * An inline function that makes a class of its own is called when no lambda
@@ -388,7 +396,9 @@ exception in place of the listing.
 
 Run `bash headers.sh` from this directory to compare what other code can
 see of a class. K2 compiles `testData/headers/library`, then K2 and the
-direct compiler each compile `testData/headers/user` against it. Flags,
+direct compiler each compile `testData/headers/user` against it, together
+with the small programs in `testData/headers/forms`. Each of those has a
+form of code that once was refused, in a package of its own. Flags,
 generic signatures, annotations, exceptions, the bytes of the metadata
 and the `.kotlin_module` file have to be equal for all that is not
 private or synthetic. The name of the module has a character that no

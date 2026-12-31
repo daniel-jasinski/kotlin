@@ -99,7 +99,7 @@ internal class Splitting(val line: Int, val function: Boolean, val instance: Boo
 }
 
 /** Fills in the class that keeps the state of a suspend function between two suspension points. [resume] calls the function on it. */
-internal fun ClassGen.continuationClass(instance: String?, resume: (MethodGen) -> Unit) {
+internal fun ClassGen.continuationClass(instance: String?, annotated: Boolean, resume: (MethodGen) -> Unit) {
     val parent = RUNTIME + "ContinuationImpl"
     cw.visitField(Opcodes.ACC_SYNTHETIC, "result", OBJECT, null, null).visitEnd()
     if (instance != null) cw.visitField(Opcodes.ACC_FINAL or Opcodes.ACC_SYNTHETIC, "this$0", "L$instance;", null, null).visitEnd()
@@ -111,7 +111,7 @@ internal fun ClassGen.continuationClass(instance: String?, resume: (MethodGen) -
         g.special(parent, "<init>", "($CONTINUATION)V")
         g.ret(NONE)
     }
-    method(Opcodes.ACC_PUBLIC or Opcodes.ACC_FINAL, "invokeSuspend", "($OBJECT)$OBJECT", null) { g ->
+    method(Opcodes.ACC_PUBLIC or Opcodes.ACC_FINAL, "invokeSuspend", "($OBJECT)$OBJECT", null, header = if (annotated) Header(null, NULLABLE, listOf(NOT_NULL)) else null) { g ->
         g.load(OBJECT, 0)
         g.load(OBJECT, 1)
         g.mv.visitFieldInsn(Opcodes.PUTFIELD, name, "result", OBJECT)

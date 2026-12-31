@@ -44,13 +44,13 @@ internal class LocalNames(private val file: SourceFile) {
     private fun declaration(n: Int, around: String) {
         when (ast.kind(n)) {
             FUNCTION -> {
-                val own = ast.name(n).let { if (it.isEmpty()) number(around).also { own -> names[n] = own } else around + "$" + sanitize(it) }
+                val own = ast.name(n).let { if (it.isEmpty()) number(around).also { own -> names[n] = own } else around + "$" + Parentheses.hide(it) }
                 // The class that keeps the state of a suspend function.
                 if (ast.modifier(n, KW_SUSPEND)) number(own)
                 children(n, own)
             }
             PROPERTY -> {
-                val own = around + "$" + sanitize(ast.name(n))
+                val own = around + "$" + Parentheses.hide(ast.name(n))
                 // A delegated property can need a class of its own.
                 if (ast.has(n, PROPERTY_DELEGATE)) number(own)
                 children(n, own)
@@ -62,7 +62,7 @@ internal class LocalNames(private val file: SourceFile) {
     private fun walk(n: Int, around: String) {
         when (ast.kind(n)) {
             FUNCTION, PROPERTY -> declaration(n, around)
-            CLASS -> { val own = around + "$" + sanitize(ast.name(n)); names[n] = own; type(n, own) }
+            CLASS -> { val own = around + "$" + Parentheses.hide(ast.name(n)); names[n] = own; type(n, own) }
             OBJECT_LITERAL -> {
                 val body = ast.child(n, OBJECT_DECLARATION)
                 val own = number(around)

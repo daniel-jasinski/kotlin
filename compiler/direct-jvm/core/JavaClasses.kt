@@ -776,8 +776,11 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
             .map { f -> (f.owner as JavaClass).let { k -> k.method(k.methodsByName.getValue(name).first { it.desc == f.jvmDesc }) }.also { it.jvmOwner = jvmName } }
     }
 
-    private val fields: List<PropertySymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        file.fields.filter { it.access and (Opcodes.ACC_SYNTHETIC or Opcodes.ACC_PRIVATE) == 0 }.map { field(it, jvmName) }
+    private val fields = java.util.concurrent.ConcurrentHashMap<String, List<PropertySymbol>>()
+
+    /** The fields of a name. Others can have types that no code outside of the library knows. */
+    private fun fields(name: String): List<PropertySymbol> = fields.getOrPut(name) {
+        file.fields.filter { it.name == name && it.access and (Opcodes.ACC_SYNTHETIC or Opcodes.ACC_PRIVATE) == 0 }.map { field(it, jvmName) }
     }
 
     /** The property for a field that code reaches through the class [holder]. */
@@ -808,9 +811,9 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         }
     }
 
-    override fun properties(name: String): List<PropertySymbol> = fields.filter { it.name == name && !it.isStatic } + annotationMembers.filter { it.name == name } + if (mixed) implementing(name) else emptyList()
+    override fun properties(name: String): List<PropertySymbol> = fields(name).filter { !it.isStatic } + annotationMembers.filter { it.name == name } + if (mixed) implementing(name) else emptyList()
     override fun staticProperties(name: String): List<PropertySymbol> =
-        fields.filter { it.name == name && it.isStatic }.onEach { if (it.constant === Unsure) decline("Java constant") }.ifEmpty { staticFields.getOrPut(name) {
+        fields(name).filter { it.isStatic }.onEach { if (it.constant === Unsure) decline("Java constant") }.ifEmpty { staticFields.getOrPut(name) {
             if (name == "entries" && kind == ClassKind.ENUM) listOf(entryList(this, library)) else
             above(this, name).map { p -> (p.owner as JavaClass).let { k -> k.field(k.file.fields.first { it.name == name }, jvmName) } }
         } }
@@ -819,7 +822,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     /** The static fields of the supertypes, also of those that a Kotlin class in between inherits. */
     private fun above(c: ClassSymbol, name: String): List<PropertySymbol> =
         c.supertypes.flatMap { if (it.symbol.origin == Origin.JAVA) it.symbol.staticProperties(name) else above(it.symbol, name) }
-    override val entries: List<PropertySymbol> get() = fields.filter { it.enumEntry != null }
+    override val entries: List<PropertySymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) { file.fields.filter { it.access and Opcodes.ACC_ENUM != 0 }.flatMap { fields(it.name) } }
     override fun nested(name: String): ClassSymbol? = if (name in file.nested) library.classOrNull("$id.$name") else null
     override val companion: ClassSymbol? get() = null
     override val memberNames: Set<String> get() = methodsByName.keys

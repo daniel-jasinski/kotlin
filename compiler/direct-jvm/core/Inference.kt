@@ -28,6 +28,9 @@ class InferVar(val param: TypeParam, private val callee: CallableSymbol? = null)
 
     /** Types above the variable that say something about it. */
     val asked: List<Type> get() = uppers.drop(bounds).let { all -> if (implied.isEmpty()) all else all.filter { it !in implied || it in used } }
+
+    /** The types of the values themselves among the [lowers], once for each value. */
+    val values = ArrayList<Type>(0)
     val type = VarType(this, false)
     override fun toString() = "_${param.name}"
 }
@@ -108,8 +111,12 @@ class Infer {
         is ParamType, is LitType -> t
     }
 
+    /** What the last value has put below the variable for it. */
+    private var lowest: Type? = null
+
     private fun lower(v: InferVar, t: Type): Boolean {
         if (t is VarType && t.v === v) return true
+        if (lowest == null) lowest = t
         if (t in v.lowers) return true
         push(v.lowers, t)
         return v.uppers.indices.all { i -> below(t, v, i) } && v.equals.indices.all { sub(t, v.equals[it]) }
@@ -175,6 +182,8 @@ class Infer {
             return sub(a, b) && sub(b, a)
         }
         if (a is LitType || b is LitType) return fits(a, b)
+        // What `in Any` stands for is `Any` if the parameter takes nothing above it.
+        if (a is CapturedType && a.lower != null && b is ClassType || b is CapturedType && b.lower != null && a is ClassType) return sub(a, b) && sub(b, a)
         return false
     }
 
@@ -199,8 +208,10 @@ class Infer {
         if (b is FlexType && (b.upper as? VarType)?.definite == true && a is ClassType && a.nullable) return false
         if (b is FlexType && b.lower is VarType && a !is FlexType && a !is InterType) return if (a is VarType && a.definite) sub(a, b.upper)
             else if (a is LitType || a is CapturedType || a.mentionsVar()) lower(b.lower.v, a)
-            else { if (a.nullable) push(b.lower.v.loose, a); lower(b.lower.v, flexible(definite(a), a.with(true))) }
+            else { if (a.nullable) push(b.lower.v.loose, a); lower(b.lower.v, flexible(if (a.nullable) definite(a) else a, a.with(true))) }
         if (b is FlexType) return if (a is FlexType) sub(a.lower, b.upper) else sub(a, b.upper)
+        // A variable of Java is below what is asked for, and can be null as in Java.
+        if (a is FlexType && a.lower is VarType && a.upper.nullable && !a.lower.definite && (b is ClassType || b is ParamType) && !b.nullable && !b.mentionsVar()) return upper(a.lower.v, flexible(b, b.with(true)))
         if (a is FlexType) return if (b is VarType && !b.nullable && !b.definite) lower(b.v, a) else sub(a.lower, b)
         if (b is VarType) {
             if (a is VarType && a.v === b.v) return !a.nullable || b.nullable
@@ -260,8 +271,11 @@ class Infer {
                 q.variance == Variance.STAR -> true
                 p.variance == Variance.STAR -> when {
                     q.variance == Variance.OUT || q.variance == Variance.INV && declared == Variance.OUT -> sub(b.symbol.params[i].bounds.firstOrNull() ?: Builtins.anyOrNull, q.type)
+                    // Nothing is below whatever the star stands for.
+                    q.variance == Variance.IN || declared == Variance.IN -> q.type.isClass("kotlin/Nothing") && !q.type.nullable
                     else -> false
                 }
+                q.variance == Variance.OUT && p.variance == Variance.IN -> sub(b.symbol.params[i].bounds.firstOrNull() ?: Builtins.anyOrNull, q.type)
                 q.variance == Variance.OUT || q.variance == Variance.INV && declared == Variance.OUT -> p.variance != Variance.IN && sub(p.type, q.type)
                 q.variance == Variance.IN || q.variance == Variance.INV && declared == Variance.IN -> p.variance != Variance.OUT && sub(q.type, p.type)
                 else -> p.variance == Variance.INV && equal(p.type, q.type)
@@ -296,7 +310,12 @@ class Infer {
     /** Whether an argument of type [t] fits a parameter. */
     fun takes(wanted: Type, t: Type): Boolean {
         val m = mark()
-        if (sub(t, wanted)) return true
+        lowest = null
+        if (sub(t, wanted)) {
+            val open = zonk(wanted).let { if (it is FlexType) it.lower else it } as? VarType
+            if (open != null) lowest?.let { push(open.v.values, it) }
+            return true
+        }
         rollback(m)
         val c = captured(t)
         return c != t && !(zonk(t).nullable && !zonk(wanted).nullable) && sub(c, wanted)
@@ -312,15 +331,17 @@ class Infer {
             if (v.loose.isNotEmpty() && !admitsNull(it) && v.equals.any { e -> e is VarType }) decline("null of Java for the type of another call")
             return ofNull(it)
         }
-        val lowers = v.lowers.map { zonk(it) }.filter { !it.mentionsVar() }
+        // Nothing is no type argument of a reified parameter.
+        val lowers = v.lowers.map { zonk(it) }.filter { !it.mentionsVar() }.let { all -> if (v.param.reified && all.all { it.isClass("kotlin/Nothing") }) emptyList() else all }
         val uppers = v.uppers.map { zonk(it) }.filter { !it.mentionsVar() }
         if (lowers.isNotEmpty()) {
-            if (v.preferred.isNotEmpty()) approximate(join(lowers + v.preferred), true).let { if (check { agrees(v, it) }) return it }
+            val preferred = v.preferred + v.equals.flatMap { e -> (zonk(e) as? VarType)?.takeIf { !it.nullable && !it.definite }?.v?.preferred.orEmpty() }
+            if (preferred.isNotEmpty()) approximate(join(lowers + preferred), true).let { if (check { agrees(v, it) }) return it }
             // `x ?: emptySet()` is a Set of what x has, whatever the call could have returned.
             val open = v.lowers.map { zonk(it) }.filter { t -> (t is ClassType || t is FlexType) && t.mentionsVar() && undetermined(t, v) }
             // What a generic function reference is cannot follow from values beside it that take other inputs.
             if (open.any { t -> (t.classType?.symbol as? FunctionClass)?.reflective == true && lowers.none { it.classType?.symbol is FunctionClass && it.classType!!.args.size == t.classType!!.args.size } }) decline("not enough information to infer a type")
-            val joined = (if (open.isEmpty()) join(lowers) else join(lowers + open).also { if (it.mentionsVar()) return null }).let { if (v.loose.isEmpty() && v.lowers.none { t -> zonk(t).let { it is VarType && it.nullable } }) it else it.with(true) }
+            val joined = (if (open.isEmpty()) joinValues(lowers, v.values.map { zonk(it) }) else join(lowers + open).also { if (it.mentionsVar()) return null }).let { if (v.loose.isEmpty() && v.lowers.none { t -> zonk(t).let { it is VarType && it.nullable } }) it else it.with(true) }
             if (joined is LitType) {
                 uppers.firstOrNull { it is ClassType && (it.symbol.id in primitives || it.symbol.id in unsignedIntegers) && joined.fits(it) }?.let { return it.with(joined.nullable) }
                 return joined.default()
@@ -336,7 +357,7 @@ class Infer {
         // The declared bound of a parameter says what it can be, not what it is.
         if (v.asked.none { u -> zonk(u).let { !it.mentionsVar() } }) return null
         val some = v.uppers.any { u -> zonk(u).let { it is ClassType && !it.nullable } }
-        val real = uppers.filter { it != Builtins.anyOrNull }.map { if (some && it is ClassType) it.with(false) else it }
+        val real = uppers.filter { it != Builtins.anyOrNull }.map { if (some && it is ClassType) it.with(false) else if (some && it is ParamType) definite(it) else it }
         if (real.isEmpty()) return Builtins.anyOrNull
         if (real.any { it is CapturedType }) decline("nothing but a captured type to infer from")
         return real.firstOrNull { u -> real.all { it === u || check { sub(u, it) } } } ?: if (real.count { it is ClassType && !it.symbol.isInterface } > 1) null else InterType(real)
@@ -367,6 +388,21 @@ class Infer {
     inline fun check(test: () -> Boolean): Boolean {
         val m = mark()
         return test().also { rollback(m) }
+    }
+
+    /** The least common supertype of [types], where those of [values] have one definite argument for each projection. */
+    fun joinValues(types: List<Type>, values: List<Type> = types): Type {
+        if (values.isEmpty() || types.size == 1 && values.size == 1) return join(types)
+        fun fresh(t: Type): Type = when (t) {
+            is ClassType -> if (t.args.all { it.variance == Variance.INV }) t else captured(ClassType(t.symbol, t.args.map { Arg(it.variance, it.type) }, t.nullable, t.ext, t.written, t.contexts)).let { c ->
+                // The bound of a Java class leaves open whether null is a value of what `*` stands for. K2 takes the bound without null here.
+                (c as ClassType).args.map { a -> (a.type as? CapturedType)?.takeIf { it.arg.variance == Variance.STAR && it.upper is FlexType && it.exact == null }?.let { Arg(a.variance, CapturedType(it.arg, (it.upper as FlexType).lower, it.nullable, real = it.real)) } ?: a }
+                    .let { args -> if (args.indices.all { args[it] === c.args[it] }) c else ClassType(c.symbol, args, c.nullable, c.ext, contexts = c.contexts) }
+            }
+            is FlexType -> t.map { fresh(it) }
+            else -> t
+        }
+        return join(types.filter { it !in values } + values.map(::fresh))
     }
 
     /** The least common supertype. */
@@ -408,7 +444,8 @@ class Infer {
         var common = classes[0].flatMap { it.symbol.ancestry.keys }.distinct().filter { s -> classes.all { has(it, s) } }
         common = common.filter { s -> common.none { it !== s && it.ancestry.containsKey(s) } }
         if (common.size > 1) common = common.filter { it !== Builtins.any.symbol }
-        val parts = common.map { s -> joinArgs(s, classes.map { all -> all.firstNotNullOf { view(it, s) } }) }
+        if (joining == 0) limit = types.maxOf(::depth)
+        val parts = common.map { s -> joinArgs(s, classes.map { all -> all.firstNotNullOf { view(it, s) } }, types) }
         val result = if (parts.isEmpty()) Builtins.any else parts.singleOrNull() ?: InterType(parts)
         return if (orNull) result.with(true) else result
     }
@@ -431,20 +468,42 @@ class Infer {
     fun common(t: InterType): Type = join(t.parts).let { if (it is InterType) common(it) else it }
 
     private var joining = 0
-    private fun joinArgs(symbol: ClassSymbol, views: List<ClassType>): ClassType {
+    private var limit = 0
+
+    private fun depth(t: Type): Int = when (t) {
+        is ClassType -> 1 + (t.args.maxOfOrNull { if (it.variance == Variance.STAR) 1 else depth(it.type) } ?: 0)
+        is FlexType -> depth(t.lower)
+        is InterType -> t.parts.maxOf(::depth)
+        else -> 1
+    }
+
+    /** Whether the arguments are the very [types] whose supertype they belong to, as for `Comparable<Int>` of `Int`. There is no end to that. */
+    private fun returns(types: List<Type>, args: List<Type>): Boolean {
+        val from = types.toSet()
+        val all = args.mapTo(HashSet()) { if (it is FlexType) it.lower else it }
+        if (all.size != from.size) return false
+        val symbols by lazy(LazyThreadSafetyMode.NONE) { types.mapNotNullTo(HashSet()) { t -> (if (t is CapturedType && t.arg.variance == Variance.STAR) t.upper else t).classType?.symbol } }
+        return all.all { t -> t in from || t is CapturedType && t.arg.variance == Variance.STAR && classesOf(t.upper).let { above -> above.isNotEmpty() && above.all { it.symbol in symbols } } }
+    }
+
+    private fun joinArgs(symbol: ClassSymbol, views: List<ClassType>, types: List<Type>): ClassType {
         if (symbol.params.isEmpty()) return symbol.plain(false)
         val args = symbol.params.indices.map { i ->
             // What is not known yet can be anything, so it does not take part.
             val column = views.map { it.args[i] }.let { all -> all.filter { it.type !is VarType }.ifEmpty { all } }
             if (column.all { it == column[0] }) return@map column[0]
             if (checked && column.all { a -> a.type.let { it is CapturedType && it.arg.variance == Variance.STAR } }) return@map Arg(Variance.STAR, Builtins.anyOrNull)
-            if (joining > 3) return@map Arg(Variance.STAR, Builtins.anyOrNull)
+            if (joining > limit) return@map Arg(Variance.STAR, Builtins.anyOrNull)
+            if (symbol.params[i].variance != Variance.IN && column.none { it.variance == Variance.STAR } && returns(types, column.map { it.type })) return@map Arg(Variance.STAR, Builtins.anyOrNull)
             joining++
             try {
                 when {
-                    symbol.params[i].variance == Variance.IN || column.any { it.variance == Variance.IN || it.variance == Variance.STAR } -> Arg(Variance.STAR, Builtins.anyOrNull)
+                    column.any { it.variance == Variance.STAR } || column.any { it.variance == Variance.IN } && column.any { it.variance == Variance.OUT } -> Arg(Variance.STAR, Builtins.anyOrNull)
+                    symbol.params[i].variance == Variance.IN -> Arg(Variance.INV, meet(column.map { it.type }))
+                    column.any { it.variance == Variance.IN } -> Arg(Variance.IN, meet(column.map { it.type }))
                     symbol.params[i].variance == Variance.OUT -> Arg(Variance.INV, join(column.map { it.type }))
-                    else -> Arg(Variance.OUT, join(column.map { it.type }))
+                    // `Inv<Inv<*>>` and the like are no more than `Inv<*>`.
+                    else -> join(column.map { it.type }).let { t -> if (t is ClassType && t.symbol === symbol && t.args[i].variance == Variance.STAR) Arg(Variance.STAR, Builtins.anyOrNull) else Arg(Variance.OUT, t) }
                 }
             } finally {
                 joining--
@@ -453,32 +512,49 @@ class Infer {
         return ClassType(symbol, args, false)
     }
 
+    /** The type of the values that all of [types] have. */
+    private fun meet(types: List<Type>): Type {
+        val parts = types.flatMap { if (it is InterType) it.parts else listOf(it) }
+        if (parts.any { it is FlexType }) {
+            val low = meet(parts.map { if (it is FlexType) it.lower else it })
+            val high = meet(parts.map { if (it is FlexType) it.upper else it })
+            return if (low.isClass("kotlin/Nothing") && !low.nullable) high else flexible(low, high)
+        }
+        val firm = parts.any { !admitsNull(it) }
+        val distinct = parts.map { if (firm) definite(it) else it }.distinct()
+        if (distinct.any { it.mentionsVar() }) decline("open type in a contravariant position")
+        val rest = distinct.filter { t -> distinct.none { o -> o !== t && check { sub(o, t) } && !check { sub(t, o) } } }
+        return rest.fold(emptyList<Type>()) { all, t -> if (all.any { o -> check { sub(o, t) } && check { sub(t, o) } }) all else all + t }.let { it.singleOrNull() ?: InterType(it) }
+    }
+
     private fun starSays(p: TypeParam, upper: Type): Boolean =
         if (upper is InterType) false else if (upper == Builtins.anyOrNull) p.bounds.all { it == upper } else p.bounds.any { it == upper || mentionsParam(it) { true } }
 
-    /** Replaces captured types by the nearest type that can be written. */
+    /** Replaces captured types by the nearest type that can be written, and what takes no value that can exist by `*`. */
     fun approximate(t: Type, up: Boolean): Type {
-        if (!t.mentionsCaptured()) return t
+        if (!t.mentionsCaptured() && !t.takesImpossible()) return t
         return when (t) {
             is CapturedType -> {
                 val bound = if (up) approximate(t.upper, true) else t.lower ?: Builtins.nothing
                 if (t.nullable) bound.with(true) else bound
             }
             is ClassType -> ClassType(t.symbol, t.args.mapIndexed { i, a ->
-                if (a.variance == Variance.STAR || !a.type.mentionsCaptured()) return@mapIndexed a
+                if (a.variance == Variance.STAR) return@mapIndexed a
                 val inner = a.type
                 val declared = t.symbol.params[i].variance
+                if (inner is InterType && inner.isImpossible && (declared == Variance.IN || a.variance == Variance.IN)) return@mapIndexed Arg(Variance.STAR, Builtins.anyOrNull)
+                if (!inner.mentionsCaptured() && !inner.takesImpossible()) return@mapIndexed a
                 when {
                     // A star says no more than the bound of the parameter, which can differ from that of the captured one.
                     inner is CapturedType && a.variance == Variance.INV && declared == Variance.INV && !inner.nullable ->
                         if (inner.arg.variance == Variance.STAR && !starSays(t.symbol.params[i], inner.upper)) Arg(Variance.OUT, approximate(inner.upper, true)) else inner.arg
                     declared == Variance.OUT || a.variance == Variance.OUT -> Arg(a.variance, approximate(inner, up))
-                    declared == Variance.IN || a.variance == Variance.IN -> approximate(inner, !up).let { if (it == Builtins.nothing || it is FlexType && it.lower == Builtins.nothing) Arg(Variance.STAR, Builtins.anyOrNull) else Arg(a.variance, it) }
+                    declared == Variance.IN || a.variance == Variance.IN -> approximate(inner, !up).let { if (inner !is InterType && it == Builtins.nothing || it is FlexType && it.lower == Builtins.nothing) Arg(Variance.STAR, Builtins.anyOrNull) else Arg(a.variance, it) }
                     else -> Arg(Variance.OUT, approximate(inner, true))
                 }
             }, t.nullable, t.ext, contexts = t.contexts)
             is FlexType -> t.map { approximate(it, up) }
-            is InterType -> InterType(t.parts.map { approximate(it, up) })
+            is InterType -> t.parts.map { approximate(it, up) }.let { if (up) InterType(it) else meet(it) }
             else -> t
         }
     }
@@ -492,7 +568,7 @@ internal fun LitType.fits(t: ClassType): Boolean = if (unsigned) when (t.symbol.
     "kotlin/ULong", "kotlin/Any" -> true
     "kotlin/UShort" -> value.toULong() <= UShort.MAX_VALUE
     "kotlin/UByte" -> value.toULong() <= UByte.MAX_VALUE
-    "kotlin/Comparable" -> t.args[0].let { it.variance == Variance.STAR || it.type == default().with(false) }
+    "kotlin/Comparable" -> comparesTo(t.args[0])
     else -> false
 } else when (t.symbol.id) {
     "kotlin/Int" -> value in Int.MIN_VALUE..Int.MAX_VALUE
@@ -500,8 +576,14 @@ internal fun LitType.fits(t: ClassType): Boolean = if (unsigned) when (t.symbol.
     "kotlin/Short" -> !computed && value in Short.MIN_VALUE..Short.MAX_VALUE
     "kotlin/Byte" -> !computed && value in Byte.MIN_VALUE..Byte.MAX_VALUE
     "kotlin/Any", "kotlin/Number", "java/io/Serializable" -> true
-    "kotlin/Comparable" -> t.args[0].let { it.variance == Variance.STAR || it.type.let { a -> a == default().with(false) } }
+    "kotlin/Comparable" -> comparesTo(t.args[0])
     else -> false
+}
+
+/** Whether a literal can be compared to every value of [to], as it can to one that is of its own type and another. */
+private fun LitType.comparesTo(to: Arg): Boolean {
+    val own = default().with(false)
+    return to.variance == Variance.STAR || to.type == own || (to.type as? InterType)?.parts?.contains(own) == true
 }
 
 internal fun LitType.default(): Type = (if (unsigned) (if (value.toULong() <= UInt.MAX_VALUE) Builtins.uint else Builtins.ulong) else if (value in Int.MIN_VALUE..Int.MAX_VALUE) Builtins.int else Builtins.long).with(nullable)

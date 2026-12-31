@@ -53,6 +53,10 @@ internal class Env(val parent: Env?, val self: Self?, val types: Subst) {
     /** What the only type parameter of the function at hand stands for. K2 follows no other one to find out that an inlined suspension point gives `Unit`. */
     var only: Pair<TypeParam, Type?>? = null
         get() = field ?: parent?.only
+
+    /** What all type parameters of the inline function at hand stand for, by name. */
+    var arguments: Map<String, Type> = emptyMap()
+        get() = field.ifEmpty { parent?.arguments ?: field }
     fun slot(l: Local): Slot? = slots[l] ?: parent?.slot(l)
     fun lambda(l: Local): InlineLambda? = lambdas[l] ?: if (l in slots) null else parent?.lambda(l)
     fun target(f: Frame): Target? = targets[f] ?: parent?.target(f)
@@ -83,8 +87,14 @@ internal class Code(to: MethodVisitor) : MethodVisitor(Opcodes.API_VERSION, to) 
     private var cast: String? = null
     private var reified = false
 
+    /** The names that the classes of an inline function have in the code at hand, where it has copies of them. */
+    val renamed = HashMap<String, String>(0)
+    private val names = Copied.Names(renamed)
+    private fun name(type: String) = if (renamed.isEmpty()) type else names.mapType(type)
+    private fun shape(descriptor: String) = raw(descriptor).let { if (renamed.isEmpty()) it else if (it[0] == '(') names.mapMethodDesc(it) else names.mapDesc(it) }
+
     private fun flush() {
-        cast?.let { cast = null; count++; mv.visitTypeInsn(Opcodes.CHECKCAST, it) }
+        cast?.let { cast = null; count++; mv.visitTypeInsn(Opcodes.CHECKCAST, name(it)) }
     }
 
     private fun next() {
@@ -102,14 +112,14 @@ internal class Code(to: MethodVisitor) : MethodVisitor(Opcodes.API_VERSION, to) 
     override fun visitInsn(opcode: Int) { if (opcode == Opcodes.AASTORE && !reified) cast = null; next(); mv.visitInsn(opcode) }
     override fun visitIntInsn(opcode: Int, operand: Int) { next(); mv.visitIntInsn(opcode, operand) }
     override fun visitVarInsn(opcode: Int, slot: Int) { next(); mv.visitVarInsn(opcode, slot) }
-    override fun visitTypeInsn(opcode: Int, type: String) { next(); if (opcode == Opcodes.CHECKCAST) cast = type else mv.visitTypeInsn(opcode, type) }
-    override fun visitFieldInsn(opcode: Int, owner: String, name: String, descriptor: String) { next(); mv.visitFieldInsn(opcode, owner, name, raw(descriptor)) }
-    override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, isInterface: Boolean) { next(); if (name == "reifiedOperationMarker") reified = true; mv.visitMethodInsn(opcode, owner, name, raw(descriptor), isInterface) }
-    override fun visitInvokeDynamicInsn(name: String, descriptor: String, bootstrap: Handle, vararg arguments: Any) { next(); mv.visitInvokeDynamicInsn(name, raw(descriptor), bootstrap, *arguments) }
+    override fun visitTypeInsn(opcode: Int, type: String) { next(); if (opcode == Opcodes.CHECKCAST) cast = type else mv.visitTypeInsn(opcode, name(type)) }
+    override fun visitFieldInsn(opcode: Int, owner: String, name: String, descriptor: String) { next(); mv.visitFieldInsn(opcode, name(owner), name, shape(descriptor)) }
+    override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, isInterface: Boolean) { next(); if (name == "reifiedOperationMarker") reified = true; mv.visitMethodInsn(opcode, name(owner), name, shape(descriptor), isInterface) }
+    override fun visitInvokeDynamicInsn(name: String, descriptor: String, bootstrap: Handle, vararg arguments: Any) { next(); mv.visitInvokeDynamicInsn(name, shape(descriptor), bootstrap, *(if (renamed.isEmpty()) arguments else Array(arguments.size) { names.mapValue(arguments[it]) })) }
     override fun visitJumpInsn(opcode: Int, label: Label) { next(); mv.visitJumpInsn(opcode, label) }
     override fun visitLdcInsn(value: Any) {
         if (value is String && value.length > 21845 && value.toByteArray().size > 65535) decline("long string constant")
-        next(); mv.visitLdcInsn(value) }
+        next(); mv.visitLdcInsn(if (value is AsmType && renamed.isNotEmpty()) names.mapValue(value) else value) }
     override fun visitIincInsn(slot: Int, increment: Int) { next(); mv.visitIincInsn(slot, increment) }
     override fun visitTableSwitchInsn(min: Int, max: Int, default: Label, vararg labels: Label) { next(); mv.visitTableSwitchInsn(min, max, default, *labels) }
     override fun visitLookupSwitchInsn(default: Label, keys: IntArray, labels: Array<Label>) { next(); mv.visitLookupSwitchInsn(default, keys, labels) }
@@ -125,6 +135,12 @@ private class Mark : Label() {
 internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env, private var next: Int, val desc: String, val name: String) {
     /** The name in the source code, from which the names of classes in the method are made. */
     val plainName: String get() = name.removeSuffix(FOR_INLINE).trim('<', '>')
+
+    /** Whether the method reads or writes a property. */
+    var accessor = false
+
+    /** The name of what the source declares, which is `special` for all that has no name there. */
+    val sourceName: String get() = if (accessor || name.startsWith("<")) "special" else plainName
 
     /** What a `return` of this method leaves on the stack. */
     var result = desc.substringAfter(')')
@@ -612,6 +628,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun setLocal(e: SetLocal) {
         val l = e.local
         if (e.declares) {
+            l.delegates?.let { cls.declares(it, generateSequence(l.owner as Frame?) { f -> f.parent }.last().owner) }
             val d = desc(l.type)
             arg(e.value, l.type, d)
             define(l, d)
@@ -1245,7 +1262,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (c.value) return newValue(e, c)
         if (c.kind == ClassKind.ANNOTATION) return annotation(e, c)
         val name = c.jvmName
-        if (c is SourceClass && c.anonymous) { out.localClass(c, this); reify(name) }
+        if (c is SourceClass && c.anonymous) {
+            if (env.types === Subst.NONE) out.localClass(c, this) else (mv as? Code ?: decline("local class in an inline function with reified parameters")).renamed[name] = out.copyOf(c, this)
+            reify((mv as? Code)?.renamed?.get(name) ?: name)
+        }
         if ((e.args.asList() + e.outer).any { it != null && clears(it) }) {
             constructorArgs(e, emptyList(), late = true)
             return "L$name;"
@@ -1446,7 +1466,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     /** A class that uses a reified parameter is written anew for every call of the inline function. */
     private fun reify(name: String) {
-        if (!out.reifies(name)) return
+        if (out.reifies(name)) needsReification()
+    }
+
+    private fun needsReification() {
         if (cls.travels) cls.reifies = true
         intrinsics("needClassReification", "()V")
     }
@@ -2217,6 +2240,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val params = f.inputs
         val result = settled(f.result!!)
         val body = out.closures.of(e)
+        if (env.types !== Subst.NONE && body.captures.any { (it.type.classType?.symbol as? SourceClass)?.anonymous == true }) decline("local class in an inline function with reified parameters")
         // A result the interface wants as an object comes back boxed by the runtime, but not Unit.
         val back = if (suspends) OBJECT else if (erased.endsWith(")V")) NONE else if (isUnit(result)) UNIT else desc(result).let { if (isMarked(it) && !isMarked(erased.substringAfter(')'))) boxed(it) else it }
         val erasedParams = paramDescs(erased)
@@ -2225,10 +2249,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val heavy = e.sam == null && out.module.options.lambdaClasses
         if (suspends && (travels || symbol.unboxedResult() != null)) decline("suspend functional interface")
         if (suspends || travels || heavy || e.sam != null && out.module.options.samClasses) {
-            val spec = "(${own.joinToString("")}" + (if (suspends) CONTINUATION else "") + ")" + if (suspends) back else if (isUnit(result)) NONE else if (e.sam == null) boxed(back) else back
+            val spec = "(${own.joinToString("")}" + (if (suspends) CONTINUATION else "") + ")" + if (suspends) back else if (isUnit(result)) NONE else if (e.sam == null) { if (result.isClass("kotlin/Nothing")) VOID else boxed(back) } else back
             val outer = if (body.usesThis) body.cls ?: env.self!!.cls else null
             val fields = body.captures.map { travel(it) }
-            val signature = if (e.sam == null) SignatureWriter().functionClass(if (heavy) LAMBDA else "java/lang/Object", (settled(e.type) as ClassType).let { t -> if (isUnit(f.given)) ClassType(t.symbol, t.args.dropLast(1) + Arg(Variance.INV, Builtins.unit), t.nullable) else t }) else null
+            val signature = if (e.sam == null) SignatureWriter().functionClass(if (heavy) LAMBDA else "java/lang/Object", (settled(e.type) as ClassType).let { t -> if (isUnit(f.given)) ClassType(t.symbol, t.args.dropLast(1) + Arg(Variance.INV, Builtins.unit), t.nullable) else t }).takeIf { '<' in it } else null
             val name = out.lambdaClass(cls, this, if (heavy) LAMBDA else "java/lang/Object", owner, method, erased, spec, e, body, outer, signature)
             reify(name)
             if (outer == null && fields.isEmpty()) mv.visitFieldInsn(Opcodes.GETSTATIC, name, "INSTANCE", "L$name;")
@@ -2246,11 +2270,16 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         for (l in body.captures) { loadRaw(l); captured.append(travel(l)) }
         val impl = "($captured${own.joinToString("")})$back"
         val name = cls.lambdaMethod(this.name, cls.around[this.name + this.desc] ?: (this.name to this.desc), impl, own, e, body, back, env)
-        val instance = "(" + params.indices.joinToString("") { i -> if (isBare(erasedParams[i])) erasedParams[i] else reference(params[i].type) } + ")" +
-            erased.substringAfter(')').let { r -> if (r == NONE || isBare(r)) r else if (back == UNIT) UNIT else if (isPrimitive(back)) "L${boxOf(back)};" else back }
         // An override with a narrower result needs the interface's own bridges.
-        implement(target, method, erased, captured.toString(), name, impl, instance)
+        implement(target, method, erased, captured.toString(), name, impl, instance(erased, params.map { it.type }, back))
         return "L$owner;"
+    }
+
+    /** What the method of an interface takes and returns for the types that take the place of its type parameters. */
+    private fun instance(erased: String, params: List<Type>, back: String): String {
+        val given = paramDescs(erased)
+        return "(" + params.indices.joinToString("") { i -> if (isBare(given[i])) given[i] else reference(params[i]) } + ")" +
+            erased.substringAfter(')').let { r -> if (r == NONE || isBare(r)) r else if (back == UNIT) UNIT else if (isPrimitive(back)) "L${boxOf(back)};" else back }
     }
 
     /** Wraps a function value in a functional interface. Null stays null. */
@@ -2274,10 +2303,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             special(wrapper, "<init>", "(L$function;)V")
             return "L$wrapper;"
         }
+        (value.real as? FunctionRef)?.let { f -> if (!f.suspends) asked(t, symbol, erased)?.let { return implementedBy(f, t, it, captures(f)) } }
         gen(value, "L$function;")
         val name = cls.samMethod(function, arity, erased)
         val impl = "(L$function;" + erased.substring(1)
-        implement(t, method, erased, "L$function;", name, impl, erased)
+        // Libraries read from a serializable lambda which class a property reference is about.
+        val instance = if (value.real is PropertyRef) asked(t, symbol, erased) ?: erased else erased
+        implement(t, method, erased, "L$function;", name, impl, instance)
         return "L$owner;"
     }
 
@@ -2311,8 +2343,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         return "L$function;"
     }
 
+    /** What the local function of a reference captures, if anything. */
+    private fun captures(e: FunctionRef): Body? =
+        if (e.fn.frame?.isLocalFunction == true) out.closures.of(e.fn).takeIf { it.usesThis || it.captures.isNotEmpty() } else null
+
     private fun functionRef(e: FunctionRef): String {
-        val body = if (e.fn.frame?.isLocalFunction == true) out.closures.of(e.fn).takeIf { it.usesThis || it.captures.isNotEmpty() } else null
+        val body = captures(e)
+        e.sam?.let { sam -> if (!e.suspends && !travels && !out.module.options.samClasses) shape(sam).third.let { asked(sam, it, it.desc()) }?.let { return implementedBy(e, sam, it, body) } }
         val outer = if (body?.usesThis == true) body.cls ?: env.self!!.cls else null
         val name = out.functionReference(e, cls, this, body, outer)
         val result = if (e.sam != null) "L${e.sam!!.symbol.jvmName};" else "L$name;"
@@ -2328,8 +2365,42 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         return result
     }
 
+    /** What [method] takes and returns in the very interface [t], or null if that has no class of its own. */
+    private fun asked(t: ClassType, method: FunctionSymbol, erased: String): String? {
+        val owner = single(t.symbol)!!.owner
+        val subst = substOf(owner).then(Subst.of(t.symbol.params, t.args.map { if (it.variance == Variance.STAR) Builtins.anyOrNull else it.type }))
+        val given = method.params.map { settled(subst(it.type)) }
+        val result = settled(subst(method.result))
+        if ((given + result).any { p -> (if (p is FlexType) p.lower else p).let { it is InterType || it is CapturedType } }) return null
+        return instance(erased, given, reference(result))
+    }
+
+    /** A functional interface of Java whose method calls a function. [body] has what a local function captures. */
+    private fun implementedBy(e: FunctionRef, sam: ClassType, instance: String, body: Body?): String {
+        val (owner, method, symbol) = shape(sam)
+        val erased = symbol.desc()
+        val erasedParams = paramDescs(erased)
+        val types = e.inputs.map { settled(it.type) }
+        fun arrives(d: String, erased: String) = if (isMarked(d) && !isMarked(erased)) boxed(d) else d
+        val own = types.indices.map { i -> arrives(descOf(types[i]), erasedParams[i]) }
+        val result = settled(e.call.type)
+        val back = if (erased.endsWith(")V")) NONE else if (isUnit(result)) UNIT else arrives(desc(result), erased.substringAfter(')'))
+        val captured = StringBuilder()
+        if (body != null) {
+            if (e.bound != null && e.bound.real !is GetLocal && e.bound.real !is Const) decline("receiver beside captured variables")
+            if (body.usesThis) { val k = body.cls ?: env.self!!.cls; coerce(self(k), "L${k.jvmName};"); captured.append("L${k.jvmName};") }
+            for (l in body.captures) { loadRaw(l); captured.append(travel(l)) }
+        }
+        val receiver = e.receiver?.let { descOf(settled(it.type)) }
+        if (receiver != null) { bound(e.bound!!, e.receiver.type, receiver); captured.append(receiver) }
+        val impl = "($captured${own.joinToString("")})$back"
+        val name = cls.referenceMethod(this, impl, own, receiver, e, body, back)
+        implement(sam, method, erased, captured.toString(), name, impl, instance)
+        return "L$owner;"
+    }
+
     /** A value from Java must not be null when the function does not take null. */
-    private fun bound(e: Expr, taken: Type) = if (taken === e.type) gen(e, OBJECT) else arg(e, taken, OBJECT)
+    private fun bound(e: Expr, taken: Type, desc: String = OBJECT) = if (taken === e.type) gen(e, desc) else arg(e, taken, desc)
 
     private fun propertyRef(e: PropertyRef): String {
         val name = out.propertyReference(e, cls, this)
@@ -2403,6 +2474,9 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val inner = Env(null, self, types)
         inner.only = f.typeParams.singleOrNull()?.let { it to told(e.typeArgs[0]) } ?: NO_PARAMETER
         inner.vague = env.vague || reified.any { hidesElements(e.typeArgs[it]) }
+        if (reified.isNotEmpty()) inner.arguments = f.typeParams.indices.associate { f.typeParams[it].name to given(settled(e.typeArgs[it])) }
+        val renamed = (mv as? Code)?.renamed
+        val outside = renamed?.toMap().orEmpty()
         fun place(l: Local, a: Expr, t: Type, declared: Type = t) {
             val d = descOf(l.type)
             arg(a, t, d, declared)
@@ -2447,6 +2521,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         // A parameter that a closure shares and changes cannot occur, because parameters are values.
         val d = lambdaBody(frame, inner)
         env = saved
+        renamed?.run { clear(); putAll(outside) }
         return d
     }
 
@@ -2553,6 +2628,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         private val reified: Map<String, Type>, copies: Map<String, String>, private val result: String, private val suspends: Boolean,
     ) {
         private val renames = Copied.Names(copies)
+        private val reifies = copies.values.any(out::reifies)
         private val node = code.node
         private val count = node.instructions.size()
         private val last = (count - 1 downTo 0).first { node.instructions[it].opcode >= 0 && code.frames[it] != null }
@@ -2601,8 +2677,19 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                     fun top(down: Int) = frame.getStack(frame.stackSize - 1 - down)
                     fun gone(v: Any?) = v is ParamValue && v.slot in lambdas
                     if (kind == 6 && pending != null && insn.opcode == Opcodes.ACONST_NULL) {
-                        if (env.vague || hidesElements(pending)) decline("typeOf of an array of a type parameter")
-                        TypeOf(this@MethodGen).write(pending)
+                        reifiedOperation(6, pending, insn.opcode)
+                        pending = null
+                        continue
+                    }
+                    val target = pending
+                    if (kind == 5 && target != null) {
+                        val after = insn.next
+                        val call = after?.next
+                        if (insn.opcode == Opcodes.ICONST_0 && after?.opcode == Opcodes.ANEWARRAY) { reifiedOperation(5, target, Opcodes.ANEWARRAY); skip = 1 }
+                        else if (insn.opcode == Opcodes.ACONST_NULL && after?.opcode == Opcodes.ALOAD && call is MethodInsnNode && call.name == "valueOf") {
+                            reifiedOperation(5, target, Opcodes.INVOKESTATIC, base + (after as VarInsnNode).`var`)
+                            skip = 2
+                        } else decline("reified operation 5")
                         pending = null
                         continue
                     }
@@ -2649,7 +2736,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                                     op(Opcodes.POP2)
                                     continue
                                 }
-                                if (insn.name == "needClassReification") continue
+                                if (insn.name == "needClassReification") { if (reifies) needsReification(); continue }
                                 if (insn.name == "checkNotNullParameter" && gone(top(1))) { op(Opcodes.POP); continue }
                             }
                             if (insn.name == "invoke" && insn.owner.startsWith("kotlin/jvm/functions/Function")) {
@@ -2698,10 +2785,14 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     private fun stackDesc(t: AsmType): String = if (t.sort == AsmType.OBJECT || t.sort == AsmType.ARRAY) OBJECT else t.descriptor
 
-    fun reifiedOperation(kind: Int, t: Type, opcode: Int) {
+    /** The operation of the marker [kind] on [t]. Of those on an enum class, `valueOf` finds the name of the entry in the variable [slot] or, without one, on the stack. */
+    fun reifiedOperation(kind: Int, t: Type, opcode: Int, slot: Int = -1) {
+        if (kind == 5) return enumOperation(t, opcode, slot)
         if (t is ParamType && t.param.reified) {
+            if (kind == 6) return TypeOf(this).write(t)
             marker(kind, t)
-            return type(opcode, internalName(reference(t)))
+            val name = internalName(reference(t))
+            return if (opcode == Opcodes.LDC) mv.visitLdcInsn(AsmType.getObjectType(name)) else type(opcode, name)
         }
         when (kind) {
             0 -> newArray(reference(t))
@@ -2727,8 +2818,29 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 mv.visitLabel(end)
             } else instanceOf(t)
             4 -> mv.visitLdcInsn(AsmType.getType(if (isUnit(t)) UNIT else reference(t)))
+            6 -> {
+                if (env.vague || hidesElements(t)) decline("typeOf of an array of a type parameter")
+                TypeOf(this).write(t)
+            }
             else -> decline("reified operation $kind")
         }
+    }
+
+    private fun enumOperation(t: Type, opcode: Int, slot: Int) {
+        if (t is ParamType) {
+            if (!t.param.reified) decline("enum operation on a type parameter")
+            marker(5, t)
+            val name = internalName(reference(t))
+            if (opcode == Opcodes.ANEWARRAY) { int(0); return type(opcode, name) }
+            if (name != "java/lang/Enum") decline("enum operation on a type parameter with another bound")
+            op(Opcodes.ACONST_NULL)
+            load(STRING, slot)
+            return static(name, "valueOf", "(Ljava/lang/Class;$STRING)L$name;")
+        }
+        val c = (t as? ClassType)?.symbol?.takeIf { it.kind == ClassKind.ENUM }?.jvmName ?: decline("enum operation on another type")
+        if (opcode == Opcodes.ANEWARRAY) return static(c, "values", "()[L$c;")
+        if (slot >= 0) load(STRING, slot)
+        static(c, "valueOf", "($STRING)L$c;")
     }
 
     /** The boxed arguments of `FunctionN.invoke` are on the stack. The caller expects a boxed result. */
@@ -2828,16 +2940,16 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             }
             "plus" -> return concat(e)
             "enumValues" -> {
-                val t = given(e.typeArgs[0]) as? ClassType ?: decline("enumValues of a type parameter")
-                val d = "[L${t.symbol.jvmName};"
-                static(t.symbol.jvmName, "values", "()$d")
-                return d
+                val t = given(e.typeArgs[0])
+                reifiedOperation(5, t, Opcodes.ANEWARRAY)
+                return "[" + reference(t)
             }
             "enumValueOf" -> {
-                val t = given(e.typeArgs[0]) as? ClassType ?: decline("enumValueOf of a type parameter")
-                gen(e.args[0]!!, "Ljava/lang/String;")
-                static(t.symbol.jvmName, "valueOf", "(Ljava/lang/String;)L${t.symbol.jvmName};")
-                return "L${t.symbol.jvmName};"
+                val t = given(e.typeArgs[0])
+                gen(e.args[0]!!, STRING)
+                val name = if (t is ParamType) alloc(STRING).also { store(STRING, it) } else -1
+                reifiedOperation(5, t, Opcodes.INVOKESTATIC, name)
+                return reference(t)
             }
             else -> decline("intrinsic $name")
         }

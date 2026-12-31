@@ -3,6 +3,7 @@ compiler/direct-jvm/testData/box/annotationsFromJava.kt
 compiler/direct-jvm/testData/box/companionFieldsOfInterfaces.kt
 compiler/direct-jvm/testData/box/copiedDefaults.kt
 compiler/direct-jvm/testData/box/delegatedJavaMembers.kt
+compiler/direct-jvm/testData/box/finallyInLibraries.kt
 compiler/direct-jvm/testData/box/friendModules.kt
 compiler/direct-jvm/testData/box/hiddenConstructors.kt
 compiler/direct-jvm/testData/box/hidesLibraryClass.kt
@@ -14,6 +15,7 @@ compiler/direct-jvm/testData/box/libraryInlines.kt
 compiler/direct-jvm/testData/box/nonNullDefaults.kt
 compiler/direct-jvm/testData/box/nullsForCopiedLambdas.kt
 compiler/direct-jvm/testData/box/nullsForDefaultLambdas.kt
+compiler/direct-jvm/testData/box/objectsInCopiedObjects.kt
 compiler/direct-jvm/testData/box/openCalls.kt
 compiler/direct-jvm/testData/box/protectedInline.kt
 compiler/direct-jvm/testData/box/realCode/shape114f1.kt
@@ -465,6 +467,7 @@ compiler/testData/codegen/box/functions/localFunctions/definedWithinLambdaInnerU
 compiler/testData/codegen/box/functions/localFunctions/liftThroughFunObjectLambda.kt
 compiler/testData/codegen/box/ieee754/inline.kt
 compiler/testData/codegen/box/inference/earlyReturnInsideCrossinlineLambda.kt
+compiler/testData/codegen/box/inference/kt38664.kt
 compiler/testData/codegen/box/inference/lastExpressionOfLambdaWithNothingConstraint.kt
 compiler/testData/codegen/box/inference/overrideDefaultProperty.kt
 compiler/testData/codegen/box/inference/overrideGenericDefaultMethod.kt
@@ -800,6 +803,7 @@ compiler/testData/codegen/box/lateinit/lateinitIsInitializedTopLevelFromObjectIn
 compiler/testData/codegen/box/lower/forLoopsLowering/nested.kt
 compiler/testData/codegen/box/lower/localDelegatedProperty.kt
 compiler/testData/codegen/box/mangling/internal.kt
+compiler/testData/codegen/box/mangling/multipleConstructors.kt
 compiler/testData/codegen/box/nameClashes/constructorLocalVar.kt
 compiler/testData/codegen/box/nonLocalReturns/returnInsideTwoLambdas.kt
 compiler/testData/codegen/box/nullCheckOptimization/isNullable.kt
@@ -905,6 +909,7 @@ compiler/testData/codegen/box/reified/isChar.kt
 compiler/testData/codegen/box/reified/isClass.kt
 compiler/testData/codegen/box/reified/isNumber.kt
 compiler/testData/codegen/box/reified/isString.kt
+compiler/testData/codegen/box/reified/kt16445.kt
 compiler/testData/codegen/box/reified/kt36237.kt
 compiler/testData/codegen/box/reified/lambda.kt
 compiler/testData/codegen/box/reified/lambdaNameClash.kt
@@ -1114,6 +1119,7 @@ compiler/testData/codegen/boxInline/anonymousObject/kt19434.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt19434_2.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt19723.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt29595.kt
+compiler/testData/codegen/boxInline/anonymousObject/kt30696.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt34656.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt38197.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt42815.kt
@@ -1122,6 +1128,7 @@ compiler/testData/codegen/boxInline/anonymousObject/kt52795.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt52795_5.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt57053.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt6007.kt
+compiler/testData/codegen/boxInline/anonymousObject/kt65503_2.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt6552.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt75902.kt
 compiler/testData/codegen/boxInline/anonymousObject/kt8133.kt
@@ -1154,6 +1161,9 @@ compiler/testData/codegen/boxInline/anonymousObject/safeCall_2.kt
 compiler/testData/codegen/boxInline/anonymousObject/sam.kt
 compiler/testData/codegen/boxInline/anonymousObject/sam/anonymousObjectToSam.kt
 compiler/testData/codegen/boxInline/anonymousObject/sam/kt17091.kt
+compiler/testData/codegen/boxInline/anonymousObject/sam/kt21671.kt
+compiler/testData/codegen/boxInline/anonymousObject/sam/kt21671_2.kt
+compiler/testData/codegen/boxInline/anonymousObject/sam/kt21671_3.kt
 compiler/testData/codegen/boxInline/anonymousObject/sam/kt22304.kt
 compiler/testData/codegen/boxInline/anonymousObject/sam/samOnCallSite.kt
 compiler/testData/codegen/boxInline/anonymousObject/sharedFromCrossinline.kt
@@ -1346,6 +1356,7 @@ compiler/testData/codegen/boxInline/defaultValues/lambdaInlining/kt21827.kt
 compiler/testData/codegen/boxInline/defaultValues/lambdaInlining/kt21946.kt
 compiler/testData/codegen/boxInline/defaultValues/lambdaInlining/kt24477.kt
 compiler/testData/codegen/boxInline/defaultValues/lambdaInlining/kt25106.kt
+compiler/testData/codegen/boxInline/defaultValues/lambdaInlining/kt26636.kt
 compiler/testData/codegen/boxInline/defaultValues/lambdaInlining/lambdaTakesResult.kt
 compiler/testData/codegen/boxInline/defaultValues/lambdaInlining/noInline.kt
 compiler/testData/codegen/boxInline/defaultValues/lambdaInlining/nonDefaultInlineInNoInline.kt
@@ -1395,8 +1406,18 @@ compiler/testData/codegen/boxInline/enclosingInfo/objectInInlineFun.kt
 compiler/testData/codegen/boxInline/enclosingInfo/transformedConstructor.kt
 compiler/testData/codegen/boxInline/enclosingInfo/transformedConstructorWithAdditionalObject.kt
 compiler/testData/codegen/boxInline/enclosingInfo/transformedConstructorWithNestedInline.kt
+compiler/testData/codegen/boxInline/enum/kt10569.kt
 compiler/testData/codegen/boxInline/enum/kt18254.kt
+compiler/testData/codegen/boxInline/enum/valueOf.kt
+compiler/testData/codegen/boxInline/enum/valueOfCapturedType.kt
+compiler/testData/codegen/boxInline/enum/valueOfChain.kt
+compiler/testData/codegen/boxInline/enum/valueOfChainCapturedType.kt
 compiler/testData/codegen/boxInline/enum/valueOfNonReified.kt
+compiler/testData/codegen/boxInline/enum/values.kt
+compiler/testData/codegen/boxInline/enum/valuesAsArray.kt
+compiler/testData/codegen/boxInline/enum/valuesCapturedType.kt
+compiler/testData/codegen/boxInline/enum/valuesChain.kt
+compiler/testData/codegen/boxInline/enum/valuesChainCapturedType.kt
 compiler/testData/codegen/boxInline/enum/valuesNonReified.kt
 compiler/testData/codegen/boxInline/functionExpression/extension.kt
 compiler/testData/codegen/boxInline/functionExpression/kt71659.kt
@@ -1603,8 +1624,11 @@ compiler/testData/codegen/boxInline/reified/isCheck/chain.kt
 compiler/testData/codegen/boxInline/reified/isCheck/nullable.kt
 compiler/testData/codegen/boxInline/reified/isCheck/simple.kt
 compiler/testData/codegen/boxInline/reified/kt11081.kt
+compiler/testData/codegen/boxInline/reified/kt11677.kt
 compiler/testData/codegen/boxInline/reified/kt15956.kt
 compiler/testData/codegen/boxInline/reified/kt15997.kt
+compiler/testData/codegen/boxInline/reified/kt15997_2.kt
+compiler/testData/codegen/boxInline/reified/kt18977.kt
 compiler/testData/codegen/boxInline/reified/kt28234.kt
 compiler/testData/codegen/boxInline/reified/kt44770.kt
 compiler/testData/codegen/boxInline/reified/kt44770_2.kt
@@ -1628,6 +1652,7 @@ compiler/testData/codegen/boxInline/signature/inProjectionSubstitution.kt
 compiler/testData/codegen/boxInline/signature/outProjectionSubstitution.kt
 compiler/testData/codegen/boxInline/signature/recursion.kt
 compiler/testData/codegen/boxInline/signature/sameFormalParameterName.kt
+compiler/testData/codegen/boxInline/signature/sameReifiedFormalParameterName.kt
 compiler/testData/codegen/boxInline/signature/starProjectionSubstitution.kt
 compiler/testData/codegen/boxInline/signature/typeParameterInLambda.kt
 compiler/testData/codegen/boxInline/signatureMangling/flexibleType.kt

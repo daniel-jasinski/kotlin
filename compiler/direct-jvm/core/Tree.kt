@@ -251,8 +251,11 @@ class FieldScope(val prop: PropertySymbol, parent: Scope) : Scope(parent) {
 /** The instance of an object or companion. */
 class ObjectRef(val symbol: ClassSymbol) : Expr() { override var type: Type = symbol.plain(false) }
 
-/** A class or package name before a dot. It never reaches the emitter. */
-class Qualifier(val symbol: ClassSymbol?, val pack: String?, val aliased: Boolean = false) : Expr() { override var type: Type = Builtins.unit }
+/** A class or package name before a dot, maybe by an [alias]. It never reaches the emitter. */
+class Qualifier(val symbol: ClassSymbol?, val pack: String?, val alias: AliasSymbol? = null) : Expr() {
+    override var type: Type = Builtins.unit
+    val aliased get() = alias != null
+}
 
 /** An argument whose meaning depends on its parameter: a lambda or an overloaded reference. */
 class Deferred(val node: Int, override var type: Type) : Expr() {

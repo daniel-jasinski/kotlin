@@ -232,6 +232,9 @@ class Subst(private val params: List<TypeParam>, private val types: List<Type>, 
         return next?.find(p)
     }
 
+    /** What each parameter stands for, by its name. */
+    fun byName(): Map<String, Type> = next?.byName().orEmpty() + params.indices.associate { params[it].name to types[it] }
+
     operator fun invoke(t: Type): Type = if (this === NONE) t else when (t) {
         is ClassType -> if (t.args.isEmpty()) t else {
             var changed: ArrayList<Arg>? = null
@@ -311,6 +314,24 @@ internal fun Type.mentions(p: TypeParam): Boolean = when (this) {
     is InterType -> parts.any { it.mentions(p) }
     is CapturedType -> arg.variance != Variance.STAR && arg.type.mentions(p)
     is VarType, is LitType -> false
+}
+
+/** Whether no value can have all of these types. K2 says so only if one is a number. */
+internal val InterType.isImpossible: Boolean
+    get() = parts.any { p -> !p.nullable && p.classType?.symbol?.id?.let { it in integers || it in unsignedIntegers || it == "kotlin/Float" || it == "kotlin/Double" } == true }
+
+/** What something takes that has to take values of all types at once, in terms of a type that can be written. */
+internal val InterType.taken: Type get() = if (parts.all { it.nullable }) Builtins.nothingOrNull else Builtins.nothing
+
+/** Whether something in the type takes values that cannot exist. */
+internal fun Type.takesImpossible(): Boolean = when (this) {
+    is ClassType -> args.indices.any { i ->
+        val a = args[i]
+        a.variance != Variance.STAR && (a.type.takesImpossible() || a.type is InterType && a.type.isImpossible && (a.variance == Variance.IN || symbol.params[i].variance == Variance.IN))
+    }
+    is FlexType -> lower.takesImpossible() || upper.takesImpossible()
+    is InterType -> parts.any { it.takesImpossible() }
+    is CapturedType, is VarType, is ParamType, is LitType -> false
 }
 
 internal fun Type.mentionsCaptured(): Boolean = when (this) {

@@ -49,8 +49,6 @@ class Checks(private val module: Module) {
     fun header(c: SourceClass) {
         val ast = c.file.ast
         val m = if (c.kind == ClassKind.ENUM_ENTRY) emptySet() else modifiers(ast, c.node, classModifiers)
-        // Descriptors with such a name could not be taken apart.
-        if ('(' in c.jvmName || ')' in c.jvmName) decline("parenthesis in a class name")
         if (module.options.progressive && KW_INLINE in m) decline("inline class")
         if (!c.isLocal && !c.anonymous && c.kind != ClassKind.ENUM_ENTRY) explicit(ast, c.node, c.visibility, c.published, c.outer as SourceClass?)
         for (f in c.constructors) if (!f.primary && !c.isLocal) explicit(ast, f.node, f.visibility, f.published, c)
@@ -350,6 +348,7 @@ class Checks(private val module: Module) {
         if (c.ancestry.keys.any { it.id == "kotlin/collections/Map" }) for (f in c.allDeclaredFunctions) if (f.name == "putAll" && !f.isOverride && f.params.singleOrNull()?.type?.classType?.args?.firstOrNull()?.variance == Variance.INV) decline("accidental override")
         if (c.kind == ClassKind.ENUM) for (f in c.allDeclaredFunctions) if (f.params.isEmpty() && (f.name == "getDeclaringClass" || f.name == "finalize")) decline("enum member name")
         for ((i, f) in c.allDeclaredFunctions.withIndex()) for (j in 0 until i) if (sameCalls(f, c.allDeclaredFunctions[j])) decline("conflicting overloads")
+        for ((i, p) in c.allDeclaredProperties.withIndex()) for (j in 0 until i) if (sameValues(p, c.allDeclaredProperties[j])) decline("redeclaration")
     }
 
     private fun sameAsConstructor(f: FunctionSymbol, c: ClassSymbol): Boolean =
@@ -357,16 +356,23 @@ class Checks(private val module: Module) {
 
     /** Two functions that take the same calls, so that none is ever more specific than the other. */
     private fun sameCalls(f: FunctionSymbol, g: FunctionSymbol): Boolean =
-        f.name == g.name && f.params.size == g.params.size && (f.receiver == null) == (g.receiver == null) && (f.typeParams.isNotEmpty() || g.typeParams.isNotEmpty()) && covers(f, g) && covers(g, f)
+        f.name == g.name && (f.receiver == null) == (g.receiver == null) && if (reordered(f, g)) f.params.size - f.contexts == g.params.size - g.contexts && covers(f, g, contexts = false) && covers(g, f, contexts = false)
+        else f.params.size == g.params.size && (f.typeParams.isNotEmpty() || g.typeParams.isNotEmpty()) && covers(f, g) && covers(g, f)
+
+    /** Properties that nothing but the order of their context parameters keeps apart. */
+    private fun sameValues(p: PropertySymbol, q: PropertySymbol) = p.name == q.name && (p.receiver == null) == (q.receiver == null) && reordered(p, q)
+
+    /** The order of context parameters does not keep declarations apart, and one of them can stand for several. */
+    private fun reordered(f: CallableSymbol, g: CallableSymbol) = f.contexts > 0 && g.contexts > 0 && f.contexts + g.contexts > 2
 
     /** Whether [g] accepts everything that [f] declares. */
-    private fun covers(f: FunctionSymbol, g: FunctionSymbol): Boolean {
+    private fun covers(f: FunctionSymbol, g: FunctionSymbol, contexts: Boolean = true): Boolean {
         val generic = if (g.isConstructor) g.owner!!.params else g.typeParams
         val vars = generic.map { InferVar(it) }
         val s = Subst.of(generic, vars.map { it.type })
         return infer.check {
             generic.indices.all { i -> generic[i].bounds.all { it == Builtins.anyOrNull || infer.sub(vars[i].type, s(it)) } } &&
-                (f.receiver == null || infer.sub(unprojected(f.receiver!!), s(g.receiver!!))) && f.params.indices.all { infer.sub(unprojected(f.params[it].type), s(g.params[it].type)) }
+                (f.receiver == null || infer.sub(unprojected(f.receiver!!), s(g.receiver!!))) && f.params.drop(if (contexts) 0 else f.contexts).zip(g.params.drop(if (contexts) 0 else g.contexts)).all { (own, other) -> infer.sub(unprojected(own.type), s(other.type)) }
         }
     }
 
@@ -522,7 +528,7 @@ class Checks(private val module: Module) {
             val b = list[j]
             if (a.symbol.origin != Origin.SOURCE && b.symbol.origin != Origin.SOURCE) continue
             if (overrides(a.symbol, substOf(a.owner), b.symbol, substOf(b.owner))) decline("conflicting inherited members")
-            if (a.symbol.typeParams.size != b.symbol.typeParams.size && a.symbol.params.size == b.symbol.params.size && (a.symbol.receiver == null) == (b.symbol.receiver == null) &&
+            if (a.symbol.typeParams.size != b.symbol.typeParams.size && a.symbol.params.size == b.symbol.params.size && a.symbol.receiver?.let { substOf(a.owner)(it) } == b.symbol.receiver?.let { substOf(b.owner)(it) } &&
                 a.symbol.params.indices.all { substOf(a.owner)(a.symbol.params[it].type) == substOf(b.owner)(b.symbol.params[it].type) }
             ) decline("conflicting inherited members")
         }
@@ -632,9 +638,6 @@ class Checks(private val module: Module) {
             val g = m.symbol as FunctionSymbol
             if (g.isSuspend != f.isSuspend) decline("override of a suspend function")
             if (g.hidden) decline("hidden member override")
-            for (i in f.params.indices) {
-                if ((f.params[i].vararg == null) != (g.params[i].vararg == null)) decline("vararg override")
-            }
         }
         if (f.isInline && f.isOverride) decline("inline override")
     }
@@ -659,7 +662,7 @@ class Checks(private val module: Module) {
             val o = m.symbol
             if (o.modality == Modality.FINAL || o.isStatic || o.origin == Origin.BUILTIN && javaMethod(c.superclass, o).let { it != null && it and org.jetbrains.org.objectweb.asm.Opcodes.ACC_FINAL != 0 }) decline("final member overridden")
             // An annotation of the primary constructor says nothing about its properties.
-            module.checkUse(c.file, if (s is FunctionSymbol) s.node else if ((s as PropertySymbol).param != null) c.node else s.node, module.needs(o).overriding)
+            module.checkUse(c.file, if (s is FunctionSymbol) s.node else if ((s as PropertySymbol).param != null) c.node else s.node, module.needs(o, inherited = true).overriding)
             if (rank(s.visibility) < rank(o.visibility) || o.visibility == Visibility.INTERNAL && s.visibility == Visibility.PROTECTED || o.visibility == Visibility.PROTECTED && s.visibility == Visibility.INTERNAL) decline("weaker visibility")
             // The override is package-private as well, which only Java can say.
             if (o.visibility == Visibility.PACKAGE) decline("package-private override")
@@ -684,11 +687,12 @@ class Checks(private val module: Module) {
     fun file(file: SourceFile) {
         for (f in file.functions) for (g in module.ownFunctions(file.pack, f.name)) {
             if (f === g || f.visibility == Visibility.PRIVATE && g.visibility == Visibility.PRIVATE && g.file !== file) continue
-            if (overrides(f, Subst.NONE, g, Subst.NONE) || sameCalls(f, g)) decline("conflicting overloads")
+            // What bounds the type parameters can keep functions with the same parameters apart.
+            if (if (f.typeParams.isEmpty() && g.typeParams.isEmpty()) overrides(f, Subst.NONE, g, Subst.NONE) || reordered(f, g) && sameCalls(f, g) else sameCalls(f, g)) decline("conflicting overloads")
         }
         for (p in file.properties) for (q in module.ownProperties(file.pack, p.name)) {
             if (p === q || p.visibility == Visibility.PRIVATE && q.visibility == Visibility.PRIVATE && q.file !== file) continue
-            if (overridesProperty(p, Subst.NONE, q, Subst.NONE)) decline("redeclaration")
+            if (overridesProperty(p, Subst.NONE, q, Subst.NONE) || sameValues(p, q)) decline("redeclaration")
         }
         for (p in file.properties) if (p.receiver == null && module.ownClass(file.pack, p.name) != null) decline("redeclaration")
         for (f in file.functions) if (f.receiver == null) {
@@ -746,7 +750,7 @@ class Checks(private val module: Module) {
         if (hidden && !known) decline("invisible import")
         (module.classifierByPath(home) as? ClassSymbol)?.let { c ->
             val members = if (c.isObject) c.allFunctions(name).map { it.symbol } + c.allProperties(name).map { it.symbol } else c.staticFunctions(name) + c.staticProperties(name)
-            if (members.isNotEmpty()) { if (members.any { module.offered(it) }) known = true else decline("invisible import") }
+            if (members.isNotEmpty()) { if (members.any { module.offered(it) || it.visibility == Visibility.PRIVATE && it.file === file }) known = true else decline("invisible import") }
         }
         if (!known) decline("unresolved import")
         val alias = i.alias ?: name

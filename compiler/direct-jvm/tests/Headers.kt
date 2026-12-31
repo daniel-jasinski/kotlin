@@ -13,7 +13,9 @@ private fun headers(file: File): List<String> {
     val lines = ArrayList<String>()
     lines.add("class ${c.access} ${c.signature} ${c.superName} ${c.interfaces}")
     val (metadata, notes) = c.visibleAnnotations.orEmpty().partition { it.desc == "Lkotlin/Metadata;" }
-    lines.add("annotations ${text(notes)} ${text(c.invisibleAnnotations)}")
+    // Only K2 writes a table of inlined lines. No code can refer to it.
+    val others = c.invisibleAnnotations?.filter { it.desc != "Lkotlin/jvm/internal/SourceDebugExtension;" }?.ifEmpty { null }
+    lines.add("annotations ${text(notes)} ${text(others)}")
     for (m in metadata) for ((name, value) in m.values.chunked(2)) lines.add("metadata $name ${text(value).map { if (it < ' ') "\\${it.code}" else "$it" }.joinToString("")}")
     for (f in c.fields) if (f.access and (Opcodes.ACC_PRIVATE or Opcodes.ACC_SYNTHETIC) == 0)
         lines.add("field ${f.access} ${f.name} ${f.desc} ${f.signature} ${f.value} ${text(f.visibleAnnotations)} ${text(f.invisibleAnnotations)}")

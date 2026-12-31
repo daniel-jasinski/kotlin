@@ -10,6 +10,7 @@ import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.ClassVisitor
 import org.jetbrains.org.objectweb.asm.FieldVisitor
 import org.jetbrains.org.objectweb.asm.MethodVisitor
+import org.jetbrains.org.objectweb.asm.ModuleVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.RecordComponentVisitor
 import org.jetbrains.org.objectweb.asm.TypePath
@@ -20,9 +21,6 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null, jdk:
     companion object {
         /** The one name of a file or directory. */
         fun key(path: Path): Path = path.toAbsolutePath().normalize()
-
-        /** Whether the language is told of a package of the JDK. */
-        private fun isShown(pack: String) = pack.startsWith("java") || pack.startsWith("org/w3c") || pack.startsWith("org/xml") || pack.startsWith("jdk")
     }
 
     private abstract class Entry {
@@ -73,23 +71,37 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null, jdk:
             Files.exists(home.resolve("lib/modules")) -> FileSystems.newFileSystem(URI("jrt:/"), mapOf("java.home" to home.toString()))
             else -> decline("JDK without modules")
         }
-        private val modules = HashMap<String, List<Path>>()
+
+        /** The packages that code outside of any module can use, each with the directory of its module. */
+        private val owners = HashMap<String, Path>()
 
         init {
-            Files.newDirectoryStream(fs.getPath("/packages")).use { dirs ->
-                for (dir in dirs) {
-                    val name = dir.fileName.toString().replace('.', '/')
-                    if (!isShown(name)) continue
-                    Files.newDirectoryStream(dir).use { owners -> modules[name] = owners.map { fs.getPath("/modules", it.fileName.toString()) } }
-                }
+            val roots = fs.getPath("/modules")
+            val standard = hashSetOf("java.base")
+            module(roots.resolve("java.se")) { requires, _ -> standard += requires }
+            Files.newDirectoryStream(roots).use { all ->
+                for (root in all) if (root.fileName.toString().let { !it.startsWith("java.") || it in standard }) module(root) { _, exports -> for (name in exports) owners[name] = root }
             }
         }
 
-        override val packages: Set<String> get() = modules.keys
+        /** Hands on the modules that one needs and the packages it opens to everyone. */
+        private fun module(root: Path, use: (List<String>, List<String>) -> Unit) {
+            val requires = ArrayList<String>()
+            val exports = ArrayList<String>()
+            ClassReader(Files.readAllBytes(root.resolve("module-info.class"))).accept(object : ClassVisitor(Opcodes.API_VERSION) {
+                override fun visitModule(name: String, access: Int, version: String?) = object : ModuleVisitor(Opcodes.API_VERSION) {
+                    override fun visitRequire(name: String, access: Int, version: String?) { requires += name }
+                    override fun visitExport(pack: String, access: Int, modules: Array<String>?) { if (modules == null) exports += pack }
+                }
+            }, ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG)
+            use(requires, exports)
+        }
+
+        override val packages: Set<String> get() = owners.keys
         override val resources: List<String> get() = emptyList()
         override fun read(name: String): ByteArray? = find(name)?.let(Files::readAllBytes)
         override fun has(name: String): Boolean = find(name) != null
-        private fun find(name: String): Path? = modules[name.substringBeforeLast('/', "")]?.map { it.resolve(name) }?.find { Files.exists(it) }
+        private fun find(name: String): Path? = owners[name.substringBeforeLast('/', "")]?.resolve(name)?.takeIf { Files.exists(it) }
     }
 
     /**
@@ -108,7 +120,6 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null, jdk:
                 val (versions, _, name) = entry.name.split('/', limit = 3).takeIf { it.size == 3 } ?: continue
                 if (version !in versions || '-' in versions || !name.endsWith(".sig")) continue
                 val pack = name.substringBeforeLast('/', "")
-                if (!isShown(pack)) continue
                 packages.add(pack)
                 files[name.removeSuffix(".sig") + ".class"] = entry.name
             }
