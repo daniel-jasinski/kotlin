@@ -1637,7 +1637,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val c = (first.first as? Qualifier)?.symbol ?: return first.first
         // A class that is no value gives way to a value from further out.
         if (c.isObject || c.companion != null) return first.first
-        return (first.second until steps.size).firstNotNullOfOrNull { named(steps[it], name, forWrite, values = true) } ?: first.first
+        sawObject = false
+        val value = (first.second until steps.size).firstNotNullOfOrNull { named(steps[it], name, forWrite, values = true) } ?: return first.first
+        // K2 takes the object for some uses of the name.
+        if (sawObject) decline("object behind a class of its name")
+        return value
     }
 
     private fun named(step: Step, name: String, forWrite: Boolean, values: Boolean = false): Expr? {
@@ -1645,7 +1649,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             is LocalStep -> when (val s = step.scope) {
                 is LocalScope -> {
                     s.variables[name]?.let { return if (forWrite) GetLocal(it, it.type) else readLocal(it) }
-                    s.classes[name]?.let { if (!values) return Qualifier(it, null) }
+                    s.classes[name]?.let { if (!values) return Qualifier(it, null) else pass(it) }
                 }
                 is FieldScope -> if (name == "field") return GetField(s.prop, s.dispatch(this), s.prop.type)
                 else -> Unit
@@ -1653,11 +1657,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             is SelfStep -> selectOrNull(valueOf(step), name, forWrite)?.let { return it }
             is StaticStep -> {
                 staticProperties(step.owner, name).firstOrNull()?.let { return readProperty(it, null, null, null) }
-                if (!values) step.owner.classifier(name)?.let { return Qualifier(target(it), null, it as? AliasSymbol) }
+                step.owner.classifier(name)?.let { if (!values) return Qualifier(target(it), null, it as? AliasSymbol) else pass(it) }
             }
             is FileStep -> {
                 val s = step.scope
-                val found = if (values) null else s.classifier(name)
+                val found = s.classifier(name).let { if (values && it != null) { pass(it); null } else it }
                 val at = if (found == null) -1 else s.classifierLevel(name)
                 for ((i, level) in s.propertyLevels(name).withIndex()) {
                     val own = level.filter { it.receiver == null && supplied(it, null) }
@@ -1669,6 +1673,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             }
         }
         return null
+    }
+
+    /** Whether the search for a property behind a class has come by a class that is a value itself. */
+    private var sawObject = false
+
+    private fun pass(c: Any) {
+        val symbol = c as? ClassSymbol ?: ((c as? AliasSymbol)?.target as? ClassType)?.symbol ?: return
+        if (symbol.isObject || symbol.companion != null) sawObject = true
     }
 
     private fun target(c: Any): ClassSymbol = when (c) {

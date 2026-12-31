@@ -183,7 +183,9 @@ private fun capture(arg: Arg, param: TypeParam, t: ClassType, before: List<Type>
     val earlier = t.symbol.params.subList(0, before.size)
     fun within(b: Type) = !mentionsParam(b) { it !== param && it !in earlier }
     val known = Subst.of(earlier, before.toList())
-    val declared = param.bounds.mapNotNull { b -> if (b is ClassType && within(b) && !mentionsParam(b) { it === param }) known(b) else bound(b, t) }.let { if (it.size > 1 && it.all { b -> b is ClassType }) InterType(it) else it.firstOrNull() }
+    // A raw type is one of unknown arguments where it bounds a parameter.
+    fun unknown(b: Type) = if (isRaw(b)) (b as FlexType).upper.let { FlexType(it.with(false), it) } else b
+    val declared = param.bounds.map(::unknown).mapNotNull { b -> if (b is ClassType && within(b) && !mentionsParam(b) { it === param }) known(b) else bound(b, t) }.let { if (it.size > 1 && it.all { b -> b is ClassType }) InterType(it) else it.firstOrNull() }
     val upper = when (arg.variance) {
         Variance.OUT -> arg.type
         else -> declared ?: Builtins.anyOrNull

@@ -678,6 +678,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
     fun alias(file: SourceFile, n: Int, prefix: String, scope: Scope): AliasSymbol {
         val params = typeParams(file, n, scope)
         val inner = if (params.isEmpty()) scope else ParamScope(params, scope)
+        if (fragment == null && file.ast.modifier(n, KW_ACTUAL)) decline("expect or actual")
         return AliasSymbol(prefix + file.ast.name(n), params) { typeOf(file, file.ast.child(n, TYPE_REFERENCE), inner) }.also {
             it.visibility = visibility(file.ast, n)
             it.file = file

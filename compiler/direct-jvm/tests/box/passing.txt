@@ -88,6 +88,7 @@ compiler/direct-jvm/testData/box/namedVarargs.kt
 compiler/direct-jvm/testData/box/namesAndLevelsOfDeclarations.kt
 compiler/direct-jvm/testData/box/narrowJavaOverrides.kt
 compiler/direct-jvm/testData/box/nonNullDefaults.kt
+compiler/direct-jvm/testData/box/nullThroughJava.kt
 compiler/direct-jvm/testData/box/nullsForCopiedLambdas.kt
 compiler/direct-jvm/testData/box/nullsForDefaultLambdas.kt
 compiler/direct-jvm/testData/box/objectsInCopiedObjects.kt

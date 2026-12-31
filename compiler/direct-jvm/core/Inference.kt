@@ -213,7 +213,12 @@ class Infer {
             else { if (a.nullable) push(b.lower.v.loose, a); lower(b.lower.v, flexible(if (a.nullable) definite(a) else a, a.with(true))) }
         if (b is FlexType) return if (a is FlexType) sub(a.lower, b.upper) else sub(a, b.upper)
         // A variable of Java is below what is asked for, and can be null as in Java.
-        if (a is FlexType && a.lower is VarType && a.upper.nullable && !a.lower.definite && (b is ClassType || b is ParamType) && !b.nullable && !b.mentionsVar()) return upper(a.lower.v, flexible(b, b.with(true)))
+        if (a is FlexType && a.lower is VarType && a.upper.nullable && !a.lower.definite && (b is ClassType || b is ParamType) && !b.nullable && !b.mentionsVar()) {
+            val asked = flexible(b, b.with(true))
+            // Unlike a value from Java, one that Kotlin passed in is known to be null at times. What a lambda gives comes later and does not count.
+            if (depth == 1 && asked !in a.lower.v.uppers && !admitsNull(b) && takesNull(a.lower.v, HashSet())) decline("null that Java gives back")
+            return upper(a.lower.v, asked)
+        }
         if (a is FlexType) return if (b is VarType && !b.nullable && !b.definite) lower(b.v, a) else sub(a.lower, b)
         if (b is VarType) {
             if (a is VarType && a.v === b.v) return !a.nullable || b.nullable
@@ -285,6 +290,12 @@ class Infer {
         }
     }
 
+    /** Whether Kotlin has passed something that can be null for the variable, or for one that goes into it. */
+    private fun takesNull(v: InferVar, seen: HashSet<InferVar>): Boolean = seen.add(v) && (v.loose.isNotEmpty() || v.lowers.any { t ->
+        val low = zonk(t).let { if (it is FlexType) it.lower else it }
+        if (low is VarType) takesNull(low.v, seen) else low is ParamType && admitsNull(low)
+    })
+
     /** Whether null is a value of the type whatever its parameters stand for. */
     private fun takesNull(t: Type): Boolean = when (t) {
         is ParamType -> t.nullable
@@ -326,10 +337,13 @@ class Infer {
     /** The one bound of [t] that has the class of [wanted] as a supertype, with its projections captured. */
     private fun bound(t: ParamType, wanted: Type): Type? {
         val c = wanted.classType?.symbol ?: return null
-        val seen = LinkedHashSet<TypeParam>()
-        fun add(p: TypeParam) { if (seen.add(p)) for (b in p.bounds) if (b is ParamType) add(b.param) }
-        add(t.param)
-        return seen.flatMap { it.bounds }.filterIsInstance<ClassType>().singleOrNull { c in it.symbol.ancestry }?.let { captured(it) }
+        val seen = HashSet<TypeParam>()
+        val classes = ArrayList<ClassType>()
+        fun add(p: TypeParam, nullable: Boolean) {
+            if (seen.add(p)) for (b in p.bounds) if (b is ParamType) add(b.param, nullable || b.nullable) else if (b is ClassType) classes.add(if (nullable) b.with(true) as ClassType else b)
+        }
+        add(t.param, false)
+        return classes.singleOrNull { c in it.symbol.ancestry }?.let { captured(it) }
     }
 
     /** Keeps projections of plain arguments instead of capturing them. */
