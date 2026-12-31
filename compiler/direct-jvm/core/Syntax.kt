@@ -90,11 +90,19 @@ internal object Names {
     private fun place(hash: Int, size: Int) = hash xor (hash ushr 15) and size - 1
 }
 
+/** What one thread needs to read files. */
+class Parsers internal constructor(internal val own: Parser?) {
+    constructor() : this(Parser())
+
+    /** Reads the files that [own] leaves to it. */
+    internal val kotlin by lazy(LazyThreadSafetyMode.NONE) { DirectParser() }
+}
+
 /**
  * One file as a flat preorder tree. Node 0 is the file. Punctuation is
  * dropped, so the children of a node are its operands in source order.
  */
-class Ast(val file: String, val text: String, parser: DirectParser) : SyntaxSink {
+class Ast(val file: String, val text: String, parsers: Parsers) : SyntaxSink {
     private var kinds = ShortArray(0)
     private var starts = IntArray(0)
     private var ends = IntArray(0)
@@ -115,8 +123,9 @@ class Ast(val file: String, val text: String, parser: DirectParser) : SyntaxSink
     val annotations = ArrayList<Int>(0)
 
     init {
-        try {
-            parser.parse(text, this)
+        if (parsers.own?.parse(text, this) != true) try {
+            annotations.clear()
+            parsers.kotlin.parse(text, this)
         } catch (e: IllegalArgumentException) {
             decline("syntax: ${e.message}")
         }
@@ -129,6 +138,37 @@ class Ast(val file: String, val text: String, parser: DirectParser) : SyntaxSink
         ends = IntArray(capacity)
         nexts = IntArray(capacity)
         parents = IntArray(capacity)
+    }
+
+    /**
+     * Takes [count] nodes that are written after their children: kind, start, end and the number of nodes in each.
+     * It works from the last one on, so that the place of a node is right before what is there of its parent.
+     */
+    internal fun fill(nodes: IntArray, count: Int, free: IntArray): Boolean {
+        begin(count)
+        var parent = -1
+        for (i in count - 1 downTo 0) {
+            val at = i * 4
+            val kind = nodes[at]
+            if (kind >= LPAR) return false
+            val length = nodes[at + 3]
+            while (parent >= 0 && free[parent] == parent + 1) parent = parents[parent]
+            val place = if (parent < 0) 0 else free[parent] - length
+            if (parent >= 0) free[parent] = place
+            if (kind == ANNOTATION_ENTRY) annotations.add(place)
+            kinds[place] = kind.toShort()
+            starts[place] = nodes[at + 1]
+            ends[place] = nodes[at + 2]
+            nexts[place] = place + length
+            parents[place] = parent
+            if (length > 1) {
+                free[place] = place + length
+                parent = place
+            }
+        }
+        annotations.sort()
+        size = count
+        return true
     }
 
     private fun add(kind: Short, start: Int, end: Int): Int {

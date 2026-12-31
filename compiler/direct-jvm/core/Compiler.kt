@@ -3,7 +3,6 @@ package org.jetbrains.kotlin.direct
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentLinkedQueue
-import org.jetbrains.kotlin.parsing.DirectParser
 
 /** How much greater the version of a class file is than that of its Java. */
 internal const val CLASS_VERSIONS = 44
@@ -18,7 +17,7 @@ private const val THREADS = 8
  */
 class DirectCompiler @JvmOverloads constructor(threads: Int = minOf(Runtime.getRuntime().availableProcessors(), THREADS)) {
     private val crew = Crew(threads)
-    private val parsers = ConcurrentLinkedQueue<DirectParser>()
+    private val parsers = ConcurrentLinkedQueue<Parsers>()
     private val libraries = HashMap<Any, Library>()
 
     /** Forgets the libraries, for a classpath whose content can change. */
@@ -77,7 +76,7 @@ class DirectCompiler @JvmOverloads constructor(threads: Int = minOf(Runtime.getR
     }
 
     private fun parse(path: String, text: String): Ast {
-        val parser = parsers.poll() ?: DirectParser()
+        val parser = parsers.poll() ?: Parsers()
         try {
             return Ast(path, text, parser).also { Shape(it).check() }
         } catch (e: IllegalArgumentException) {

@@ -10,8 +10,8 @@ There are two compilers here. `core` is the one under development, and
 "The core compiler" describes it. The older one resolves with `src` and
 writes classes with `backend`. It covers a small subset with output equal
 to K2 byte for byte, and `check.sh`, `audit.sh` and `benchmark.sh` run
-it. It goes away when `core` covers its fixtures. `core` uses only the
-parser from `src`.
+it. It goes away when `core` covers its fixtures. `core` uses only
+K2's parser from `src`, for the files that its own parser does not read.
 
 The front end in `src` builds an index over an immutable classpath and resolves
 fresh sources on one worker. The JVM backend in `backend` writes classes
@@ -417,10 +417,19 @@ that reason
   its root,
 * a lookup hands on one level of candidates at a time and leaves out the
   empty ones,
+* `Parser` reads most files in one pass over their characters and one over
+  their tokens, and writes the tree directly into the arrays of `Ast`. A
+  node comes after its children there, so that the left side of an
+  operator needs no place kept in advance,
 * a `Library` keeps the class files that it has read, and
 * `ClassOut` writes the class files and `Frames` computes their frames in
   one loop over the finished code of a method, where the `ClassWriter` of
   ASM follows each instruction as it comes and merges frames later.
+
+`Parser` leaves a file with a syntax error or a rare form, such as
+`$$"text"` or a name with letters outside ASCII, to K2's parser, which
+reports the error. Of the files of the surveyed projects 1 in 90 goes
+there. See "Parser check".
 
 ASM still reads class files, and the coroutine transformer of K2 needs its
 trees. `ClassOut` declines what the compiler never writes, and a method
@@ -658,6 +667,31 @@ programs. `WORKERS` sets the number of threads, 4 by default. The run
 fails when it finds a program that K2 rejects, that crashes the compiler
 or that has a class the JVM refuses. A rule of the language that depends
 on a few choices belongs in a table, so that no combination is missed.
+
+## Parser check
+
+Run `bash parser.sh` from this directory to read programs with `Parser`
+and with K2's parser and to compare the trees node by node. The run fails
+when `Parser` reads what K2 refuses, reads anything differently, or leaves
+too many files to K2. It takes
+
+* the small programs in `testData/parser/forms.txt` with every word and
+  sign of the language in place of every piece of them and between every
+  two pieces, and with random changes, 1.5 million texts in all,
+* the test data of the repository and the sources of `core`, and
+* random changes to these files for a minute. Most are small, since a text
+  that is nearly valid finds the most.
+
+```bash
+bash parser.sh 300 7 ~/project/src
+```
+
+The arguments are the seconds for the last part, a seed, and other files
+or directories to read. A failing text is written to the build directory.
+The grammar is that of Kotlin 2.5.0, not that of this checkout, which is
+newer. A new form belongs in `Parser` when it is common enough to matter
+for speed, and in `forms.txt` with it. Until then it has to end in
+`fail()` there.
 
 ## Upstream comparison
 

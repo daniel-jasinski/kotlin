@@ -1,0 +1,196 @@
+@file:JvmName("A") package a.b; import a.b.*; import a.B as C; class A
+
+import a.b.c /* c */ // d
+
+fun a(){}
+
+typealias A<T> = List<T>
+
+class A
+
+class A<in T, out S : Any> private constructor(val a: Int = 1, vararg b: T) : B(1), C where T : E, S : F { }
+
+interface A { val a: Int; fun b() }
+
+data object A : B()
+
+enum class A(val a: Int) { @X B(1) { fun f() = 1 }, C(2), ; fun g() = 2 }
+
+enum class A { B, C }
+
+fun interface A { fun b(a: Int): Int }
+
+class A { companion object { const val a = 1 } init { a = 1 } constructor(a: Int) : this(a) { } constructor() : super() }
+
+class A { inner class B; private companion object C; override fun a() {} }
+
+class A { val a: Int get() = 1; var b = 2; private set; var c: Int = 1; get set(value) { field = value } }
+
+class A { val a by lazy { 1 }; var b: Int = 1; @Inject set
+lateinit var c: D }
+
+val a: List<Int> field = mutableListOf()
+
+val <T> List<T>.a: Int get() = 1
+
+val A.B<C>?.d get() = 1
+
+val (A.B).c: Int = 1
+
+fun <T : Any> T.a(b: Int, c: () -> Unit = {}): Int where T : B = 1
+
+fun A<B>.C?.d(): E? { return null }
+
+fun (A?).b() = 1
+
+context(a: A, b: B) private fun c() {}
+
+suspend inline fun <reified T> a(noinline b: suspend (Int) -> T, crossinline c: A.(b: B, C) -> D) {}
+
+fun a(b: @A (Int) -> Unit, c: (A) -> (B) -> C, d: (A & B)?, e: Array<out A?>, f: Map<*, in B>) {}
+
+@A @B(1, c = 2) @get:C @field:D("x") val a = 1
+
+@Deprecated("a") fun b() {}
+
+/** d */ @A fun b(/* c */ a: Int /* e */) {} // f
+
+fun f() { val a = 1; var b: Int; val (c, d) = e; val [g, _] = h }
+
+fun f() { class A : B() { }
+object C { }
+interface D; fun g() {} }
+
+fun f() { if (a) b else c; if (a) { b } else if (c) { d } else { }; if (a) b; else c }
+
+fun f() { while (a) b() ; do { c } while (d) ; for (i in 0..1) { }; for ((a, b: C) in d) e }
+
+fun f() { for ([a, _] in b) c; for (a in b); for (val a in b) { } }
+
+fun f() { l@ for (a: Int in b) { continue@l }; while (a) { break }; return@f }
+
+fun f() = when (a) { 1, 2 -> b; is C, !is D -> e; in 1..2, !in 3..4 -> { f }; else -> g }
+
+fun f() = when { a -> b; c if d -> e; else -> { } }
+
+fun f() = when (val a = b) { is C if a.b -> 1 else -> 2 }
+
+fun f() = try { a } catch (e: E) { b } catch (@A e: F,) { c } finally { d }
+
+fun f() = a.b?.c!!.d[1, 2]::e
+
+fun f() = a.b<C>(d, *e, f = g) { h -> i } .j { }
+
+fun f() = a<B>() + c < d && e > f || g<H, I>.j
+
+fun f() = a(b < c, d > (e))
+
+fun f() = -a + !b * ++c - d++ / +e % --g
+
+fun f() = a ?: b as C ?: d as? E? ?: f is G<H> && i !is J
+
+fun f() = a in b && c !in d == e != f === g !== h
+
+fun f() = a to b until c .. d ..< e
+
+fun f() { a = b; a += b; a -= b; a *= b; a /= b; a %= b }
+
+fun f() = { a: Int, (b, c), _ -> d }
+
+fun f() = { a }
+
+fun f() = l@{ return@l 1 }
+
+fun f() = a { (b, c): D -> e } l@{ f }
+
+fun f() = fun(a: Int): Int { return a }
+
+fun f() = fun A.(b: C) = d
+
+fun f() = object : A(1), B { val c = 1 }
+
+fun f() = object { }
+
+fun f() = "a$b${c}d\n\u0041$" + """a"$b${c.d}""" + 'c' + '\n'
+
+fun f() = "$this ${a { "$b" }}"
+
+fun f() = 1 + 1L + 0x1F + 0b1 + 1.5 + 1e3 + .5f + 1u + null + true
+
+fun f() = [1, 2] + this@A.b + super<A>.c() + super@B.d()
+
+fun f() = A::class.java to a.b::c to ::d to A?::e
+
+fun f() { @A b() ; @A { c } ; @A val d = 1 ; (e) ; (f)(g) }
+
+fun f() { throw A(b) } fun g(): Nothing = throw c
+
+fun f() { a
+.b
+?.c() ?: d
++ e
+}
+
+fun f() { return
+a }
+
+val `a b` = `c` ; val get = set
+
+class A(a: Int) : B by c { } ;
+
+val a: Int = 1; private get; context(b: B) val c = 1
+
+class A { val a = b; @C fun d() { }; var e = f; internal set }
+
+fun <T> a(b: T) where T : A, T : B { } ; fun a.b() = c
+
+fun f() { a@ { b }; c.d { e }.f; g[h] = i; j++; --k; (l as M).n = o }
+
+fun f() { if (a) return; else throw b; if (c) d = e else f += g }
+
+fun f() = if (a) { b } else c?.d ?: return e
+
+fun f() { val a: B by c; val d = object : E { override fun f() { } }; fun <T> T.g() = h }
+
+fun f() { try { a } finally { b }; try { c } catch (d: E) { } }
+
+fun f() = a.b.c<D>.e<F>()?.g { h }!!
+
+fun f(a: (b: C, D) -> E, f: ((G) -> H)?, i: J.K<L>.(M) -> N) { }
+
+fun f() = "${a}$b $c.d ${"e" + "$f"} \${g} $ h"
+
+fun f() = """
+  a "" $b
+  \n ${'$'}
+"""
+
+import a.b; import c.*
+
+package a.b; @A class C
+
+abstract class A<T : B<T>>(@D private val c: E<T>, vararg f: G = h) : I<T>(c), J<K> { protected abstract fun l(): M }
+
+enum class A : B { C { override fun d() = 1 }, @E F; abstract fun d(): Int; companion object }
+
+sealed interface A { data class B(val c: D) : A; data object E : A }
+
+class A { constructor(a: B) : super(a) { c() }; init { d }; class E { object F } }
+
+fun f() { for (a in b) c@ while (d) { if (e) break@c else continue@c } }
+
+fun f() { a = { b -> c }; d({ e }, f = { (g) -> h }) { } }
+
+fun f(vararg a: B, c: D = { e }) = g(*a, *h, i = *j)
+
+inline fun <reified T : A> f() = b is T && c !is T || d as? T != null
+
+fun f() = when { else -> { } }
+
+fun f() = when (a) { is B<*>, null -> c; in d -> e; D.E -> f }
+
+@A(b = [C::class, D::class], e = F("g")) class H
+
+val a = b?.c(d)?.e; val f get() = g; val h: I @J get() = k
+
+operator fun A.get(b: C) = d; infix fun A.b(c: D) = e; tailrec external fun f()
