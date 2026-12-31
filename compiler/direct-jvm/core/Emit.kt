@@ -5,6 +5,7 @@ import org.jetbrains.org.objectweb.asm.Label
 import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type as AsmType
+import org.jetbrains.org.objectweb.asm.tree.AbstractInsnNode
 import org.jetbrains.org.objectweb.asm.tree.FieldInsnNode
 import org.jetbrains.org.objectweb.asm.tree.IincInsnNode
 import org.jetbrains.org.objectweb.asm.tree.IntInsnNode
@@ -24,7 +25,11 @@ internal fun refDesc(desc: String) = "Lkotlin/jvm/internal/Ref$" + raw(desc).let
 internal fun kotlinName(p: String) = when (p) { "I" -> "Int"; "J" -> "Long"; "S" -> "Short"; "B" -> "Byte"; "C" -> "Char"; "Z" -> "Boolean"; "F" -> "Float"; else -> "Double" }
 
 /** Where a variable lives. [field] names the field of the local class [holder] that captured it. */
-internal class Slot(val index: Int, val desc: String, val cell: Boolean, val field: String? = null, val holder: ClassSymbol? = null)
+internal class Slot(
+    val index: Int, val desc: String, val cell: Boolean, val field: String? = null, val holder: ClassSymbol? = null,
+    /** The property that has the value, for a parameter of a constructor in code outside of it. */
+    val property: PropertySymbol? = null,
+)
 
 /** An instance at hand: `this`, or the receiver of a member function that is expanded in place. */
 internal class Self(val cls: ClassSymbol, val slot: Int, val desc: String = "L${cls.jvmName};")
@@ -214,6 +219,9 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         else -> mv.visitLdcInsn(v)
     }
     private fun intrinsics(name: String, desc: String) = static("kotlin/jvm/internal/Intrinsics", name, desc)
+
+    /** Runs [block] while a value waits on the stack. */
+    fun beneath(desc: String, block: () -> Unit) = hold(desc, block)
 
     private inline fun <T> hold(desc: String, block: () -> T): T {
         held.add(Held(desc))
@@ -640,6 +648,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     /** Loads a variable as a closure takes it: the cell itself, or the value. */
     fun loadRaw(l: Local) {
         val s = env.slot(l) ?: decline("variable out of reach")
+        if (s.property != null) return gen(GetProp(s.property, ThisRef(s.property.owner!!, s.property.owner!!.self), null, s.property.type), s.desc)
         // K2 would expand the lambda before the call of the super constructor, on an object that is not ready.
         if (early && travels && l.inlineable) decline("inline parameter in super constructor arguments")
         val d = if (s.cell) refDesc(s.desc) else s.desc
@@ -1423,6 +1432,9 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     }
 
     /** The expression for the value of an annotation argument. */
+    /** Pushes an instance of an annotation. */
+    fun note(n: Note) = gen(constant(n, n.symbol!!.plain(false)), OBJECT)
+
     private fun constant(v: Any, type: Type): Expr = when (v) {
         is UnsignedValue -> Const(v.number, type)
         is EntryValue -> GetProp(v.enum.staticProperties(v.name).single(), null, null, type)
@@ -2847,6 +2859,16 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                                     kind = node.instructions[i - 2].constant as? Int ?: decline("reified marker")
                                     pending = out.module.library.marked(name, kind, reified) ?: decline("reified marker")
                                     op(Opcodes.POP2)
+                                    val call = if (kind == 6 && out.serialization != null) serializerCall(insn) else null
+                                    if (call != null && isErased(pending)) decline("serializer of an erased type")
+                                    val push = if (call != null) out.serialization!!.direct(pending) else null
+                                    if (call != null && push != null) {
+                                        // A module that is asked is below, and has nothing to add for these.
+                                        if (call.size == 2 && (call[1] as MethodInsnNode).desc.startsWith("(Lkotlinx/")) op(Opcodes.POP)
+                                        push(this@MethodGen)
+                                        pending = null
+                                        skip = call.size
+                                    }
                                     continue
                                 }
                                 if (insn.name == "needClassReification") { if (reifies) needsReification(); continue }
@@ -3208,4 +3230,22 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         "div" -> Opcodes.IDIV
         else -> Opcodes.IREM
     } + when (d) { "J" -> 1; "F" -> 2; "D" -> 3; else -> 0 }
+}
+
+/** Whether nothing at run time tells what a part of the type is. */
+private fun isErased(t: Type): Boolean = t is ParamType && !t.param.reified || t is ClassType && t.args.any { it.variance == Variance.STAR || isErased(it.type) }
+
+/** The instructions behind a marker that ask for the serializer of the type it marks. K2 leaves a hint among them for the plugin. */
+private fun serializerCall(marker: AbstractInsnNode): List<AbstractInsnNode>? {
+    fun after(n: AbstractInsnNode) = generateSequence(n.next) { it.next }.firstOrNull { it.opcode >= 0 }
+    val all = ArrayList<AbstractInsnNode>()
+    var at = after(marker)
+    while (at != null && all.size < 6) {
+        all.add(at)
+        if (at is MethodInsnNode && at.name == "serializer") return all.takeIf { at.owner == SERIALIZATION + "SerializersKt" && at.desc.endsWith("Lkotlin/reflect/KType;)L$KSERIALIZER;") }
+        val known = at.opcode == Opcodes.ACONST_NULL || at.opcode == Opcodes.ALOAD || at.opcode == Opcodes.SWAP || at.constant is String || at is MethodInsnNode && at.name == "voidMagicApiCall"
+        if (!known) return null
+        at = after(at)
+    }
+    return null
 }

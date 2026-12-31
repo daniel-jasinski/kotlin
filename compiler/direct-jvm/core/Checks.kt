@@ -972,6 +972,7 @@ class Checks(private val module: Module) {
             for (q in p.typeParams) for (b in q.bounds) exposure(b, level, "bound", c)
         }
         if (p.node >= 0 && (!p.isVar || p.delegated) && "Volatile" in module.annotations(ast, p.node)) decline("volatile property")
+        if (p.jvmField && (c == null && p.file?.multifile != null || p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true && (c.anonymous || c.companionObject && c.outer!!.isInterface && !c.movesFields) || valueType(p.type) != null)) decline("JvmField")
         if (p.param != null) return
         val m = modifiers(ast, p.node, propertyModifiers)
         if (c == null && m.any { it in inheritance || it == KW_OVERRIDE || it == KW_PROTECTED }) decline("top-level modifier")
@@ -1014,7 +1015,6 @@ class Checks(private val module: Module) {
         if (p.isLateinit) {
             if (!p.isVar || initialized || p.customGetter || p.setterNode >= 0 && p.setterFrame != null || p.delegated || p.receiver != null || admitsNull(p.type) || p.type.classType?.symbol?.id in primitives || valueType(p.type) != null) decline("lateinit property")
         }
-        if (p.jvmField && (c == null && p.file?.multifile != null || p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true && (c.anonymous || c.companionObject && c.outer!!.isInterface && !c.movesFields) || valueType(p.type) != null)) decline("JvmField")
         if (p.setterNode >= 0 && ast.modifier(p.setterNode, KW_PROTECTED) && (c == null || c.isObject || c.kind == ClassKind.ENUM_ENTRY)) decline("setter visibility")
         if (p.isVar && (rank(p.setterVisibility) > rank(p.visibility) || setOf(p.setterVisibility, p.visibility) == setOf(Visibility.PROTECTED, Visibility.INTERNAL))) decline("setter visibility")
         if (c?.isInterface == true && p.setterVisibility != p.visibility && p.modality == Modality.ABSTRACT) decline("setter visibility")

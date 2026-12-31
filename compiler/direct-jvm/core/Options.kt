@@ -26,6 +26,9 @@ class Options(arguments: List<String> = emptyList()) {
     /** The markers that need no opt-in in the module. */
     val optIn: Set<String>
 
+    /** Whether the plugin for kotlinx.serialization is there. */
+    val serialization: Boolean
+
     /** Whether a lambda gets a class of its own that knows how it looks in the source. */
     val lambdaClasses: Boolean
 
@@ -92,6 +95,7 @@ class Options(arguments: List<String> = emptyList()) {
         var receivers = true
         var multiplatform = false
         val names = ArrayList<String>()
+        var serialization = false
         val homes = ArrayList<String>()
         val edges = ArrayList<String>()
         val common = ArrayList<String>()
@@ -115,6 +119,7 @@ class Options(arguments: List<String> = emptyList()) {
                 "-Xconsistent-data-class-copy-visibility" -> hidesCopies = true
                 "-Xjsr305" -> for (part in value.split(',')) if (part == "strict") strictJsr305 = true else if (part != "warn") decline("option $argument")
                 "-Xno-param-assertions" -> parameters = false
+                "-Xplugin" -> if (value.split(',').all(::isSerialization)) serialization = true else decline("option $argument")
                 "-Xno-call-assertions" -> results = false
                 "-Xno-receiver-assertions" -> receivers = false
                 "-Xwarning-level" -> if (!value.endsWith(":warning") && !value.endsWith(":disabled")) decline("option $argument")
@@ -133,6 +138,7 @@ class Options(arguments: List<String> = emptyList()) {
             }
         }
         this.optIn = markers
+        this.serialization = serialization
         this.lambdaClasses = lambdas
         this.samClasses = sams
         this.assertions = assertions
@@ -183,6 +189,9 @@ class Options(arguments: List<String> = emptyList()) {
     }
 
     private fun java(value: String): Int = value.toIntOrNull()?.takeIf { it in OLDEST..NEWEST } ?: decline("JVM target $value")
+
+    /** Whether a compiler plugin is that for kotlinx.serialization, going by the name of its file. */
+    private fun isSerialization(jar: String): Boolean = Path.of(jar).fileName.toString().let { it.startsWith("kotlin-serialization") || it.startsWith("kotlinx-serialization-compiler-plugin") }
 
     private fun scheme(value: String): Boolean = when (value) { "class" -> true; "indy" -> false; else -> decline("option value $value") }
 

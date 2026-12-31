@@ -1,5 +1,6 @@
 package org.jetbrains.kotlin.direct
 
+import org.jetbrains.kotlin.metadata.SerializationPluginMetadataExtensions
 import org.jetbrains.kotlin.metadata.ProtoBuf
 import org.jetbrains.kotlin.metadata.deserialization.Flags
 import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmFlags
@@ -239,7 +240,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
     private fun Level.function(f: FunctionSymbol, name: String, desc: String): ProtoBuf.Function.Builder {
         val result = ProtoBuf.Function.newBuilder()
         val local = inner(f.typeParams)
-        val kind = if (f in gen.fromDelegates) ProtoBuf.MemberKind.DELEGATION else if (f.intrinsic != null) ProtoBuf.MemberKind.SYNTHESIZED else ProtoBuf.MemberKind.DECLARATION
+        val kind = if (f in gen.fromDelegates) ProtoBuf.MemberKind.DELEGATION else if (f.intrinsic != null && !f.intrinsic!!.startsWith("serial:")) ProtoBuf.MemberKind.SYNTHESIZED else ProtoBuf.MemberKind.DECLARATION
         val status = if (f.intrinsic != null && f.modality == Modality.OPEN) ProtoBuf.ReturnValueStatus.MUST_USE else status(f)
         val flags = Flags.getFunctionFlags(
             notes(f).isNotEmpty(), visibility(f.visibility), modality(f.modality), kind, f.isOperator, f.isInfix, f.isInline, f.isTailrec,
@@ -474,6 +475,8 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         val supertypes = if (c.kind == ClassKind.ENUM) c.supertypes.sortedBy { it.symbol.id == "kotlin/Enum" } else c.supertypes
         for (t in supertypes) if (!c.implicitAny || t !== c.supertypes[0] || c.supertypes.size == 1) result.addSupertype(level.type(t))
         if (!nameless) for (f in c.constructors) result.addConstructor(level.constructor(f, emitter.constructorDesc(f)))
+        val serial = emitter.serial(c)
+        for ((f, name, desc) in serial?.hidden().orEmpty()) if (f.isConstructor) result.addConstructor(level.constructor(f, desc)) else result.addFunction(level.function(f, name, desc))
         val members = ArrayList<CallableSymbol>(c.allDeclaredFunctions.size + c.allDeclaredProperties.size + c.entries.size)
         for (f in c.allDeclaredFunctions) if (f.node >= 0) members.add(f)
         members.addAll(c.allDeclaredProperties)
@@ -488,6 +491,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
             is FunctionSymbol -> result.addFunction(level.function(m, m.binaryName(), m.desc()))
             is PropertySymbol -> if (m.enumEntry != null) result.addEnumEntry(ProtoBuf.EnumEntry.newBuilder().setName(id(m.name)).also { e -> for (n in m.notes) if (!n.absent) e.addAnnotation(annotation(n)) }) else result.addProperty(level.property(m))
         }
+        if (serial != null && serial.isWritten) result.addNestedClassName(id(GENERATED))
         for (n in c.nestedList) result.addNestedClassName(id(n.name))
         for (a in c.aliases.values) result.addTypeAlias(level.aliasProto(a))
         if (c.modality == Modality.SEALED) for (s in c.sealedInheritors.orEmpty()) result.addSealedSubclassFqName(classId(s))
@@ -500,6 +504,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
             result.addAnnotation(annotation(jvmInline))
         }
         for (n in c.notes) if (!n.absent) result.addAnnotation(annotation(n))
+        for (name in serial?.order.orEmpty()) result.addExtension(SerializationPluginMetadataExtensions.propertiesNamesInProgramOrder, id(name))
         if (c.kind == ClassKind.INTERFACE) {
             // Older compilers would look for the bodies in another class.
             if (!emitter.module.options.compatible) result.addVersionRequirement(VersionRequirementUtils.writeVersionRequirement(1, 4, 0, ProtoBuf.VersionRequirement.VersionKind.COMPILER_VERSION, requirements))
@@ -507,6 +512,32 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         }
         types.serialize()?.let { result.typeTable = it }
         requirements.serialize()?.let { result.versionRequirementTable = it }
+        return result.build()
+    }
+
+    /** The class that serializes [c]. */
+    private fun serializerProto(c: SourceClass, serial: SerialEmitter): ProtoBuf.Class {
+        val result = ProtoBuf.Class.newBuilder()
+        val kind = if (c.params.isEmpty()) ProtoBuf.Class.Kind.OBJECT else ProtoBuf.Class.Kind.CLASS
+        result.flags = Flags.getClassFlags(true, ProtoBuf.Visibility.PUBLIC, ProtoBuf.Modality.FINAL, kind, false, false, false, false, false, false, false)
+        result.fqName = strings.getQualifiedClassNameIndex(c.id.removePrefix("/") + "." + GENERATED, false)
+        val ids = Interner(level(c).ids)
+        for (p in serial.params) ids.intern(p)
+        val level = Level(serial.params, ids)
+        for (p in serial.params) result.addTypeParameter(level.param(p))
+        result.addSupertype(level.type(serial.interfaceType))
+        for ((f, name, desc) in serial.constructors()) {
+            val constructor = ProtoBuf.Constructor.newBuilder()
+            constructor.flags = Flags.getConstructorFlags(false, visibility(f.visibility), !f.primary, true, ProtoBuf.ReturnValueStatus.UNSPECIFIED)
+            for (p in f.params) constructor.addValueParameter(level.valueParam(p))
+            constructor.setExtension(JvmProtoBuf.constructorSignature, method(name, desc))
+            result.addConstructor(constructor)
+        }
+        for ((f, name, desc) in serial.functions()) result.addFunction(level.function(f, name, desc))
+        result.addProperty(level.property(serial.descriptor))
+        if (emitter.module.name != JvmProtoBufUtil.DEFAULT_MODULE_NAME) result.setExtension(JvmProtoBuf.classModuleName, id(emitter.module.name))
+        result.addAnnotation(annotation(Note("kotlin/Deprecated", true, listOf("message" to HIDDEN_CLASS, "level" to EntryValue(emitter.module.library.classOrNull("kotlin/DeprecationLevel")!!, "HIDDEN")))))
+        types.serialize()?.let { result.typeTable = it }
         return result.build()
     }
 
@@ -559,6 +590,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         val symbol = gen.symbol
         when {
             symbol != null -> annotation(gen.cw, CLASS_KIND, if (gen.travels) STABLE or PUBLIC_ABI else STABLE, JvmProtoBufUtil.writeData(classProto(symbol), strings))
+            gen.serializes != null -> annotation(gen.cw, CLASS_KIND, STABLE, JvmProtoBufUtil.writeData(serializerProto(gen.serializes!!, emitter.serial(gen.serializes!!)!!), strings))
             gen.literal != null -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or (if (gen.travels) PUBLIC_ABI or (ProtoBuf.Visibility.PUBLIC_VALUE shl 8) else ProtoBuf.Visibility.LOCAL_VALUE shl 8), JvmProtoBufUtil.writeData(lambdaProto(gen.literal!!), strings))
             gen.isFacade -> annotation(gen.cw, if (gen.file.multifile == null) FILE_KIND else PART_KIND, STABLE, JvmProtoBufUtil.writeData(fileProto(gen.file), strings), gen.file.multifile)
             gen.keeps != null -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or (if (gen.keeps == Keeps.PUBLIC) PUBLIC_ABI else 0) or (ProtoBuf.Visibility.PROTECTED_VALUE shl 8), null)

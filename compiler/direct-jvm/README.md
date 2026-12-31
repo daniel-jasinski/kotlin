@@ -2,8 +2,9 @@
 
 This is a standalone research compiler for a subset of Kotlin/JVM. Keep
 the standard Kotlin compiler for builds: this one rejects many valid
-programs and can accept invalid ones. It does not implement compiler
-plugins, diagnostics or incremental compilation. "Gradle plugin" describes
+programs and can accept invalid ones. It does not run compiler plugins and
+has no diagnostics or incremental compilation. It does the work of one
+plugin itself, that of kotlinx.serialization. "Gradle plugin" describes
 how a build tries it and falls back to the standard compiler.
 
 There are two compilers here. `core` is the one under development, and
@@ -53,6 +54,7 @@ one that it does not follow:
   `-Xjsr305=strict` it declines a library whose annotations have a
   nickname or a default of JSR 305.
 * `-opt-in` and `-Xfriend-paths`.
+* `-Xplugin` for the serialization plugin. "Serialization" has more.
 * `-Xmulti-platform` with `-Xfragments`, `-Xfragment-sources`,
   `-Xfragment-refines` and `-Xexpect-actual-classes`, which tell the
   source sets of a multiplatform module. "Multiplatform modules" has more.
@@ -228,13 +230,43 @@ A build can use the classes where K2's would go, with these limits:
 * The nests need Java 11, and so do class files with them. K2 does not
   inline from a newer class file, so what uses the module has to target
   Java 11 or later too.
-* No compiler plugin runs. The caller must not use the compiler for a
-  module that needs one: it would leave the plugin's work out in silence.
+* No compiler plugin runs. The compiler declines a module with an
+  `-Xplugin` option for any but the serialization plugin. The caller must
+  not leave the option out for a module that needs a plugin: the plugin's
+  work would then be missing in silence.
 * The compiler gives no warnings. K2 has some for many modules that this
   compiler accepts, and they are lost.
 * The `transformJvm` step of atomicfu looks for the exact instructions of
   K2 and breaks these class files. Without the step the same code runs on
   the classes of the atomicfu library.
+
+## Serialization
+
+With `-Xplugin` and the jar of the serialization plugin, `core` generates
+the serializers. It goes by the name of the file and does not load the
+jar. It follows the plugin of Kotlin 2.5.0. `core/Serialization.kt` has
+the rules and `core/SerialEmit.kt` writes the code. The serializers read
+and write the same data as those of the plugin. The compiler declines:
+
+* `@Serializer`, `@KeepGeneratedSerializer` and `@MetaSerializable`
+* an annotation class with `@SerialInfo` or `@InheritableSerialInfo` that
+  the module declares
+* a serializable class that is local or inner, that has no primary
+  constructor or that is a companion object
+* a serializable superclass from a library, and an enum from a library
+  that has `@SerialName` on an entry and no serializer
+* the serializer of a type of which nothing is known at run time
+
+Where the code of the plugin fails when it runs, because it calls what is
+private in another class, the compiler declines too.
+`tests/serialization/refused.txt` lists the tested cases.
+
+Run `bash serial.sh` from this directory to compile each program in
+`testData/serialization` with both compilers and compare what it prints. A
+valid program that the compiler declines has to be in the list of refused
+ones, and one that K2 refuses has to be declined. `SERIALIZATION` names
+another version of the library than 1.11.0, which has to be in the local
+Gradle cache.
 
 ## Gradle plugin
 
@@ -301,9 +333,10 @@ K2 compiles without an attempt:
 * with another version of Kotlin than 2.5.0, whose rules the compiler
   follows, or when Gradle runs on Java older than 17
 * scripts and the stubs of kapt
-* a module with a compiler plugin, even one that finds nothing to do there.
-  KSP is none: it generates sources in a task before the compilation, and
-  K2 finds no plugin in the file that KSP adds to the task
+* a module with a compiler plugin other than that for serialization, even
+  one that finds nothing to do there. KSP is none: it generates sources in
+  a task before the compilation, and K2 finds no plugin in the file that
+  KSP adds to the task
 * a module of a project with the atomicfu plugin
 * when the task has another action. It can expect to run after the
   compilation, and the end of the task would skip it

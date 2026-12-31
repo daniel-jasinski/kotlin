@@ -143,6 +143,9 @@ internal class Annotations(private val module: Module, private val resolver: (So
         val file = a.file!!
         a.notes = plain(file, a.node, (a.owner as SourceClass?)?.staticInside ?: file.scope, "TYPEALIAS")
         a.annotated = file.ast.has(file.ast.child(a.node, MODIFIER_LIST), ANNOTATION_ENTRY)
+        // K2 loses the annotation where the alias is used.
+        fun loses(t: Type): Boolean = t is ParamType && t.notes.isNotEmpty() || t is ClassType && t.args.any { loses(it.type) }
+        if (module.options.serialization && a.params.isNotEmpty() && loses(a.target)) decline("annotated type parameter in an alias")
     }
 
     fun constructor(c: SourceClass, f: FunctionSymbol) {
@@ -162,6 +165,15 @@ internal class Annotations(private val module: Module, private val resolver: (So
         e.notes = notes(all)
     }
 
+    /** The annotations of the file itself that are not for the compiler. */
+    fun file(file: SourceFile) {
+        val names = fileAnnotations(file.ast).filter { annotationName(file.ast, it) !in known && annotationName(file.ast, it) != "JvmMultifileClass" }
+        if (names.isEmpty()) return
+        val all = names.map { apply(file, it, file.scope) }
+        for (a in all) if (a.site != "file" || !a.fits("FILE")) decline("annotation target")
+        file.serialNotes = notes(all)
+    }
+
     fun header(c: SourceClass) {
         val all = applied(c.file, c.node, c.outside)
         for (a in all) if (a.site != null || !a.fits("CLASS") && !(c.kind == ClassKind.ANNOTATION && a.fits("ANNOTATION_CLASS"))) decline("annotation target")
@@ -171,6 +183,11 @@ internal class Annotations(private val module: Module, private val resolver: (So
         if (c.notes.any { it.id == SUBCLASS_OPT_IN }) subclassMarkers(c)
         if (c.kind == ClassKind.ANNOTATION) declared(c)
         for (a in c.aliases.values) alias(a)
+        // The serialization library finds a companion object with its own name by this.
+        if (c.companionObject && c.name != "Companion" && (c.outer as SourceClass).offersSerializer) module.library.classOrNull(SERIAL_INTERNAL + "NamedCompanion")?.let {
+            if (c.notes.any { n -> n.symbol === it }) decline("annotation that the compiler adds")
+            c.notes += Note(it.id, true, emptyList(), it)
+        }
     }
 
     /** Only a class or interface that other code can extend freely says what a subclass has to opt in to. */

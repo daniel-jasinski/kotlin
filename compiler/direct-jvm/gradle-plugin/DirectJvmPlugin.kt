@@ -26,6 +26,8 @@ private const val LANGUAGE = "2.5"
 /** The oldest Java that the compiler runs on. */
 private const val JAVA = 17
 
+/** How the names of the compiler plugin start that the compiler does itself. */
+private const val SERIALIZATION = "kotlin-serialization"
 private const val SERVICES = "META-INF/services/"
 private const val PLUGIN = "org.jetbrains.kotlin.compiler.plugin."
 
@@ -127,11 +129,13 @@ internal class DirectAttempt(private val report: Provider<Report>, private val r
         val java = task.associatedJavaCompileTaskTargetCompatibility.orNull
         if (task.jvmTargetValidationMode.get() == JvmTargetValidationMode.ERROR && java != null && java != target) refuse("different target of the Java code")
         // Only the plugins for scripts are there in every build.
-        arguments.pluginClasspaths.map(::File).find { jar -> scripting.none { jar.name.startsWith(it) } && isPlugin(jar) }?.let { refuse("compiler plugin ${it.name}") }
+        val (known, plugins) = arguments.pluginClasspaths.map(::File).filter { jar -> scripting.none { jar.name.startsWith(it) } && isPlugin(jar) }.partition { it.name.startsWith(SERIALIZATION) }
+        plugins.firstOrNull()?.let { refuse("compiler plugin ${it.name}") }
         if (arguments.pluginOptions.isNotEmpty()) refuse("options of a compiler plugin")
 
         val options = arrayListOf("-jvm-target=$target", "-jdk-home=${task.defaultKotlinJavaToolchain.get().buildJvm.get().javaHome}")
         arguments.optIn.mapTo(options) { "-opt-in=$it" }
+        known.mapTo(options) { "-Xplugin=$it" }
         options.add("-Xfriend-paths=" + arguments.friendPaths.joinToString(","))
         val classpath = arguments.classpath.orEmpty().split(File.pathSeparator).filter { it.isNotEmpty() }
         val module = arguments.moduleName ?: refuse("no module name")

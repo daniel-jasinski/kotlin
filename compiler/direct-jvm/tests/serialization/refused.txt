@@ -1,0 +1,20 @@
+# Valid programs that the direct compiler leaves to K2.
+
+# An annotation of the JVM with the name of one of the library.
+jvmTransient
+ownSerializable
+# Parts of the program are known from class files alone.
+libAlias
+libEnumNamed
+libExtend
+libExtendSealed
+# The plugin adds a class to these annotations.
+libAnn
+libAnn2
+# Classes that the generated code cannot reach from everywhere, or that have no single constructor for it.
+local
+noPrimary
+# K2 accepts these, but the code calls what is private and fails when it runs.
+privateEnumCompanionFiles
+superPrivate
+withPrivateCtor

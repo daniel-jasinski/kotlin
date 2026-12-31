@@ -133,9 +133,12 @@ internal fun <T> inFolder(parts: List<Pair<String, String>>, use: (Path, List<Pa
     }
 }
 
+/** The compiler plugins that both compilers get. */
+private val plugins = System.getenv("KOTLIN_PLUGINS")?.let { listOf("-Xplugin=$it") }.orEmpty()
+
 internal fun ours(compiler: DirectCompiler, classpath: List<Path>, parts: List<Pair<String, String>>, classes: MutableMap<String, ByteArray> = HashMap()): String? = inFolder(parts) { _, sources ->
     try {
-        for ((path, bytes) in compiler.compile(classpath, "main", sources, Options(emptyList()))) if (path.endsWith(".class")) classes[path.removeSuffix(".class").replace('/', '.')] = bytes
+        for ((path, bytes) in compiler.compile(classpath, "main", sources, Options(plugins))) if (path.endsWith(".class")) classes[path.removeSuffix(".class").replace('/', '.')] = bytes
         null
     } catch (e: Decline) {
         e.message.orEmpty()
@@ -170,7 +173,7 @@ internal fun k2(classpath: List<Path>, parts: List<Pair<String, String>>): Strin
     val messages = ByteArrayOutputStream()
     val code = PrintStream(messages).use {
         K2JVMCompiler().exec(
-            it, "-no-stdlib", "-no-reflect", "-jvm-target", "25", "-nowarn", "-Xrender-internal-diagnostic-names", "-module-name", "main",
+            it, "-no-stdlib", "-no-reflect", "-jvm-target", "25", "-nowarn", "-Xrender-internal-diagnostic-names", "-module-name", "main", *plugins.toTypedArray(),
             "-classpath", classpath.joinToString(File.pathSeparator), "-d", folder.resolve("out").toString(), *sources.map { s -> s.toString() }.toTypedArray(),
         )
     }
@@ -185,6 +188,7 @@ private val words = setOf("fun", "val", "var", "class", "interface", "object", "
 private val swaps = mapOf(
     "val" to listOf("var"), "var" to listOf("val"), "?." to listOf("."), "!!" to listOf(""), "?" to listOf(""), "==" to listOf("===", "<"), "===" to listOf("=="), "is" to listOf("!is", "as"), "as" to listOf("as?", "is"),
     "class" to listOf("interface", "object"), "interface" to listOf("class"), "true" to listOf("null", "1"), "null" to listOf("1", "\"\""), "this" to listOf("null"), "break" to listOf("continue"), "&" to listOf("|"), "abstract" to listOf("open"),
+    "Transient" to listOf("Required"), "Required" to listOf("Transient", "Contextual"), "Contextual" to listOf("Polymorphic"), "Polymorphic" to listOf("Contextual"),
 )
 private val types = listOf("Int", "String", "Any", "Any?", "Unit", "Nothing", "Long", "List<Int>", "() -> Unit")
 

@@ -204,6 +204,30 @@ class Ast(val file: String, val text: String, parsers: Parsers) : SyntaxSink {
         return true
     }
 
+    private var companions: HashMap<Int, Int>? = null
+
+    /** A node for a companion object that the source of the class at [n] does not have. */
+    fun companion(n: Int): Int {
+        val all = companions ?: HashMap<Int, Int>().also { companions = it }
+        return all.getOrPut(n) {
+            val at = size
+            kinds = kinds.copyOf(at + 3)
+            starts = starts.copyOf(at + 3)
+            ends = ends.copyOf(at + 3)
+            nexts = nexts.copyOf(at + 3)
+            parents = parents.copyOf(at + 3)
+            for ((i, kind) in intArrayOf(OBJECT_DECLARATION, MODIFIER_LIST, KW_COMPANION).withIndex()) {
+                kinds[at + i] = kind.toShort()
+                starts[at + i] = starts[n]
+                ends[at + i] = starts[n]
+                nexts[at + i] = at + 3
+                parents[at + i] = if (i == 0) n else at + i - 1
+            }
+            size = at + 3
+            at
+        }
+    }
+
     private fun add(kind: Short, start: Int, end: Int): Int {
         val i = size++
         if (kind.toInt() == ANNOTATION_ENTRY) annotations.add(i)

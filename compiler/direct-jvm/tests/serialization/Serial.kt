@@ -1,0 +1,153 @@
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.PrintStream
+import java.lang.reflect.InvocationTargetException
+import java.net.URLClassLoader
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import org.jetbrains.kotlin.cli.common.ExitCode
+import org.jetbrains.kotlin.cli.jvm.K2JVMCompiler
+import org.jetbrains.kotlin.direct.Decline
+import org.jetbrains.kotlin.direct.DirectCompiler
+import org.jetbrains.kotlin.direct.Options
+
+private class Module(val name: String, val dependencies: List<String>) { val files = ArrayList<Path>() }
+
+private class Program(val name: String, val folder: Path, val modules: List<Module>)
+
+private const val OK = "OK"
+
+private val libraries = System.getProperty("libraries").split(File.pathSeparator).map(Path::of)
+private val plugin = "-Xplugin=" + System.getProperty("plugin")
+
+/**
+ * Compiles programs that use the serialization plugin with K2 and with the direct compiler and compares what they do.
+ * A program of several modules is also put together from the output of both.
+ *
+ * Arguments: an output directory, a file with the names of the valid programs that the direct compiler may refuse, and the programs.
+ */
+fun main(args: Array<String>) {
+    val out = Path.of(args[0])
+    val refused = File(args[1]).readLines().filter { it.isNotBlank() && !it.startsWith('#') }.toSet()
+    val programs = args.drop(2).map { read(File(it), out) }
+    val pool = Executors.newFixedThreadPool(WORKERS) { Thread(null, it, "serial", 16L shl 20) }
+    val results = pool.invokeAll(programs.map { Callable { check(it) } }).map { it.get() }
+    pool.shutdown()
+    val wrong = ArrayList<String>()
+    for ((program, result) in programs.zip(results)) {
+        val expected = program.name in refused
+        when {
+            result.startsWith("declined") -> if (!expected) wrong += "${program.name}: $result"
+            result != "same" && result != "invalid" -> wrong += "${program.name}: $result"
+            expected -> wrong += "${program.name} is accepted now. Take it off the list."
+        }
+    }
+    println(results.groupingBy { it.substringBefore(':') }.eachCount().toSortedMap())
+    wrong.forEach { println("FAIL $it") }
+    if (wrong.isEmpty()) println("PASS serialization")
+    // Libraries may leave threads behind.
+    Runtime.getRuntime().halt(if (wrong.isEmpty()) 0 else 1)
+}
+
+private const val WORKERS = 4
+
+private fun read(file: File, out: Path): Program {
+    val folder = out.resolve(file.nameWithoutExtension)
+    val modules = ArrayList<Module>()
+    var name = "main.kt"
+    val text = StringBuilder()
+    fun finish() {
+        if (text.isNotBlank()) {
+            if (modules.isEmpty()) modules += Module("main", emptyList())
+            val path = folder.resolve("source").resolve(modules.last().name).resolve(name)
+            Files.createDirectories(path.parent)
+            modules.last().files.add(Files.writeString(path, text))
+        }
+        text.clear()
+    }
+    for (line in file.readLines()) {
+        val module = Regex("// MODULE: (\\w+)(?:\\((\\w+)\\))?").matchEntire(line)
+        val start = Regex("// FILE: (.+)").matchEntire(line)
+        if (module != null) {
+            finish()
+            modules += Module(module.groupValues[1], listOf(module.groupValues[2]).filter { it.isNotEmpty() })
+        } else if (start != null) {
+            finish()
+            name = start.groupValues[1]
+        } else text.appendLine(line)
+    }
+    finish()
+    return Program(file.nameWithoutExtension, folder, modules)
+}
+
+private fun check(program: Program): String {
+    val stock = all(program, "k2", ::stock)
+    val direct = all(program, "direct", ::direct)
+    if (stock != null) return if (direct == null) "ACCEPTED WRONGLY: $stock" else if (direct.startsWith("CRASH")) direct else "invalid"
+    if (direct != null) return direct
+    val expected = run(program, "k2", "k2")
+    if (!expected.startsWith(OK) && !expected.startsWith("THROWS")) return "BROKEN TEST: $expected"
+    run(program, "direct", "direct").let { if (it != expected) return "DIFFERS: $it instead of $expected" }
+    if (program.modules.size == 1) return "same"
+    for ((user, library, compile) in listOf(Triple("direct-k2", "k2", ::direct), Triple("k2-direct", "direct", ::stock))) {
+        compile(program, program.modules.last(), library, program.folder.resolve(user))?.let { return "MIXED $user: $it" }
+        run(program, user, library).let { if (it != expected) return "MIXED $user: $it instead of $expected" }
+    }
+    return "same"
+}
+
+/** Null, or what the compiler has against the first module that it refuses. */
+private fun all(program: Program, side: String, compile: (Program, Module, String, Path) -> String?): String? =
+    program.modules.firstNotNullOfOrNull { compile(program, it, side, program.folder.resolve(side).resolve(it.name)) }
+
+private fun path(program: Program, module: Module, side: String): List<Path> = module.dependencies.map { program.folder.resolve(side).resolve(it) } + libraries
+
+private fun stock(program: Program, module: Module, side: String, out: Path): String? {
+    val messages = ByteArrayOutputStream()
+    val code = PrintStream(messages).use {
+        K2JVMCompiler().exec(
+            it, "-no-stdlib", "-no-reflect", "-jvm-target", "25", "-nowarn", "-module-name", module.name, plugin,
+            "-classpath", path(program, module, side).joinToString(File.pathSeparator), "-d", out.toString(), *module.files.map(Path::toString).toTypedArray(),
+        )
+    }
+    return if (code == ExitCode.OK) null else messages.toString().lineSequence().firstOrNull { "error: " in it }?.substringAfter("error: ") ?: code.toString()
+}
+
+private val compilers = ThreadLocal.withInitial { DirectCompiler() }
+
+private fun direct(program: Program, module: Module, side: String, out: Path): String? = try {
+    Files.createDirectories(out)
+    for ((name, bytes) in compilers.get().compile(path(program, module, side), module.name, module.files, Options(listOf(plugin)))) {
+        val file = out.resolve(name)
+        Files.createDirectories(file.parent)
+        Files.write(file, bytes)
+    }
+    null
+} catch (e: Decline) {
+    "declined: ${e.message}"
+} catch (e: Exception) {
+    "CRASH $e at ${e.stackTrace.firstOrNull()}"
+}
+
+/** Verifies all classes and calls `box`. */
+private fun run(program: Program, own: String, library: String): String {
+    val last = program.modules.last()
+    val classes = if (own == library) program.folder.resolve(own).resolve(last.name) else program.folder.resolve(own)
+    val folders = listOf(classes) + last.dependencies.map { program.folder.resolve(library).resolve(it) }
+    URLClassLoader((folders + libraries).map { it.toUri().toURL() }.toTypedArray(), ClassLoader.getPlatformClassLoader()).use { loader ->
+        for (folder in folders) for (file in folder.toFile().walk().filter { it.name.endsWith(".class") }) {
+            val name = file.relativeTo(folder.toFile()).path.removeSuffix(".class").replace(File.separatorChar, '.')
+            // Asking for the methods verifies a class without running its initializer.
+            try { loader.loadClass(name).declaredMethods } catch (e: LinkageError) { return "BROKEN $name: $e" }
+        }
+        return try {
+            OK + " " + (loader.loadClass("MainKt").methods.find { it.name == "box" }?.invoke(null) ?: "without box")
+        } catch (e: ClassNotFoundException) {
+            "$OK without functions"
+        } catch (e: InvocationTargetException) {
+            "THROWS ${e.cause}"
+        }
+    }
+}

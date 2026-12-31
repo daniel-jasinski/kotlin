@@ -36,6 +36,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
 
     fun annotated() {
         file.settle()
+        annotations.file(file)
         for (c in file.allClasses()) annotations.header(c)
     }
 

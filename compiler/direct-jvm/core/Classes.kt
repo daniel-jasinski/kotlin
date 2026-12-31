@@ -33,6 +33,7 @@ internal class ModuleEmitter(val module: Module, val version: Int) {
     val hierarchy = Hierarchy(module)
     val plans = InlinePlans(module)
     val closures = Closures(module, plans)
+    val serialization: Serialization? = if (module.options.serialization) Serialization(module) else null
 
     /** The classes of the whole module, known when each has its members. */
     private val gens = LinkedHashMap<String, ClassGen>()
@@ -132,6 +133,11 @@ internal class FileEmitter(private val whole: ModuleEmitter, private val file: S
     val hierarchy = whole.hierarchy
     val plans = whole.plans
     val closures = whole.closures
+    val serialization = whole.serialization
+    private val emitters = HashMap<SourceClass, SerialEmitter>()
+
+    /** Writes what the serialization plugin adds, null for a class that it leaves alone. */
+    fun serial(c: SourceClass): SerialEmitter? = serialization?.takeIf { it.serializable(c) }?.let { emitters.getOrPut(c) { SerialEmitter(this, it, c) } }
     private val version = whole.version
     val gens = LinkedHashMap<String, ClassGen>()
     private val files = HashMap<String, ClassInfo?>()
@@ -356,12 +362,29 @@ internal class FileEmitter(private val whole: ModuleEmitter, private val file: S
     private fun leaves(c: SourceClass): Boolean = c.ancestry.keys.any { a -> a.memberNames.any { n -> (c.allFunctions(n) + c.allProperties(n)).any { it.symbol.modality == Modality.ABSTRACT } } }
 
     private fun sourceClass(c: SourceClass) {
+        serialization?.check(c)
         val gen = open(c.jvmName, c.file, c, access(c), superName(c), interfaces(c))
         join(gen, host(c))
         innerClasses(gen, c)
         gen.body(c)
+        if (serialization?.hasGenerated(c) == true) serializer(gen, c)
         c.container?.let { container(gen, it) }
         for (k in c.entries) c.entryClasses[k.name]?.let { sourceClass(it) }
+    }
+
+    /** The class that writes and reads the instances of [c]. */
+    private fun serializer(beside: ClassGen, c: SourceClass) {
+        val name = serializerOf(c)
+        val parent = SERIAL_INTERNAL + "GeneratedSerializer"
+        hierarchy.add(name, "java/lang/Object", listOf(parent), false)
+        val access = PUBLIC or FINAL or SYNTHETIC
+        val signature = SignatureWriter().classSignature(c, null, listOf(ClassType(serialization!!.needed("GeneratedSerializer"), listOf(Arg(Variance.INV, c.self)), false)), emptyList())
+        val gen = open(name, c.file, null, access or Opcodes.ACC_SUPER or Opcodes.ACC_DEPRECATED, "java/lang/Object", listOf(parent), signature)
+        gen.serializes = c
+        join(gen, host(c))
+        for (g in listOf(beside, gen)) g.cw.visitInnerClass(name, c.jvmName, GENERATED, access or STATIC)
+        generateSequence(c) { it.outer as SourceClass? }.filter { it.outer != null }.forEach { nested(gen, it) }
+        serial(c)!!.serializer(gen)
     }
 
     /** The class for the repetitions of an annotation, which Java wants as the values of one. */
@@ -732,6 +755,9 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
     /** Whether K2 can copy this class into another module, because an inline function makes it. */
     var travels = false
 
+    /** The class whose serializer this is. */
+    var serializes: SourceClass? = null
+
     /** Whether the source has nothing that this class is, such as for a reference. */
     var isSynthetic = false
 
@@ -879,7 +905,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         }
     }
 
-    private fun declareField(access: Int, name: String, desc: String, signature: String?, value: Any?): FieldVisitor {
+    fun declareField(access: Int, name: String, desc: String, signature: String?, value: Any?): FieldVisitor {
         declared[name + desc] = access
         if (value is String && value.length > 21845 && value.toByteArray().size > 65535) decline("long string constant")
         return (if (value != null && shared != null && access and Opcodes.ACC_PRIVATE == 0) shared else cw).visitField(access, name, desc, signature, value)
@@ -2015,7 +2041,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         for (n in packed(c.notes) + c.javaNotes) write(n) { d, visible -> cw.visitAnnotation(d, visible) }
         if (c.record) for (p in c.allDeclaredProperties) if (p.param != null) cw.visitRecordComponent(p.fieldName!!, raw(fieldDesc(p)), SignatureWriter(suppresses(p.notes, c)).field(p.type, false))
         if (!c.isInterface) for (f in c.constructors) if (c.value) valueConstructor(c, f) else constructor(c, f)
-        for (f in c.allDeclaredFunctions) if (f.intrinsic == null) function(f) else if (c.value) valueMember(c, f) else data(c, f)
+        for (f in c.allDeclaredFunctions) if (f.intrinsic == null) function(f) else if (f.intrinsic == SERIALIZER) serializer(c, f) else if (c.value) valueMember(c, f) else data(c, f)
         if (companion != null) standIns(companion)
         if (c.value) valueClass(c)
         if (c.kind == ClassKind.ENUM) enumMembers(c)
@@ -2027,7 +2053,16 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         Bridges(this, c).write()
         if (needed.any { it !in declared }) decline("member in place of a stub for a collection")
         if (c.kind == ClassKind.INTERFACE || c.kind == ClassKind.ANNOTATION && c.allDeclaredProperties.any { it.annotated }) DefaultImpls(this, c).write()
+        module.serial(c)?.members(this)
         staticInit(c, companion)
+    }
+
+    /** The function that hands out the serializer of the class around the companion object [c], or of the object itself. */
+    private fun serializer(c: SourceClass, f: FunctionSymbol) = method(PUBLIC or FINAL, f.binaryName(), f.desc(), null, header = header(f, f.name, f.desc())) { g ->
+        for ((i, p) in f.params.withIndex()) check(g, 1 + i, p.name)
+        val of = if (c.companionObject) c.outer as SourceClass else c
+        if (module.serialization!!.hasGenerated(of)) cw.visitInnerClass(serializerOf(of), of.jvmName, GENERATED, PUBLIC or STATIC or FINAL or SYNTHETIC)
+        module.serial(of)!!.serializer(g)
     }
 
     private fun instanceField(field: String, type: String, hidden: Boolean = false) {
@@ -2049,29 +2084,32 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         val ownInit = c.isObject && (!c.companionObject || c.outer!!.isInterface)
         val delegated = c in module.closures.delegated
         val moved = companion?.movesFields == true
-        if (!ownInit && !delegated && companion == null && c.kind != ClassKind.ENUM) return
+        val serial = module.serial(c)?.takeIf { it.hasStatics }
+        if (!ownInit && !delegated && companion == null && c.kind != ClassKind.ENUM && serial == null) return
         if (delegated && isInterface) decline("delegate in an interface")
         if (ownInit && c.companionObject) declareField(STATIC or FINAL or SYNTHETIC, "$\$INSTANCE", "L$name;", null, null).visitEnd()
         clinit { g ->
             if (delegated) delegatedInit(g)
             if (c.kind == ClassKind.ENUM) enumInit(c, g)
-            if (ownInit) instance(c, g, name, if (c.companionObject) "$\$INSTANCE" else "INSTANCE")
-            if (moved && !c.isInterface) instance(companion, g, name, companion.name)
+            if (ownInit) instance(c, g, name, if (c.companionObject) "$\$INSTANCE" else "INSTANCE") {}
+            if (moved && !c.isInterface) instance(companion, g, name, companion.name) { serial?.first(this, g) }
             else if (companion != null) {
                 g.mv.visitFieldInsn(Opcodes.GETSTATIC, companion.jvmName, "$\$INSTANCE", "L${companion.jvmName};")
                 g.mv.visitFieldInsn(Opcodes.PUTSTATIC, name, companion.name, "L${companion.jvmName};")
                 if (moved) initialize(companion, g) { g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, companion.name, "L${companion.jvmName};") }
             }
+            serial?.last(this, g)
         }
     }
 
     /** Creates the instance of an object and runs its initializers. */
-    private fun instance(c: SourceClass, g: MethodGen, holder: String, field: String) {
+    private fun instance(c: SourceClass, g: MethodGen, holder: String, field: String, before: () -> Unit) {
         g.type(Opcodes.NEW, c.jvmName)
         g.op(Opcodes.DUP)
         g.special(c.jvmName, "<init>", "()V")
         g.op(Opcodes.DUP)
         g.mv.visitFieldInsn(Opcodes.PUTSTATIC, holder, field, "L${c.jvmName};")
+        before()
         // The interface around a companion starts the fields that it has for it.
         if (c.companionObject && c.outer!!.isInterface && c.movesFields) g.op(Opcodes.POP) else initialize(c, g) {}
     }

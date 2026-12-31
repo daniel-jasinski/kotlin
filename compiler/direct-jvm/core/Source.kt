@@ -46,6 +46,9 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int, val fragment
     var notes: List<Note> = emptyList()
         private set
 
+    /** What the file says to the serialization plugin. */
+    var serialNotes: List<Note> = emptyList()
+
     init {
         val directive = ast.child(0, PACKAGE_DIRECTIVE)
         pack = path(ast.last(directive)).joinToString("/")
@@ -61,6 +64,7 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int, val fragment
             imports.add(Import(parts, alias, star, ast.line(ast.start(n))))
             val seen = alias ?: parts.substringAfterLast('/')
             if (!star && !parts.startsWith("kotlin/") && (seen in ignoredAnnotations || seen in jvmAnnotations)) ast.foreign.add(seen)
+            if (star && parts == "kotlinx/serialization") ast.foreign.add("Transient")
         }
         var custom: String? = null
         var shares = false
@@ -73,7 +77,7 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int, val fragment
                 }
                 "JvmMultifileClass" -> { if (ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).isNotEmpty()) decline("file annotation argument"); shares = true }
                 "Suppress", "OptIn" -> Unit
-                else -> decline("file annotation $name")
+                else -> if (!module.options.serialization || serialName(n) !in fileSerials) decline("file annotation $name")
             }
         }
         val simple = java.io.File(ast.file).name.substringBeforeLast('.')
@@ -1102,6 +1106,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
 private val named = KindSet(VALUE_PARAMETER, PROPERTY, DESTRUCTURING_DECLARATION_ENTRY, FUNCTION, CLASS, OBJECT_DECLARATION)
 private val selections = KindSet(DOT_QUALIFIED_EXPRESSION, SAFE_ACCESS_EXPRESSION, CALLABLE_REFERENCE_EXPRESSION)
 private val ignoredAnnotations = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated")
+private val fileSerials = setOf("UseSerializers", "UseContextualSerialization", "ContextualSerialization")
 private val jvmAnnotations = setOf("JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline", "JvmRecord", "JvmSynthetic", "JvmMultifileClass")
 
 private val atomicNames = mapOf("load" to "get", "store" to "set", "exchange" to "getAndSet", "compareAndSet" to "compareAndSet", "fetchAndAdd" to "getAndAdd", "addAndFetch" to "addAndGet")

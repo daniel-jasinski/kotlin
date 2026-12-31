@@ -54,7 +54,16 @@ class SourceClass(
     val declaredFun: Boolean = has(KW_FUN)
     override val functional: Boolean get() = declaredFun
 
+    /** Whether the source annotates the class for the serialization plugin, and whether it names a serializer. */
+    val serializable: Boolean
+    val offersSerializer: Boolean
+
     init {
+        val note = if (!module.options.serialization) null else ast.children(modifiers, ANNOTATION_ENTRY).find { file.serialName(it) == "Serializable" }
+        serializable = note != null
+        offersSerializer = note != null && (kind == ClassKind.CLASS || kind == ClassKind.OBJECT || kind == ClassKind.ENUM ||
+            kind == ClassKind.INTERFACE && (modality == Modality.SEALED || ast.has(ast.child(note, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT)))
+        if (serializable && (home != null || companionObject || outer != null && inner)) decline("serializable class that is local or inner")
         ast.each(modifiers) {
             when (ast.kind(it)) {
                 KW_INLINE -> if (has(KW_VALUE)) decline("inline value class")
@@ -211,6 +220,10 @@ class SourceClass(
                 if (nestedClasses.put(name, c) != null) decline("redeclaration")
             }
         }
+        if (offersSerializer && !isObject && nestedClasses.values.none { it.companionObject }) {
+            val c = SourceClass("$id.Companion", file, ast.companion(node), this, LazyClassScope(this, false), "$jvmName\$Companion")
+            if (nestedClasses.put("Companion", c) != null) decline("redeclaration")
+        }
     }
 
     /** Delays the class scope, because the scope of a nested class exists before the outer header resolves. */
@@ -341,6 +354,19 @@ class SourceClass(
         if (data) dataMembers()
         if (value) valueMembers()
         if (kind == ClassKind.ENUM) enumMembers()
+        if (offersSerializer && isObject) serializer(this)
+        else if (companionObject) (outer as SourceClass).let { if (it.offersSerializer) serializer(it) }
+    }
+
+    /** The function that hands out the serializer of [c], given those for its type parameters. */
+    private fun serializer(c: SourceClass) {
+        val of = module.library.classOrNull(KSERIALIZER) ?: decline("no serialization library")
+        fun serializer(t: Type) = ClassType(of, listOf(Arg(Variance.INV, t)), false)
+        val own = c.params.map { p -> TypeParam(p.name, Variance.INV).also { it.bounds = listOf(Builtins.anyOrNull) } }
+        val self = if (own.isEmpty()) c.self else ClassType(c, own.map { Arg(Variance.INV, it.type) }, false)
+        val f = synthetic("serializer", serializer(self), own.mapIndexed { i, p -> Param("typeSerial$i", serializer(p.type)) }, SERIALIZER)
+        f.typeParams = own.onEach { it.owner = f }
+        add(f)
     }
 
     private fun add(p: PropertySymbol) {
