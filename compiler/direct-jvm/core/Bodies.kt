@@ -7,7 +7,7 @@ import org.jetbrains.kotlin.metadata.deserialization.Flags
 import org.jetbrains.kotlin.name.Name
 
 /** What runs all that is in it. */
-private val straight = setOf(PROPERTY, CALL_EXPRESSION, DOT_QUALIFIED_EXPRESSION, VALUE_ARGUMENT_LIST, VALUE_ARGUMENT, LAMBDA_ARGUMENT, LAMBDA_EXPRESSION, PARENTHESIZED, RETURN, THROW)
+private val straight = KindSet(PROPERTY, CALL_EXPRESSION, DOT_QUALIFIED_EXPRESSION, VALUE_ARGUMENT_LIST, VALUE_ARGUMENT, LAMBDA_ARGUMENT, LAMBDA_EXPRESSION, PARENTHESIZED, RETURN, THROW)
 
 private val binaryNames = mapOf(
     PLUS to "plus", MINUS to "minus", MUL to "times", DIV to "div", PERC to "rem", RANGE to "rangeTo", RANGE_UNTIL to "rangeUntil",
@@ -614,7 +614,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (holder is Qualifier) holder = instance(holder)
         // `run { lazy { … } }` is what its lambda gives.
         val known = infer.zonk(holder.type).let { t -> if (t !is VarType) t else t.v.let { v -> (v.lowers + v.equals).map { infer.zonk(it) }.distinct().singleOrNull() } ?: decline("delegate inference") }
-        if (known is VarType || known.mentionsVar() && ast.kind(n) in setOf(IF, WHEN, TRY)) decline("delegate inference")
+        if (known is VarType || known.mentionsVar() && (ast.kind(n) == IF || ast.kind(n) == WHEN || ast.kind(n) == TRY)) decline("delegate inference")
         var asked = known.classType?.takeIf { it.mentionsVar() }
         if (asked != null) {
             // A provider stands for the delegate that it gives.
@@ -1856,7 +1856,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     /** `x.name` for a Java method `getName`, or one of Kotlin that overrides it. */
     private fun synthetic(receiver: Expr, name: String): Expr? {
         val t = infer.zonk(receiver.type)
-        if (mayBeNull(t) || name.isEmpty() || !Character.isJavaIdentifierStart(name[0])) return null
+        if (mayBeNull(t) || name.isEmpty() || !Character.isJavaIdentifierStart(name[0]) || memberTypes(t).none { it.symbol.reachesJava }) return null
         // A getter comes before the component of a record.
         val component = memberTypes(t).any { m -> m.symbol.ancestry.keys.any { it is JavaClass && name in it.components } } && members(t, "get" + name.replaceFirstChar { it.uppercaseChar() }) { c, n -> c.allFunctions(n) }.none { (f) -> f.params.isEmpty() }
         if (name[0].isUpperCase() && !component) return null
@@ -2432,7 +2432,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (ast.kind(n) == IS_EXPRESSION || ast.kind(n) == BINARY_EXPRESSION && ast.kind(ast.first(ast.child(n, OPERATION_REFERENCE))) in unclearOperations) decline("operation as a when condition")
     }
 
-    private val unclearOperations = setOf(KW_IN, NOT_IN, LT, LTEQ, GT, GTEQ, EQEQ, EXCLEQ, EQEQEQ, EXCLEQEQEQ, ANDAND, OROR)
+    private val unclearOperations = KindSet(KW_IN, NOT_IN, LT, LTEQ, GT, GTEQ, EQEQ, EXCLEQ, EQEQEQ, EXCLEQEQEQ, ANDAND, OROR)
 
     private class Coverage
 
@@ -3528,7 +3528,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun calleeName(n: Int): String? {
         var at = ast.parent(n)
-        while (at >= 0 && ast.kind(at) in setOf(LAMBDA_ARGUMENT, VALUE_ARGUMENT, VALUE_ARGUMENT_LIST, PARENTHESIZED)) at = ast.parent(at)
+        while (at >= 0 && ast.kind(at) in handed) at = ast.parent(at)
         return when (ast.kind(at)) {
             CALL_EXPRESSION -> ast.first(at).let { if (ast.kind(it) == REFERENCE_EXPRESSION) ast.name(it) else null }
             BINARY_EXPRESSION -> ast.name(ast.child(at, OPERATION_REFERENCE)).ifEmpty { null }
@@ -4044,7 +4044,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 }
 
-private val conditionKinds = setOf(WHEN_CONDITION_WITH_EXPRESSION, WHEN_CONDITION_IS_PATTERN, WHEN_CONDITION_IN_RANGE)
+/** What only hands on the value in it. */
+private val handed = KindSet(LAMBDA_ARGUMENT, VALUE_ARGUMENT, VALUE_ARGUMENT_LIST, PARENTHESIZED)
+private val conditionKinds = KindSet(WHEN_CONDITION_WITH_EXPRESSION, WHEN_CONDITION_IS_PATTERN, WHEN_CONDITION_IN_RANGE)
 
 /** Whether the declaration itself gives the property a value. */
 internal fun PropertySymbol.initialized(): Boolean = file!!.ast.has(node, EQ)

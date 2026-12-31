@@ -9,20 +9,24 @@ class Checks(private val module: Module) {
 
     // ---- modifiers ----
 
-    private val functionModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_OPERATOR, KW_INFIX, KW_INLINE, KW_TAILREC, KW_EXTERNAL, KW_SUSPEND, KW_EXPECT, KW_ACTUAL)
-    private val propertyModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_CONST, KW_LATEINIT, KW_INLINE, KW_EXPECT, KW_ACTUAL)
-    private val classModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_SEALED, KW_DATA, KW_INNER, KW_ENUM, KW_FUN, KW_COMPANION, KW_VALUE, KW_INLINE, KW_ANNOTATION, KW_EXPECT, KW_ACTUAL)
-    private val visibilities = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC)
-    private val inheritance = setOf(KW_FINAL, KW_OPEN, KW_ABSTRACT, KW_SEALED)
+    private val functionModifiers = KindSet(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_OPERATOR, KW_INFIX, KW_INLINE, KW_TAILREC, KW_EXTERNAL, KW_SUSPEND, KW_EXPECT, KW_ACTUAL)
+    private val propertyModifiers = KindSet(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_CONST, KW_LATEINIT, KW_INLINE, KW_EXPECT, KW_ACTUAL)
+    private val classModifiers = KindSet(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_SEALED, KW_DATA, KW_INNER, KW_ENUM, KW_FUN, KW_COMPANION, KW_VALUE, KW_INLINE, KW_ANNOTATION, KW_EXPECT, KW_ACTUAL)
+    private val visibilities = KindSet(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC)
+    private val classParameterModifiers = KindSet(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OVERRIDE, KW_OPEN, KW_FINAL, KW_VARARG, KW_ACTUAL)
+    private val parameterModifiers = KindSet(KW_VARARG, KW_NOINLINE, KW_CROSSINLINE)
+    private val localModifiers = KindSet(KW_OPERATOR, KW_INFIX, KW_TAILREC, KW_SUSPEND)
+    private val setterParameterModifiers = KindSet(KW_VARARG)
+    private val inheritance = KindSet(KW_FINAL, KW_OPEN, KW_ABSTRACT, KW_SEALED)
 
-    private fun modifiers(ast: Ast, n: Int, allowed: Set<Int>): Set<Int> {
-        val seen = HashSet<Int>()
+    private fun modifiers(ast: Ast, n: Int, allowed: KindSet): KindSet {
+        val seen = KindSet()
         ast.each(ast.child(n, MODIFIER_LIST)) {
             val kind = ast.kind(it)
             if (kind == ANNOTATION_ENTRY || kind == CONTEXT_PARAMETER_LIST) return@each
             if (kind !in allowed || !seen.add(kind)) decline("modifier")
         }
-        if (seen.count { it in visibilities } > 1 || seen.count { it in inheritance } > 1) decline("incompatible modifiers")
+        if (seen.common(visibilities) > 1 || seen.common(inheritance) > 1) decline("incompatible modifiers")
         if (KW_EXPECT in seen && KW_ACTUAL in seen) decline("expect and actual")
         return seen
     }
@@ -49,7 +53,7 @@ class Checks(private val module: Module) {
 
     fun header(c: SourceClass) {
         val ast = c.file.ast
-        val m = if (c.kind == ClassKind.ENUM_ENTRY) emptySet() else modifiers(ast, c.node, classModifiers)
+        val m = if (c.kind == ClassKind.ENUM_ENTRY) KindSet() else modifiers(ast, c.node, classModifiers)
         if (module.options.progressive && KW_INLINE in m) decline("inline class")
         if (!c.isLocal && !c.anonymous && c.kind != ClassKind.ENUM_ENTRY) explicit(ast, c.node, c.visibility, c.published, c.outer as SourceClass?)
         for (f in c.constructors) if (!f.primary && !c.isLocal) explicit(ast, f.node, f.visibility, f.published, c)
@@ -83,7 +87,7 @@ class Checks(private val module: Module) {
         if ((c.isObject || c.anonymous || c.kind == ClassKind.ENUM_ENTRY) && (c.primaryNode >= 0 || ast.has(ast.child(c.node, CLASS_BODY), SECONDARY_CONSTRUCTOR) || ast.has(c.node, TYPE_PARAMETER_LIST))) decline("object constructor")
         if (c.kind == ClassKind.ENUM && ast.has(c.node, TYPE_PARAMETER_LIST)) decline("generic enum")
         for (p in c.primaryParams) {
-            val pm = modifiers(ast, p, setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OVERRIDE, KW_OPEN, KW_FINAL, KW_VARARG, KW_ACTUAL))
+            val pm = modifiers(ast, p, classParameterModifiers)
             if (!ast.has(p, KW_VAL) && !ast.has(p, KW_VAR) && pm.any { it != KW_VARARG }) decline("parameter modifier")
             if (c.data && KW_VARARG in pm) decline("data class vararg")
             if (KW_PRIVATE in pm && (KW_OPEN in pm || KW_OVERRIDE in pm)) decline("incompatible modifiers")
@@ -123,7 +127,7 @@ class Checks(private val module: Module) {
     }
 
     /** The rules for a class that only says what there is. */
-    private fun expected(c: SourceClass, m: Set<Int>) {
+    private fun expected(c: SourceClass, m: KindSet) {
         val ast = c.file.ast
         val body = ast.child(c.node, CLASS_BODY)
         if (c.outer != null && KW_EXPECT in m || KW_PRIVATE in m) decline("modifier of an expect class")
@@ -139,9 +143,9 @@ class Checks(private val module: Module) {
         }
     }
 
-    private val annotationParameter = setOf(KW_OVERRIDE, KW_OPEN, KW_PRIVATE, KW_PROTECTED, KW_INTERNAL)
+    private val annotationParameter = KindSet(KW_OVERRIDE, KW_OPEN, KW_PRIVATE, KW_PROTECTED, KW_INTERNAL)
 
-    private fun annotationClass(c: SourceClass, m: Set<Int>) {
+    private fun annotationClass(c: SourceClass, m: KindSet) {
         val ast = c.file.ast
         if (m.any { it !in visibilities && it != KW_ANNOTATION && it != KW_EXPECT && it != KW_ACTUAL } || c.isLocal || c.superEntries.isNotEmpty() || ast.has(c.node, TYPE_PARAMETER_LIST)) decline("form of an annotation class")
         ast.each(ast.child(c.node, CLASS_BODY)) { if (ast.kind(it) != CLASS && ast.kind(it) != OBJECT_DECLARATION) decline("member of an annotation class") }
@@ -169,7 +173,7 @@ class Checks(private val module: Module) {
     private fun nests(s: ClassSymbol, c: SourceClass, seen: HashSet<ClassSymbol>): Boolean =
         s === c || s is SourceClass && s.kind == ClassKind.ANNOTATION && seen.add(s) && s.primary!!.params.any { p -> p.type.classType?.symbol?.let { nests(it, c, seen) } == true }
 
-    private fun valueClass(c: SourceClass, m: Set<Int>) {
+    private fun valueClass(c: SourceClass, m: KindSet) {
         val ast = c.file.ast
         // `inline class` is the old way to write a value class. It has no annotation.
         if (("JvmInline" in module.annotations(ast, c.node)) != (c.value && !c.isInlineClass) && !(c.isExpect && c.value)) decline("value class without JvmInline")
@@ -802,7 +806,7 @@ class Checks(private val module: Module) {
             if (c != null && !f.closed) decline("open inline function")
         }
         for (n in ast.children(ast.child(f.node, VALUE_PARAMETER_LIST), VALUE_PARAMETER)) {
-            val pm = modifiers(ast, n, setOf(KW_VARARG, KW_NOINLINE, KW_CROSSINLINE))
+            val pm = modifiers(ast, n, parameterModifiers)
             if ((KW_NOINLINE in pm || KW_CROSSINLINE in pm) && !f.isInline) decline("parameter modifier")
             if (ast.has(n, KW_VAL) || ast.has(n, KW_VAR)) decline("val on a function parameter")
             if (KW_NOINLINE in pm && KW_CROSSINLINE in pm) decline("parameter modifier")
@@ -849,7 +853,7 @@ class Checks(private val module: Module) {
 
     /** A local function has no place among the declarations that the other checks go through. */
     fun local(f: FunctionSymbol) {
-        val m = modifiers(f.file!!.ast, f.node, setOf(KW_OPERATOR, KW_INFIX, KW_TAILREC, KW_SUSPEND))
+        val m = modifiers(f.file!!.ast, f.node, localModifiers)
         if (KW_OPERATOR in m) operator(f, null)
         if (KW_INFIX in m) infix(f, null)
         if (f.isSuspend) suspend(f)
@@ -858,7 +862,7 @@ class Checks(private val module: Module) {
         f.typeParams.forEach { p -> checkBounds(p); p.bounds.forEach { bounds(it) } }
         f.receiver?.let { bounds(it) }
         for (p in f.params) {
-            modifiers(f.file!!.ast, p.node, setOf(KW_VARARG))
+            modifiers(f.file!!.ast, p.node, setterParameterModifiers)
             if (p.noinline || p.crossinline || f.file!!.ast.has(p.node, KW_VAL) || f.file!!.ast.has(p.node, KW_VAR)) decline("parameter modifier")
             if (ofNothing(p)) decline("vararg of Nothing")
             if (p.vararg?.classType?.symbol.let { it != null && it.value && it.id !in unsignedIntegers }) decline("vararg of a value class")
@@ -868,7 +872,7 @@ class Checks(private val module: Module) {
 
     private fun ofNothing(p: Param): Boolean = p.vararg.let { it?.classType?.symbol === Builtins.nothing.symbol || (it as? ParamType)?.param?.bounds?.any { b -> b.classType?.symbol === Builtins.nothing.symbol } == true }
 
-    private fun member(c: SourceClass?, m: Set<Int>, s: CallableSymbol, hasBody: Boolean) {
+    private fun member(c: SourceClass?, m: KindSet, s: CallableSymbol, hasBody: Boolean) {
         if (c == null) return
         if (KW_ABSTRACT in m && !c.isInterface && c.modality != Modality.ABSTRACT && c.modality != Modality.SEALED && c.kind != ClassKind.ENUM) decline("abstract member of a class that is not abstract")
         if (KW_PRIVATE in m && (KW_OPEN in m || KW_ABSTRACT in m || KW_OVERRIDE in m)) decline("incompatible modifiers")

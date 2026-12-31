@@ -246,48 +246,55 @@ internal class Agreement(private val there: Module, private val here: Module) {
     private fun code(a: Expr?, b: Expr?): Boolean {
         if (a == null || b == null) return a === b
         if (a.javaClass != b.javaClass || !same(a.type, b.type)) return false
-        val fine = when (a) {
-            is Const -> a.value == (b as Const).value
-            is GetLocal -> a.local.name == (b as GetLocal).local.name
-            is SetLocal -> same(a.local, (b as SetLocal).local) && a.declares == b.declares
-            is ThisRef -> same(a.owner, (b as ThisRef).owner)
-            is GetProp -> same(a.prop, (b as GetProp).prop) && a.viaSuper == b.viaSuper && (a.receiver == null) == (b.receiver == null)
-            is SetProp -> same(a.prop, (b as SetProp).prop) && a.viaSuper == b.viaSuper && (a.receiver == null) == (b.receiver == null)
-            is GetField -> same(a.prop, (b as GetField).prop)
-            is SetField -> same(a.prop, (b as SetField).prop)
-            is Call -> same(a.fn, (b as Call).fn) && a.viaSuper == b.viaSuper && (a.receiver == null) == (b.receiver == null) && types(a.typeArgs, b.typeArgs) && filled(a.args, b.args) && a.order.contentEquals(b.order)
-            is New -> same(a.ctor, (b as New).ctor) && filled(a.args, b.args) && a.order.contentEquals(b.order)
-            is ArrayOf -> same(a.element, (b as ArrayOf).element) && a.spread.contentEquals(b.spread)
-            is If -> (a.otherwise == null) == ((b as If).otherwise == null)
-            is Loop -> a.label == (b as Loop).label && a.postTest == b.postTest && (a.test == null) == (b.test == null)
-            is Jump -> a.next == (b as Jump).next && a.loop.label == b.loop.label && a.loop.line == b.loop.line
-            is Return -> a.target.name == (b as Return).target.name && a.target.closure == b.target.closure
-            is Try -> a.catches.size == (b as Try).catches.size && a.catches.indices.all { same(a.catches[it].local, b.catches[it].local) } && (a.finally == null) == (b.finally == null)
-            is Is -> same(a.target, (b as Is).target) && a.negated == b.negated
-            is Cast -> same(a.target, (b as Cast).target) && a.safe == b.safe
-            is Logic -> a.and == (b as Logic).and
-            is Equals -> a.identity == (b as Equals).identity && a.negated == b.negated
-            is Compare -> a.op == (b as Compare).op && a.byCall == b.byCall
-            is LambdaExpr -> same(a.frame, (b as LambdaExpr).frame) && same(a.sam, b.sam)
-            is FunctionRef -> same(a.fn, (b as FunctionRef).fn) && a.flags == b.flags && a.adapted == b.adapted && same(a.sam, b.sam) && same(a.holder, b.holder) && same(a.call, b.call)
-            is PropertyRef -> same(a.prop, (b as PropertyRef).prop) && same(a.holder, b.holder)
-            is SuspendWrap -> a.number == (b as SuspendWrap).number
-            is ClassLit -> same(a.of, (b as ClassLit).of)
-            is DeclareClass -> classes[a.symbol] === (b as DeclareClass).symbol
-            is DeclareFunction -> same(a.fn.frame, (b as DeclareFunction).fn.frame) && same(a.fn.result, b.fn.result)
-            is SuperRef -> same(a.owner, (b as SuperRef).owner) && same(a.parent, b.parent)
-            is Step -> a.by == (b as Step).by
-            is ObjectRef -> same(a.symbol, (b as ObjectRef).symbol)
-            is Block, is Throw, is NotNull, is Concat, is Not, is SamWrap, is SamOrLambda, is Discard, is NoMatch -> true
-            is Qualifier -> false
-            is Deferred -> same(a.actual, (b as Deferred).actual)
-        }
-        if (!fine) return false
+        if (!alike(a, b)) return false
         val under = ArrayList<Expr>()
         b.children { under.add(it) }
         var i = 0
         a.children { if (i >= under.size || !code(it, under[i++])) return false }
         return i == under.size
+    }
+
+    /** Whether the expressions agree, apart from those inside. Two functions, as the JVM never compiles one that is too large. */
+    private fun alike(a: Expr, b: Expr): Boolean = when (a) {
+        is Const -> a.value == (b as Const).value
+        is GetLocal -> a.local.name == (b as GetLocal).local.name
+        is SetLocal -> same(a.local, (b as SetLocal).local) && a.declares == b.declares
+        is ThisRef -> same(a.owner, (b as ThisRef).owner)
+        is GetProp -> same(a.prop, (b as GetProp).prop) && a.viaSuper == b.viaSuper && (a.receiver == null) == (b.receiver == null)
+        is SetProp -> same(a.prop, (b as SetProp).prop) && a.viaSuper == b.viaSuper && (a.receiver == null) == (b.receiver == null)
+        is Call -> same(a.fn, (b as Call).fn) && a.viaSuper == b.viaSuper && (a.receiver == null) == (b.receiver == null) && types(a.typeArgs, b.typeArgs) && filled(a.args, b.args) && a.order.contentEquals(b.order)
+        is New -> same(a.ctor, (b as New).ctor) && filled(a.args, b.args) && a.order.contentEquals(b.order)
+        is If -> (a.otherwise == null) == ((b as If).otherwise == null)
+        else -> alikeRarely(a, b)
+    }
+
+    private fun alikeRarely(a: Expr, b: Expr): Boolean = when (a) {
+        is GetField -> same(a.prop, (b as GetField).prop)
+        is SetField -> same(a.prop, (b as SetField).prop)
+        is ArrayOf -> same(a.element, (b as ArrayOf).element) && a.spread.contentEquals(b.spread)
+        is Loop -> a.label == (b as Loop).label && a.postTest == b.postTest && (a.test == null) == (b.test == null)
+        is Jump -> a.next == (b as Jump).next && a.loop.label == b.loop.label && a.loop.line == b.loop.line
+        is Return -> a.target.name == (b as Return).target.name && a.target.closure == b.target.closure
+        is Try -> a.catches.size == (b as Try).catches.size && a.catches.indices.all { same(a.catches[it].local, b.catches[it].local) } && (a.finally == null) == (b.finally == null)
+        is Is -> same(a.target, (b as Is).target) && a.negated == b.negated
+        is Cast -> same(a.target, (b as Cast).target) && a.safe == b.safe
+        is Logic -> a.and == (b as Logic).and
+        is Equals -> a.identity == (b as Equals).identity && a.negated == b.negated
+        is Compare -> a.op == (b as Compare).op && a.byCall == b.byCall
+        is LambdaExpr -> same(a.frame, (b as LambdaExpr).frame) && same(a.sam, b.sam)
+        is FunctionRef -> same(a.fn, (b as FunctionRef).fn) && a.flags == b.flags && a.adapted == b.adapted && same(a.sam, b.sam) && same(a.holder, b.holder) && same(a.call, b.call)
+        is PropertyRef -> same(a.prop, (b as PropertyRef).prop) && same(a.holder, b.holder)
+        is SuspendWrap -> a.number == (b as SuspendWrap).number
+        is ClassLit -> same(a.of, (b as ClassLit).of)
+        is DeclareClass -> classes[a.symbol] === (b as DeclareClass).symbol
+        is DeclareFunction -> same(a.fn.frame, (b as DeclareFunction).fn.frame) && same(a.fn.result, b.fn.result)
+        is SuperRef -> same(a.owner, (b as SuperRef).owner) && same(a.parent, b.parent)
+        is Step -> a.by == (b as Step).by
+        is ObjectRef -> same(a.symbol, (b as ObjectRef).symbol)
+        is Block, is Throw, is NotNull, is Concat, is Not, is SamWrap, is SamOrLambda, is Discard, is NoMatch -> true
+        is Qualifier -> false
+        is Deferred -> same(a.actual, (b as Deferred).actual)
+        else -> false
     }
 
     private fun filled(a: Array<Expr?>, b: Array<Expr?>) = a.size == b.size && a.indices.all { (a[it] == null) == (b[it] == null) }

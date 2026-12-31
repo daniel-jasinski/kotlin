@@ -59,7 +59,7 @@ internal val unsigned: Map<String, String> = mapOf("UInt" to "I", "ULong" to "J"
 /** What the JVM knows of a descriptor of a value or a method. */
 internal fun raw(desc: String): String {
     // Only a method has marks further in.
-    if (desc[0] == '(') { if (desc.indexOf(MARK) < 0 && desc.indexOf(NULLABLE_MARK) < 0) return desc } else if (!isMarked(desc)) return desc
+    if (desc[0] == '(') { if (!hasMarks(desc)) return desc } else if (!isMarked(desc)) return desc
     val out = StringBuilder(desc.length)
     var i = 0
     while (i < desc.length) {
@@ -67,6 +67,16 @@ internal fun raw(desc: String): String {
         if (c == MARK || c == NULLABLE_MARK) i = desc.indexOf(';', i) + 1 else { out.append(c); i++ }
     }
     return out.toString()
+}
+
+private fun hasMarks(desc: String): Boolean {
+    var i = 0
+    while (i < desc.length) when (desc[i]) {
+        MARK, NULLABLE_MARK -> return true
+        'L' -> i = desc.indexOf(';', i) + 1
+        else -> i++
+    }
+    return false
 }
 
 /** Follows the variables that inference has fixed. */
@@ -336,7 +346,9 @@ private fun overridesOther(f: FunctionSymbol, mark: String): Boolean = f.isOverr
     }
 }
 
-internal fun getterDesc(p: PropertySymbol): String {
+internal fun getterDesc(p: PropertySymbol): String = p.typedGetter ?: typedGetter(p).also { if (!p.type.mentionsVar()) p.typedGetter = it }
+
+private fun typedGetter(p: PropertySymbol): String {
     val self = p.onValue && !p.isUnderlying()
     p.getter?.desc?.let { d -> return if (p.origin == Origin.KOTLIN) marked(d, listOfNotNull(if (self) p.owner!!.self else null) + p.inputs, p.type) else d }
     val r = descOf(p.type)
@@ -362,8 +374,18 @@ internal fun annotationsDesc(p: PropertySymbol) = "(" + p.inputs.joinToString(""
 internal fun setterDesc(p: PropertySymbol): String = p.setter?.desc?.let { d -> if (p.origin == Origin.KOTLIN) marked(d, listOfNotNull(if (p.onValue) p.owner!!.self else null) + p.inputs + p.type, null) else d } ?: ("(" + (if (p.onValue) selfDesc(p.owner!!) else "") + p.inputs.joinToString("") { descOf(it) } + descOf(p.type) + ")V")
 internal fun fieldDesc(p: PropertySymbol): String = p.fieldDesc?.let { d -> if (p.origin == Origin.KOTLIN && settled(p.type).classType?.symbol?.value == true) marked("()$d", emptyList(), p.type).substring(2) else d } ?: descOf(p.type)
 
-/** Splits a method descriptor into its parameter descriptors. */
+private const val DESCRIPTORS = 1 shl 16
+private val split = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+
+/** The descriptors of the parameters in that of a method. */
 internal fun paramDescs(desc: String): List<String> {
+    split[desc]?.let { return it }
+    // A service that runs for long sees ever more of them.
+    if (split.size > DESCRIPTORS) split.clear()
+    return parameters(desc).also { split[desc] = it }
+}
+
+private fun parameters(desc: String): List<String> {
     val result = ArrayList<String>()
     var i = 1
     while (desc[i] != ')') {

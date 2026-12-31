@@ -127,4 +127,4 @@ internal fun assignedAfter(ast: Ast, root: Int, n: Int): Set<String> {
     return names
 }
 
-internal val assignments = setOf(EQ, PLUSEQ, MINUSEQ, MULTEQ, DIVEQ, PERCEQ)
+internal val assignments = KindSet(EQ, PLUSEQ, MINUSEQ, MULTEQ, DIVEQ, PERCEQ)

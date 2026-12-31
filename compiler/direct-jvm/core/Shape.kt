@@ -15,24 +15,24 @@ internal class Shape(private val ast: Ast) {
             FILE_ANNOTATION_LIST -> fileAnnotations(ast).let { all -> if (all.mapTo(HashSet()) { annotationName(ast, it) }.size != all.size) decline("repeated annotation") }
             CATCH -> ast.each(ast.child(n, VALUE_PARAMETER_LIST)) { if (declares(it) || ast.has(it, EQ)) decline("catch parameter") }
             SECONDARY_CONSTRUCTOR -> {
-                modifiers(n, visibilities + KW_ACTUAL)
+                modifiers(n, visibleOrActual)
                 ast.each(ast.child(n, VALUE_PARAMETER_LIST)) {
                     if (declares(it)) decline("val on a constructor parameter")
-                    modifiers(it, setOf(KW_VARARG))
+                    modifiers(it, vararg)
                 }
             }
             PRIMARY_CONSTRUCTOR -> {
-                modifiers(n, visibilities + KW_ACTUAL)
+                modifiers(n, visibleOrActual)
                 if (ast.has(n, MODIFIER_LIST) && !ast.has(n, KW_CONSTRUCTOR)) decline("constructor keyword expected")
             }
             LABELED_EXPRESSION -> if (ast.kind(ast.last(n)) == LABELED_EXPRESSION) decline("several labels")
             FUNCTION -> function(n)
             TYPE_PROJECTION -> if (ast.has(n, MUL) && ast.has(n, MODIFIER_LIST)) decline("projected star")
             TYPEALIAS -> {
-                modifiers(n, if (ast.parent(n) == 0) visibilities + KW_ACTUAL else visibilities)
+                modifiers(n, if (ast.parent(n) == 0) visibleOrActual else visibilities)
                 ast.each(ast.child(n, TYPE_PARAMETER_LIST)) { if (ast.has(it, TYPE_REFERENCE) || ast.has(it, MODIFIER_LIST)) decline("alias parameter") }
             }
-            ENUM_ENTRY -> modifiers(n, emptySet())
+            ENUM_ENTRY -> modifiers(n, none)
             WHEN -> {
                 val variable = ast.child(n, PROPERTY)
                 if (variable >= 0 && (ast.has(variable, KW_VAR) || !ast.has(variable, EQ))) decline("variable of a when")
@@ -45,9 +45,14 @@ internal class Shape(private val ast: Ast) {
         }
     }
 
-    private val visibilities = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC)
+    private val visibilities = KindSet(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC)
+    private val visibleOrActual = visibilities + KW_ACTUAL
+    private val visibleOrInline = visibilities + KW_INLINE
+    private val inline = KindSet(KW_INLINE)
+    private val vararg = KindSet(KW_VARARG)
+    private val none = KindSet()
 
-    private fun modifiers(n: Int, allowed: Set<Int>) = ast.each(ast.child(n, MODIFIER_LIST)) {
+    private fun modifiers(n: Int, allowed: KindSet) = ast.each(ast.child(n, MODIFIER_LIST)) {
         if (ast.kind(it) != ANNOTATION_ENTRY && ast.kind(it) !in allowed) decline("modifier")
     }
 
@@ -125,7 +130,7 @@ internal class Shape(private val ast: Ast) {
 
     private fun accessor(n: Int) {
         val getter = ast.has(n, KW_GET)
-        modifiers(n, (if (getter) emptySet() else visibilities) + KW_INLINE)
+        modifiers(n, if (getter) inline else visibleOrInline)
         val result = ast.child(n, TYPE_REFERENCE)
         if (!getter && result >= 0 && ast.raw(result) != "Unit") decline("setter result type")
         ast.each(ast.child(n, VALUE_PARAMETER_LIST)) { if (declares(it)) decline("val on a setter parameter") }

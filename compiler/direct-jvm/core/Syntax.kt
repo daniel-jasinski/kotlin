@@ -90,6 +90,39 @@ internal object Names {
     private fun place(hash: Int, size: Int) = hash xor (hash ushr 15) and size - 1
 }
 
+/** Kinds of nodes. */
+internal class KindSet(vararg kinds: Int) {
+    private val bits = LongArray(WORDS)
+
+    init { for (k in kinds) add(k) }
+
+    operator fun contains(kind: Int): Boolean = kind >= 0 && bits[kind shr 6] ushr kind and 1 != 0L
+
+    /** Returns whether [kind] is new. */
+    fun add(kind: Int): Boolean = (kind !in this).also { bits[kind shr 6] = bits[kind shr 6] or (1L shl kind) }
+    operator fun plus(kind: Int): KindSet = KindSet(kind).also { for (i in bits.indices) it.bits[i] = it.bits[i] or bits[i] }
+
+    /** How many kinds are in both. */
+    fun common(other: KindSet): Int { var n = 0; for (i in bits.indices) n += (bits[i] and other.bits[i]).countOneBits(); return n }
+
+    inline fun any(test: (Int) -> Boolean): Boolean { each { if (test(it)) return true }; return false }
+    inline fun none(test: (Int) -> Boolean): Boolean = !any(test)
+
+    inline fun each(action: (Int) -> Unit) {
+        for (i in 0 until WORDS) {
+            var left = word(i)
+            while (left != 0L) {
+                action(i * 64 + left.countTrailingZeroBits())
+                left = left and left - 1
+            }
+        }
+    }
+
+    fun word(i: Int): Long = bits[i]
+
+    companion object { const val WORDS = 4 }
+}
+
 /** What one thread needs to read files. */
 class Parsers internal constructor(internal val own: Parser?) {
     constructor() : this(Parser())

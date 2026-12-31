@@ -421,6 +421,10 @@ that reason
   their tokens, and writes the tree directly into the arrays of `Ast`. A
   node comes after its children there, so that the left side of an
   operator needs no place kept in advance,
+* `Lists.kt` replaces the functions of the standard library that return a
+  list or an empty collection. There each has a class of its own, and a call
+  on a list that can be of many classes goes through a search in a table,
+* a `KindSet` holds kinds of nodes and tokens as bits,
 * a `Library` keeps the class files that it has read, and
 * `ClassOut` writes the class files and `Frames` computes their frames in
   one loop over the finished code of a method, where the `ClassWriter` of

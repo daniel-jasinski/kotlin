@@ -105,6 +105,9 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
     private val scopes = java.util.concurrent.ConcurrentHashMap<String, List<Member<FunctionSymbol>>>()
     private val propertyScopes = java.util.concurrent.ConcurrentHashMap<String, List<Member<PropertySymbol>>>()
 
+    /** Whether a function of Java can be among those of the class. The library has some that stand for a class of Java. */
+    val reachesJava: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) { ancestry.keys.any { it.origin == Origin.JAVA || it.id.startsWith("kotlin/") && it.id != "kotlin/Any" } }
+
     /** Declared and inherited functions, without those another one in the list overrides. */
     fun allFunctions(name: String): List<Member<FunctionSymbol>> {
         scopes[name]?.let { return it }
@@ -462,7 +465,7 @@ class PropertySymbol(name: String) : CallableSymbol(name) {
     private var pending: (() -> Type)? = null
     var type: Type
         get() = known ?: pending!!().also { known = it }
-        set(value) { known = value }
+        set(value) { known = value; typedGetter = null }
     fun infer(compute: () -> Type) { pending = compute }
 
     var contextParams: List<Param> = emptyList()
@@ -482,6 +485,10 @@ class PropertySymbol(name: String) : CallableSymbol(name) {
 
     /** Accessor methods, null when the property is read or written through its field. */
     var getter: Accessor? = null
+        set(value) { field = value; typedGetter = null }
+
+    /** The descriptor of the getter with marks, once it is known. */
+    var typedGetter: String? = null
     var setter: Accessor? = null
     var fieldName: String? = null
     var fieldDesc: String? = null
