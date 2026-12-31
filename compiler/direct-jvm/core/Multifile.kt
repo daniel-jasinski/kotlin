@@ -1,7 +1,6 @@
 package org.jetbrains.kotlin.direct
 
 import org.jetbrains.org.objectweb.asm.ClassReader
-import org.jetbrains.org.objectweb.asm.ClassWriter
 import org.jetbrains.org.objectweb.asm.Label
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type
@@ -15,7 +14,8 @@ import org.jetbrains.org.objectweb.asm.tree.MethodNode
  * there that are not private.
  */
 internal fun multifileClass(name: String, version: Int, parts: List<ClassGen>, written: (ClassGen) -> ByteArray): ByteArray {
-    val out = ClassWriter(ClassWriter.COMPUTE_MAXS)
+    // Its methods have no branches where classes could meet.
+    val out = ClassOut { _, _ -> "java/lang/Object" }
     out.visit(version, Opcodes.ACC_PUBLIC or Opcodes.ACC_FINAL or Opcodes.ACC_SUPER, name, null, "java/lang/Object", null)
     parts.singleOrNull()?.let { out.visitSource(java.io.File(it.file.ast.file).name, null) }
     val taken = HashSet<String>()

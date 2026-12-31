@@ -183,6 +183,11 @@ internal class Copied(val name: String, private val bytes: ByteArray) {
 
         override fun map(internalName: String): String = names[internalName] ?: internalName
 
+        // Most code has nothing to rename.
+        override fun mapType(internalName: String?): String? = if (names.isEmpty()) internalName else super.mapType(internalName)
+        override fun mapDesc(descriptor: String): String = if (names.isEmpty()) descriptor else super.mapDesc(descriptor)
+        override fun mapMethodDesc(descriptor: String): String = if (names.isEmpty()) descriptor else super.mapMethodDesc(descriptor)
+
         override fun mapSignature(signature: String?, typeSignature: Boolean): String? = super.mapSignature(signature, typeSignature).also { if (own == null) own = emptySet() }
 
         override fun createSignatureRemapper(to: SignatureVisitor): SignatureVisitor {

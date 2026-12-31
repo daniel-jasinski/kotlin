@@ -19,6 +19,7 @@ compiler/direct-jvm/testData/box/destructuringForms.kt
 compiler/direct-jvm/testData/box/enclosingMethods.kt
 compiler/direct-jvm/testData/box/explicitBackingFields.kt
 compiler/direct-jvm/testData/box/finallyInLibraries.kt
+compiler/direct-jvm/testData/box/frames.kt
 compiler/direct-jvm/testData/box/friendModules.kt
 compiler/direct-jvm/testData/box/genericReferences.kt
 compiler/direct-jvm/testData/box/hiddenConstructors.kt

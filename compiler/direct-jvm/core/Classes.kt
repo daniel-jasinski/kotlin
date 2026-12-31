@@ -1,11 +1,9 @@
 package org.jetbrains.kotlin.direct
 
 import java.lang.invoke.LambdaMetafactory
-import org.jetbrains.org.objectweb.asm.ClassWriter
 import org.jetbrains.org.objectweb.asm.FieldVisitor
 import org.jetbrains.org.objectweb.asm.Handle
 import org.jetbrains.org.objectweb.asm.Label
-import org.jetbrains.org.objectweb.asm.MethodTooLargeException
 import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type as AsmType
@@ -718,9 +716,7 @@ internal class Implemented(val method: String, val desc: String, val erased: Str
 
 /** One class file in the making. */
 internal class ClassGen(val module: FileEmitter, val name: String, val file: SourceFile, val symbol: SourceClass?, val isInterface: Boolean) {
-    val cw = object : ClassWriter(COMPUTE_FRAMES or COMPUTE_MAXS) {
-        override fun getCommonSuperClass(type1: String, type2: String): String = module.hierarchy.common(type1, type2)
-    }
+    val cw = ClassOut(module.hierarchy::common)
 
     /** Access flags by name and descriptor. */
     val declared = HashMap<String, Int>()
@@ -858,7 +854,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         for (m in module.nests[name].orEmpty()) cw.visitNestMember(m)
         if (!copy) MetadataWriter(module, this).write()
         cw.visitEnd()
-        return try { cw.toByteArray() } catch (_: MethodTooLargeException) { decline("method too large") }
+        return cw.toByteArray()
     }
 
     /** Keeps the constants of each enum class in the field for it. */

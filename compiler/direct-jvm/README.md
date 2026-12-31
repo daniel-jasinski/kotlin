@@ -378,7 +378,7 @@ changes the numbers a lot, so compare two versions side by side.
 
 The goal is 100,000 lines per second. On the development machine, which
 had other work to do, 8 threads compiled `core`, 23,000 lines in 43 files,
-at medians of 87,000 to 93,000 and at best at 111,000. One thread reached
+at medians of 91,000 to 93,000 and at best at 116,000. One thread reached
 39,000 and at best 44,000. K2 reached 2,800 for an earlier `core` of
 17,700 lines. The largest file limits the gain, as one
 thread resolves it.
@@ -399,8 +399,13 @@ that reason
 * a lookup hands on one level of candidates at a time and leaves out the
   empty ones,
 * a `Library` keeps the class files that it has read, and
-* labels for lines and variables start no block in ASM, which computes a
-  frame for each block.
+* `ClassOut` writes the class files and `Frames` computes their frames in
+  one loop over the finished code of a method, where the `ClassWriter` of
+  ASM follows each instruction as it comes and merges frames later.
+
+ASM still reads class files, and the coroutine transformer of K2 needs its
+trees. `ClassOut` declines what the compiler never writes, and a method
+with a jump over more than 32,767 bytes.
 
 `perf stat` with the events `instructions` and `cycles` for the thread
 `direct-jvm` compares two versions far better than the time does, once the

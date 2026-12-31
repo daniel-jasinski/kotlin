@@ -98,8 +98,8 @@ internal class Code(to: MethodVisitor) : MethodVisitor(Opcodes.API_VERSION, to) 
     /** The names that the classes of an inline function have in the code at hand, where it has copies of them. */
     val renamed = HashMap<String, String>(0)
     private val names = Copied.Names(renamed)
-    private fun name(type: String) = if (renamed.isEmpty()) type else names.mapType(type)
-    private fun shape(descriptor: String) = raw(descriptor).let { if (renamed.isEmpty()) it else if (it[0] == '(') names.mapMethodDesc(it) else names.mapDesc(it) }
+    private fun name(type: String) = names.mapType(type)
+    private fun shape(descriptor: String) = raw(descriptor).let { if (it[0] == '(') names.mapMethodDesc(it) else names.mapDesc(it) }
 
     private fun flush() {
         cast?.let { cast = null; count++; mv.visitTypeInsn(Opcodes.CHECKCAST, name(it)) }
@@ -108,7 +108,7 @@ internal class Code(to: MethodVisitor) : MethodVisitor(Opcodes.API_VERSION, to) 
     private fun next() {
         flush()
         if (line > 0) {
-            val l = Marks.passive()
+            val l = Mark()
             mv.visitLabel(l)
             mv.visitLineNumber(line, l)
             line = 0
@@ -145,17 +145,6 @@ internal fun nameOf(l: Local): String? = if (l.name == "_") "<unused var>" else 
 /** A label that knows how many instructions come before it. */
 private class Mark : Label() {
     var offset = 0
-}
-
-private object Marks {
-    /** Says that a label only gives a place to a line or a variable. ASM has it for what it reads itself. */
-    private const val DEBUG_ONLY: Short = 1
-    private val flags: java.lang.invoke.VarHandle? = try {
-        java.lang.invoke.MethodHandles.privateLookupIn(Label::class.java, java.lang.invoke.MethodHandles.lookup()).findVarHandle(Label::class.java, "flags", Short::class.javaPrimitiveType)
-    } catch (_: ReflectiveOperationException) { null }
-
-    /** A label that nothing jumps to. ASM starts a block of code at any other, which makes the frames cost more. */
-    fun passive() = Mark().also { flags?.set(it as Label, DEBUG_ONLY) }
 }
 
 /** Writes the code of one JVM method. */
@@ -254,7 +243,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     /** The names of what arrives in a method for the code around it. */
     val arriving = HashMap<Local, String>(0)
 
-    private fun here() = Marks.passive().also(mv::visitLabel)
+    private fun here() = Mark().also(mv::visitLabel)
 
     /** Ends the variables from the number [first] on, which no code after this can see. */
     private fun close(first: Int) {
