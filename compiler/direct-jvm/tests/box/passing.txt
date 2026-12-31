@@ -350,11 +350,13 @@ compiler/direct-jvm/testData/box/superAmongSeveralParents.kt
 compiler/direct-jvm/testData/box/suspendFunctionTypes.kt
 compiler/direct-jvm/testData/box/suspendInterfaceBeforeOuterFunction.kt
 compiler/direct-jvm/testData/box/suspendInterfaces.kt
+compiler/direct-jvm/testData/box/suspendInterfacesInLibraries.kt
 compiler/direct-jvm/testData/box/suspendMain.kt
 compiler/direct-jvm/testData/box/suspendMembersOfValueClasses.kt
 compiler/direct-jvm/testData/box/suspendReferences.kt
 compiler/direct-jvm/testData/box/syntheticIsGetters.kt
 compiler/direct-jvm/testData/box/syntheticMembers.kt
+compiler/direct-jvm/testData/box/triesInLibraries.kt
 compiler/direct-jvm/testData/box/unnamedVariables.kt
 compiler/direct-jvm/testData/box/unusedComponents.kt
 compiler/direct-jvm/testData/box/valueClassBounds.kt

@@ -7,11 +7,13 @@ import org.jetbrains.org.objectweb.asm.Label
 import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type as AsmType
+import org.jetbrains.org.objectweb.asm.tree.AbstractInsnNode
 import org.jetbrains.org.objectweb.asm.tree.ClassNode
 import org.jetbrains.org.objectweb.asm.tree.FieldInsnNode
 import org.jetbrains.org.objectweb.asm.tree.InsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodNode
+import org.jetbrains.org.objectweb.asm.tree.VarInsnNode
 
 /** The class of the standard library for a reference to a functional interface constructor. */
 private const val CREATOR = "FunInterfaceConstructorReference"
@@ -955,10 +957,26 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
                     m.instructions.set(insn, MethodInsnNode(Opcodes.INVOKESTATIC, gen.name, gen.opening("access$${insn.name}", full) { it.visitMethodInsn(insn.opcode, insn.owner, insn.name, insn.desc, insn.itf) }, full, gen.isInterface))
                 }
             }
-            if (m.tryCatchBlocks.isNotEmpty()) removeDeadCode(m)
+            if (m.tryCatchBlocks.isNotEmpty()) { removeDeadCode(m); holdBack(m) }
             m.accept(cw)
         }
         copied.clear()
+    }
+
+    /**
+     * K2 leaves a value on the stack when it copies code that stores the value
+     * and loads it next. Its handlers cannot cope with one that is there when a
+     * `try` starts, so that something has to stand between the two.
+     */
+    private fun holdBack(m: MethodNode) {
+        fun between(n: AbstractInsnNode) = n.opcode < 0 || n.opcode == Opcodes.NOP
+        for (start in m.tryCatchBlocks.mapTo(LinkedHashSet()) { it.start }) {
+            val load = generateSequence<AbstractInsnNode>(start) { it.next }.firstOrNull { !between(it) } as? VarInsnNode ?: continue
+            val store = generateSequence<AbstractInsnNode>(start) { it.previous }.firstOrNull { !between(it) } as? VarInsnNode ?: continue
+            if (load.`var` != store.`var` || load.opcode !in Opcodes.ILOAD..Opcodes.ALOAD || store.opcode !in Opcodes.ISTORE..Opcodes.ASTORE) continue
+            m.instructions.insertBefore(load, InsnNode(Opcodes.ICONST_0))
+            m.instructions.insertBefore(load, InsnNode(Opcodes.POP))
+        }
     }
 
     /** A public method that does one thing only this class can do. */
@@ -1037,14 +1055,21 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
                 g.virtual(name, method, spec)
             }
         }
-        method(PUBLIC or FINAL, method, spec, null, header = Header(signature, null, emptyList()), split = split) { g ->
+        fun write(name: String, split: Splitting?, start: (MethodGen) -> Unit) = method(PUBLIC or FINAL, name, spec, null, header = Header(signature, null, emptyList()), inline = name != method, split = split) { g ->
             lambdaEnv(g, b, outer, from)
             checks(g, e, 1, paramDescs(spec))
             var at = 1
             for ((l, d) in e.frame.inputs.zip(paramDescs(spec))) { g.env.slots[l] = Slot(at, d, false); at += sizeOf(d) }
             if (e.frame.suspends) g.continuation = at
+            start(g)
             run(g, e.frame, back)
         }
+        // K2 puts a lambda in the place of an inline parameter, which can add points where the coroutine is suspended.
+        if (split != null && travels && b.captures.any { it.inlineable }) {
+            around[method + FOR_INLINE + spec] = method to spec
+            write(method + FOR_INLINE, null) { it.nameState(split.state().name, name) }
+        }
+        write(method, split) { }
         if (fields.isEmpty()) singleton() else if (delegated.isNotEmpty()) clinit { g -> delegatedInit(g) }
         implements(iface, method, spec, erased)
     }

@@ -108,9 +108,11 @@ compiler/direct-jvm/testData/box/reifiedElementsAcrossModules.kt
 compiler/direct-jvm/testData/box/reifiedValues.kt
 compiler/direct-jvm/testData/box/repeatedAnnotations.kt
 compiler/direct-jvm/testData/box/suspendInterfaces.kt
+compiler/direct-jvm/testData/box/suspendInterfacesInLibraries.kt
 compiler/direct-jvm/testData/box/suspendMain.kt
 compiler/direct-jvm/testData/box/syntheticIsGetters.kt
 compiler/direct-jvm/testData/box/syntheticMembers.kt
+compiler/direct-jvm/testData/box/triesInLibraries.kt
 compiler/direct-jvm/testData/box/valueClassesOfLibraries.kt
 compiler/testData/codegen/box/annotations/annotationWithDefaultArgInDifferentModule.kt
 compiler/testData/codegen/box/annotations/annotations0.kt
