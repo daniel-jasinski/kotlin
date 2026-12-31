@@ -403,8 +403,8 @@ at medians of 91,000 to 93,000 and at best at 116,000. One thread reached
 thread resolves it.
 
 The hardware counters of the processor say where one warm thread loses
-its time: about 39% of what it could start goes to waiting for code to
-arrive, 16% to wrong guesses of branches and 19% to memory and busy units
+its time: about 42% of what it could start goes to waiting for code to
+arrive, 16% to wrong guesses of branches and 15% to memory and busy units
 together. The compiler runs a lot of different code for each expression,
 which does not fit the first cache for instructions. So less code and less
 repeated work help here, where a denser layout of the data does not. For
@@ -432,8 +432,8 @@ reports the error. Of the files of the surveyed projects 1 in 90 goes
 there. See "Parser check".
 
 ASM still reads class files, and the coroutine transformer of K2 needs its
-trees. `ClassOut` declines what the compiler never writes, and a method
-with a jump over more than 32,767 bytes.
+trees. `ClassOut` declines what the compiler never writes. When a jump of a
+method is too far for two bytes, it writes the code again with `goto_w`.
 
 `perf stat` with the events `instructions` and `cycles` for the thread
 `direct-jvm` compares two versions far better than the time does, once the

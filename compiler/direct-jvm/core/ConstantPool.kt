@@ -30,7 +30,9 @@ internal class Bytes(size: Int = 64) {
 
     fun short(at: Int, v: Int) { data[at] = (v shr 8).toByte(); data[at + 1] = v.toByte() }
     fun int(at: Int, v: Int) { short(at, v shr 16); short(at + 2, v) }
-    fun add(b: Bytes) { val at = room(b.size); System.arraycopy(b.data, 0, data, at, b.size) }
+    fun shortAt(at: Int): Int = (data[at].toInt() and 255 shl 8) or (data[at + 1].toInt() and 255)
+    fun add(b: Bytes) = add(b, 0, b.size)
+    fun add(b: Bytes, from: Int, to: Int) { val at = room(to - from); System.arraycopy(b.data, from, data, at, to - from) }
 
     /** The text in the form of class files, after its length. */
     fun text(s: String) {

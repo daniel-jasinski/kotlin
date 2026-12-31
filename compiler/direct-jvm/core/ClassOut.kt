@@ -22,8 +22,7 @@ private fun unsupported(what: String): Nothing = decline("$what in a class file"
  * the closest superclass of two classes.
  *
  * It takes the place of the `ClassWriter` of ASM, which needs more time as it
- * can do more. This one declines what the compiler never writes, and jumps
- * over more than 32,767 bytes.
+ * can do more. This one declines what the compiler never writes.
  */
 internal class ClassOut(common: (String, String) -> String) : ClassVisitor(API) {
     val pool = ConstantPool()
@@ -438,11 +437,11 @@ private class MethodOut(private val cls: ClassOut, private val access: Int, priv
 
     override fun visitMaxs(maxStack: Int, maxLocals: Int) {
         if (code.size > 65535) decline("method too large")
+        if (code.size > FAR && (0 until jumpCount).any { jumps[it * 2 + 1] > 0 && isFar(jumpTargets[it]!!.offset - jumps[it * 2]) }) widen()
         for (i in 0 until jumpCount) {
             val at = jumps[i * 2 + 1]
             val by = jumpTargets[i]!!.offset - jumps[i * 2]
-            if (at < 0) code.int(-at, by)
-            else { if (by.toShort().toInt() != by) decline("long jump"); code.short(at, by) }
+            if (at < 0) code.int(-at, by) else code.short(at, by)
         }
         val frames = cls.frames
         frames.begin()
@@ -454,6 +453,80 @@ private class MethodOut(private val cls: ClassOut, private val access: Int, priv
         frames.solve(code, first, parameters(first, self), this.maxLocals, ranges, self)
         finish(frames, ranges)
     }
+
+    private fun isFar(by: Int) = by > FAR || by < -FAR - 1
+
+    /** Writes the code again with instructions that reach further where two bytes are not enough for a jump. */
+    private fun widen() {
+        val old = code
+        val far = BooleanArray(jumpCount)
+        val moved = IntArray(old.size + 1)
+        fun from(i: Int) = jumps[i * 2]
+        fun isSwitch(i: Int) = jumps[i * 2 + 1] < 0
+        fun opcode(i: Int) = old.data[from(i)].toInt() and 255
+        // Each round moves code apart, and that can take more jumps too far.
+        do {
+            var at = 0
+            var by = 0
+            for (i in 0 until jumpCount) {
+                // The ways out of a switch have one instruction.
+                if (i > 0 && from(i) == from(i - 1)) continue
+                while (at <= from(i)) moved[at] = by + at++
+                if (isSwitch(i)) by += padding(from(i) + by) - padding(from(i))
+                else if (far[i]) by += if (opcode(i) == Opcodes.GOTO) 2 else 5
+            }
+            while (at <= old.size) moved[at] = by + at++
+            var again = false
+            for (i in 0 until jumpCount) if (!isSwitch(i) && !far[i] && isFar(moved[jumpTargets[i]!!.offset] - moved[from(i)])) {
+                far[i] = true
+                again = true
+            }
+        } while (again)
+        if (moved[old.size] > 65535) decline("method too large")
+        for (p in places) p.offset = moved[p.offset]
+        val to = cls.room()
+        var copied = 0
+        for (i in 0 until jumpCount) {
+            val from = from(i)
+            val operand = jumps[i * 2 + 1]
+            jumps[i * 2] = moved[from]
+            if (far[i]) {
+                to.add(old, copied, from)
+                copied = from + 3
+                val op = old.data[from].toInt() and 255
+                if (op != Opcodes.GOTO) {
+                    // The opposite condition leads around the jump.
+                    to.wide(if (op >= Opcodes.IFNULL) op xor 1 else (op + 1 xor 1) - 1, 8)
+                    places.add(Place().also { it.offset = moved[copied]; it.target = true })
+                }
+                jumps[i * 2] = to.size
+                to.byte(GOTO_W)
+                jumps[i * 2 + 1] = -to.size
+                to.int(0)
+            } else if (operand < 0) {
+                if (copied <= from) {
+                    to.add(old, copied, from + 1)
+                    repeat(padding(moved[from])) { to.byte(0) }
+                    copied = from + 1 + padding(from)
+                }
+                jumps[i * 2 + 1] = -moved[-operand]
+            } else jumps[i * 2 + 1] = moved[operand]
+        }
+        to.add(old, copied, old.size)
+        places.sortBy { it.offset }
+        lines?.let { for (at in 0 until it.size step 4) it.short(at, moved[it.shortAt(at)]) }
+        for (variables in listOf(variables, generics)) if (variables != null) for (at in 0 until variables.size step 10) {
+            val start = variables.shortAt(at)
+            val end = start + variables.shortAt(at + 2)
+            variables.short(at, moved[start])
+            variables.short(at + 2, moved[end] - moved[start])
+        }
+        code = to
+        cls.recycle(old)
+    }
+
+    /** How many bytes follow the opcode of a switch at [offset] before its numbers. */
+    private fun padding(offset: Int) = 3 - (offset and 3)
 
     /** Puts the types of the parameters into [to] and returns where they end. */
     private fun parameters(to: IntArray, self: Int): Int {
@@ -544,6 +617,10 @@ private class MethodOut(private val cls: ClassOut, private val access: Int, priv
 
     private companion object {
         const val WIDE = 196
+        const val GOTO_W = 200
+
+        /** How far most jumps can reach. */
+        const val FAR = 32767
         val NONE = Bytes(0)
     }
 }

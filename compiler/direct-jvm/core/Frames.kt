@@ -252,7 +252,7 @@ internal class Frames(private val pool: ConstantPool, private val common: (Strin
                 ELEMENT -> { depth -= 2; val t = stack[depth]; stack[depth++] = if (t == NULL) t else t - ARRAY }
                 COPY -> copy(op)
                 JUMP -> { depth -= effect shr 3 and 7; arrive(places[pc + short(pc + 1).toShort()], 0) }
-                GOTO -> { arrive(places[pc + short(pc + 1).toShort()], 0); ends = true }
+                GOTO -> { arrive(places[pc + if (op == 167) short(pc + 1).toShort().toInt() else int(pc + 1)], 0); ends = true }
                 SWITCH -> { depth--; length = switch(pc); ends = true }
                 END -> ends = true
                 MEMBER -> member(op, pc, self)
@@ -504,6 +504,7 @@ internal class Frames(private val pool: ConstantPool, private val common: (Strin
             all(196..196, WIDE, 4)
             all(197..197, MANY, 4)
             all(198..199, JUMP, 3, 1)
+            all(200..200, GOTO, 5)
         }
     }
 }

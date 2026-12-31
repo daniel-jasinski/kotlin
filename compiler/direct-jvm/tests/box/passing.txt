@@ -44,6 +44,7 @@ compiler/direct-jvm/testData/box/libraryBridges.kt
 compiler/direct-jvm/testData/box/libraryInlines.kt
 compiler/direct-jvm/testData/box/literalsInBranches.kt
 compiler/direct-jvm/testData/box/localClassesInReifiedFunctions.kt
+compiler/direct-jvm/testData/box/longJumps.kt
 compiler/direct-jvm/testData/box/moduleOptIn.kt
 compiler/direct-jvm/testData/box/multifileClassAcrossModules.kt
 compiler/direct-jvm/testData/box/multiplatform/actualInTheMiddle.kt
