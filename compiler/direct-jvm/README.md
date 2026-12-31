@@ -224,7 +224,7 @@ project. K2 compiles what it refuses, as if the
 plugin were not there, and reports the errors. Run `bash gradle.sh` from
 this directory to build the plugin into the Maven repository
 `build/repository` and to test it on the sample in `testData/gradle`.
-The test takes about two minutes and downloads what the local Gradle cache
+The test takes about three minutes and downloads what the local Gradle cache
 does not have. Kotlin 2.5.0 needs Gradle 8.14 or later. To use the
 plugin, add the repository to `pluginManagement` and declare both plugins
 in the root project, since they have to share a class loader:
@@ -251,11 +251,30 @@ for each Gradle daemon, with a heap of 2 GB at most. It takes one module at
 a time and ends after 30 idle minutes. It compiles the whole module after
 each change. When it refuses one, its time comes on top of that of K2.
 
+When Gradle runs on Java 25 or later, a new process starts from an
+ahead-of-time archive with the loaded classes and the method profiles of
+the compiler. The first process creates it when it has been idle for ten
+seconds, or when Gradle ends: a second process compiles the sources of the
+compiler three times, which takes 10 to 20 seconds. The archive has 42 MB
+and is in `caches/direct-jvm` of the Gradle user home. Its name depends on
+the build of Java and on the compiler, and archives that nothing used for
+30 days are deleted. The JVM checks the content when it starts. It does
+without an archive that is damaged, and the plugin then writes a new one.
+
+A process on a build server ends long before the slower of the two
+compilers of the JVM pays off. When the environment has the variable `CI`,
+the plugin only lets the JVM use the faster one, and creates no archive.
+It uses one that is there, for example from a cache of the build server.
+
+The first compilation of `core` in a new process took 3.5 to 5 seconds
+without an archive, 2.1 to 2.7 with one, and 1.4 to 1.6 when `CI` was set
+too. A module with one small file took 0.9 seconds without and 0.55 with it.
+
 On a busy workstation with 20 cores the task for `core` itself, 24,600
-lines in one module, took 5 seconds in a new process and then 0.7 to
-1.3. K2 took a minute with a new daemon and then 15 seconds. After an edit
-to one file it took 0.5 to 0.7 seconds, and the incremental compilation of
-K2 0.7 to 1.0.
+lines in one module, took 0.7 to 1.3 seconds once the process was warm.
+K2 took a minute with a new daemon and then 15 seconds. After an edit to
+one file it took 0.5 to 0.7 seconds, and the incremental compilation of K2
+0.7 to 1.0.
 
 K2 compiles without an attempt:
 

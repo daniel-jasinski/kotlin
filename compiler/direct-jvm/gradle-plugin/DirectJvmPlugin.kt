@@ -45,11 +45,12 @@ class DirectJvmPlugin : Plugin<Project> {
         val report = project.gradle.sharedServices.registerIfAbsent("directJvm", Report::class.java) {}
         val rewritten = project.objects.property(Boolean::class.javaObjectType).convention(false)
         for (id in listOf("org.jetbrains.kotlinx.atomicfu", "kotlinx-atomicfu")) project.pluginManager.withPlugin(id) { rewritten.set(true) }
+        val archives = project.gradle.gradleUserHomeDir.resolve("caches/direct-jvm")
         project.tasks.withType(KotlinCompile::class.java).configureEach {
             // The task for the stubs of kapt is one of these too, but writes no classes.
             if (it.javaClass.superclass == KotlinCompile::class.java) {
                 it.usesService(report)
-                it.doFirst(DirectAttempt(report, rewritten))
+                it.doFirst(DirectAttempt(report, rewritten, archives))
             }
         }
     }
@@ -76,7 +77,7 @@ abstract class Report : BuildService<BuildServiceParameters.None>, AutoCloseable
  * Compiles the module of a task and ends the task. When the compiler refuses
  * it or fails, nothing has changed yet, and the action of K2 goes on.
  */
-internal class DirectAttempt(private val report: Provider<Report>, private val rewritten: Provider<Boolean>) : Action<Task> {
+internal class DirectAttempt(private val report: Provider<Report>, private val rewritten: Provider<Boolean>, private val archives: File) : Action<Task> {
     override fun execute(task: Task) {
         task as KotlinCompile
         if (task.sources.isEmpty) return
@@ -97,7 +98,7 @@ internal class DirectAttempt(private val report: Provider<Report>, private val r
     private fun attempt(task: KotlinCompile) {
         val staged = task.temporaryDir.resolve("direct")
         staged.deleteRecursively()
-        CompilerProcess.compile(request(task, staged))
+        CompilerProcess.compile(request(task, staged), archives)
         // Without its caches K2 starts anew when it is the one to compile next.
         for (state in listOf(task.taskBuildCacheableOutputDirectory, task.taskBuildLocalStateDirectory)) empty(state.get().asFile)
         val destination = task.destinationDirectory.get().asFile

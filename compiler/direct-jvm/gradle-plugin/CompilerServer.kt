@@ -4,6 +4,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.File
+import java.io.IOException
 import java.net.URLClassLoader
 import java.nio.file.Files
 import java.nio.file.Path
@@ -20,16 +21,37 @@ private const val IDLE_MINUTES = 30L
 /** Few builds have more than one version of the standard library or of the JDK. */
 private const val COMPILERS = 3
 
-/** Compiles modules for [CompilerProcess]. The argument is the jar with the compiler. */
+/** Longer than most pauses within a build. */
+private const val PAUSE_SECONDS = 10L
+
+/**
+ * Compiles modules for [CompilerProcess]. With arguments it also creates the
+ * archive for later processes: the first is the directory for it, and the
+ * others are those that such a process starts with.
+ */
 fun main(args: Array<String>) {
     val input = DataInputStream(System.`in`.buffered())
     val out = DataOutputStream(System.out.buffered())
     // Nothing may get between the answers.
     System.setOut(System.err)
-    val compilers = Compilers(args[0])
+    val classpath = System.getProperty("java.class.path").split(File.pathSeparator)
+    val archive = lazy {
+        try {
+            Archive(File(args[0]), classpath).create(args.drop(1))
+        } catch (_: IOException) {
+            // Processes only start faster with it.
+        }
+    }
+    val compilers = Compilers(classpath)
     while (true) {
-        val idle = CompletableFuture.runAsync({ exitProcess(0) }, CompletableFuture.delayedExecutor(IDLE_MINUTES, TimeUnit.MINUTES))
-        val request = try { Request.read(input) } catch (_: EOFException) { exitProcess(0) }
+        val pause = after(PAUSE_SECONDS) { if (args.isNotEmpty()) archive.value }
+        val idle = after(TimeUnit.MINUTES.toSeconds(IDLE_MINUTES)) { exitProcess(0) }
+        val request = try { Request.read(input) } catch (_: EOFException) {
+            // The build is over, and with it the last chance. This waits if it has begun.
+            if (args.isNotEmpty()) archive.value
+            exitProcess(0)
+        }
+        pause.cancel(false)
         idle.cancel(false)
         val (outcome, text) = try {
             val refusal = compilers.of(request)(request)
@@ -43,8 +65,11 @@ fun main(args: Array<String>) {
     }
 }
 
+private fun after(seconds: Long, action: () -> Unit) = CompletableFuture.runAsync(action, CompletableFuture.delayedExecutor(seconds, TimeUnit.SECONDS))
+
 /** A compiler keeps one standard library and one JDK for good, so each pair of them gets a class loader. */
-private class Compilers(private val jar: String) {
+private class Compilers(private val own: List<String>) {
+    private var started = false
     private val loaded = object : LinkedHashMap<List<String>, (Request) -> String?>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: Map.Entry<List<String>, (Request) -> String?>) = size > COMPILERS
     }
@@ -53,8 +78,11 @@ private class Compilers(private val jar: String) {
         val library = request.classpath.filter { File(it).name.startsWith("kotlin-stdlib") }.flatMap { listOf(it, File(it).length().toString(), File(it).lastModified().toString()) }
         val jdk = request.options.filter { it.startsWith("-jdk-home=") || it.startsWith("-Xjdk-release=") }
         return loaded.getOrPut(library + jdk + request.compiler) {
-            val urls = (listOf(jar) + request.compiler).map { File(it).toURI().toURL() }
-            val loader = URLClassLoader(urls.toTypedArray(), ClassLoader.getPlatformClassLoader())
+            val files = listOf(own.first()) + request.compiler
+            // What the class path of the process has starts faster, since the JVM can keep it in an archive.
+            val loader = if (!started && files == own) Compilers::class.java.classLoader
+            else URLClassLoader(files.map { File(it).toURI().toURL() }.toTypedArray(), ClassLoader.getPlatformClassLoader())
+            started = true
             val type = loader.loadClass(Compilation::class.java.name)
             val compile = type.getMethod("compile", List::class.java, String::class.java, List::class.java, List::class.java, String::class.java)
             val compilation = type.getConstructor().newInstance();

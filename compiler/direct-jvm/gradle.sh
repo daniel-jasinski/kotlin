@@ -17,6 +17,9 @@ id=org.jetbrains.kotlin.direct-jvm
 version=0.1
 mkdir -p classes/META-INF/gradle-plugins
 for jar in frontend core plugin; do (cd classes && jar xf "../$jar.jar" && rm META-INF/MANIFEST.MF); done
+# Training for the archive of its classes.
+mkdir -p classes/training
+cp "$root"/core/*.kt classes/training
 echo "implementation-class=org.jetbrains.kotlin.direct.gradle.DirectJvmPlugin" > "classes/META-INF/gradle-plugins/$id.properties"
 publish() {
     local directory=$build/repository/${1//.//}/$2/$version
@@ -49,6 +52,7 @@ build() {
     echo "PASS $name"
 }
 arguments=("$@")
+unset CI
 trap 'GRADLE_USER_HOME=$out/home "$gradle" --stop > /dev/null' EXIT
 main=app/src/main/kotlin/Main.kt
 library=lib/src/main/kotlin/Library.kt
@@ -93,11 +97,36 @@ echo 'fun newer() = Thread.ofVirtual()' >> $main
 build not jdk '^e: .*ofVirtual' '^K2 compiled :app:compileKotlin: ' --
 edit '$d' $main
 
-# A process that ended is replaced.
-pkill -P "$(cat ../home/daemon/*/daemon-*.out.log 2>/dev/null | grep -o 'pid=[0-9]*' | tail -1 | cut -d= -f2)" -f CompilerServerKt || echo "no process to stop"
+# A process that ended is replaced. The first one leaves an archive, and the next ones start from it.
+process() { pgrep -P "$(cat ../home/daemon/*/daemon-*.out.log 2>/dev/null | grep -o 'pid=[0-9]*' | tail -1 | cut -d= -f2)" -f -- "$1.*CompilerServerKt"; }
+if [[ $(java -version 2>&1) == *'"25'* ]]; then
+    for _ in $(seq 60); do ! compgen -G "../home/caches/direct-jvm/*.archive" > /dev/null || break; sleep 1; done
+    [[ $(find ../home/caches/direct-jvm -type f | wc -l) == 1 ]] || { echo "FAIL archive"; exit 1; }
+    archived=-XX:AOTCache=
+fi
+kill "$(process '')"
 edit 's/append(action(i))/append(action(i + 3))/' $library
 build restarted '^Direct JVM compiler: 3 of 3 ' '^3!4!5!$' --
+process "${archived:-}" > /dev/null || { echo "FAIL the process does not use the archive"; exit 1; }
 
+# A build server gets a process for a short life. A damaged archive is not used, and another one takes its place.
+kill "$(process '')"
+edit 's/append(action(i + 3))/append(action(i + 2))/' $library
+# Gradle compiles all of it again then.
+CI=true build server '^Direct JVM compiler: 5 of 6 ' '^2!3!4!$' --
+process -XX:TieredStopAtLevel=1 > /dev/null || { echo "FAIL the process on a build server"; exit 1; }
+if [[ -n ${archived:-} ]]; then
+    kill "$(process '')"
+    python3 -c 'import sys; f = open(sys.argv[1], "r+b"); f.seek(4 << 20); f.write(b"\xff" * (8 << 20))' ../home/caches/direct-jvm/*.archive
+    cp ../home/caches/direct-jvm/*.archive ../broken.archive
+    # Not one that the build cache has.
+    edit 's/append(action(i + 2))/append(action(i + 9))/' $library
+    build broken '^Direct JVM compiler: [35] of [36] ' '^9!10!11!$' --
+    for _ in $(seq 60); do cmp -s ../home/caches/direct-jvm/*.archive ../broken.archive || break; sleep 1; done
+    ! cmp -s ../home/caches/direct-jvm/*.archive ../broken.archive || { echo "FAIL the broken archive is still there"; exit 1; }
+fi
+
+edit 's/append(action(i + [29]))/append(action(i + 3))/' $library
 build cached '^> Task :lib:compileKotlin FROM-CACHE' '^> Task :app:compileKotlin FROM-CACHE' '^3!4!5!$' -- clean
 
 # K2's task checks this before it compiles.

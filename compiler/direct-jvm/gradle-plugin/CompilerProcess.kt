@@ -51,9 +51,10 @@ internal object CompilerProcess {
 
     private var process: Process? = null
 
+    /** The process keeps its files in [directory] when it is the first of its kind. */
     @Synchronized
-    fun compile(request: Request) {
-        val process = process?.takeIf { it.isAlive } ?: start(request).also { process = it }
+    fun compile(request: Request, directory: File) {
+        val process = process?.takeIf { it.isAlive } ?: start(request, directory).also { process = it }
         val watch = CompletableFuture.runAsync({ process.destroyForcibly() }, CompletableFuture.delayedExecutor(SECONDS, TimeUnit.SECONDS))
         try {
             request.write(DataOutputStream(process.outputStream.buffered()))
@@ -73,13 +74,24 @@ internal object CompilerProcess {
         }
     }
 
-    private fun start(request: Request): Process {
+    private fun start(request: Request, directory: File): Process {
         val own = File(CompilerProcess::class.java.protectionDomain.codeSource.location.toURI())
-        val library = request.compiler.first { File(it).name.startsWith("kotlin-stdlib-") }
-        val command = arrayListOf(File(System.getProperty("java.home"), "bin/java").path, "-Xmx$HEAP", "-XX:+ExitOnOutOfMemoryError", "--enable-native-access=ALL-UNNAMED")
+        val classpath = listOf(own.path) + request.compiler
+        val arguments = arrayListOf("-Xmx$HEAP", "-XX:+ExitOnOutOfMemoryError", "--enable-native-access=ALL-UNNAMED")
         // Newer versions warn about what the parser of K2 does.
-        if (Runtime.version().feature() >= 24) command.add("--sun-misc-unsafe-memory-access=allow")
-        command.addAll(listOf("-cp", own.path + File.pathSeparator + library, "org.jetbrains.kotlin.direct.gradle.CompilerServerKt", own.path))
+        if (Runtime.version().feature() >= 24) arguments.add("--sun-misc-unsafe-memory-access=allow")
+        // The answers go to the standard output, where the JVM must not write.
+        arguments.addAll(listOf("-Xlog:disable", "-XX:+DisplayVMOutputToStderr", Archive.VERIFY, "-cp", classpath.joinToString(File.pathSeparator)))
+        val archive = Archive(directory, classpath)
+        val command = arrayListOf(Archive.java)
+        if (archive.exists) command.add(archive.use())
+        // A build server ends the process long before the second compiler of the JVM pays off.
+        val brief = System.getenv("CI") != null
+        if (brief) command.add("-XX:TieredStopAtLevel=1")
+        command.addAll(arguments)
+        command.add("org.jetbrains.kotlin.direct.gradle.CompilerServerKt")
+        // It creates a missing archive when it has nothing else to do.
+        if (Archive.supported && !brief) command.addAll(listOf(directory.path) + arguments)
         return ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start()
     }
 }
