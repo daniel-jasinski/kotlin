@@ -96,7 +96,7 @@ internal class Copied(val name: String, private val bytes: ByteArray) {
 
     private class Unchecked(to: MethodVisitor) : MethodVisitor(API, to) {
         override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, isInterface: Boolean) =
-            if (owner == "kotlin/jvm/internal/Intrinsics" && name == "checkNotNullParameter") super.visitInsn(Opcodes.POP2) else super.visitMethodInsn(opcode, owner, name, descriptor, isInterface)
+            if (owner == "kotlin/jvm/internal/Intrinsics" && isParameterCheck(name)) super.visitInsn(Opcodes.POP2) else super.visitMethodInsn(opcode, owner, name, descriptor, isInterface)
     }
 
     /** Replaces the marked operations on a type parameter by those on the type that the caller gives. */

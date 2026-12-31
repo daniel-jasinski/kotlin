@@ -12,7 +12,7 @@ internal class Shape(private val ast: Ast) {
             PACKAGE_DIRECTIVE -> if (ast.has(n, MODIFIER_LIST)) decline("package modifier")
             FUNCTION_TYPE -> functionType(n)
             MODIFIER_LIST -> repeated(n)
-            FILE_ANNOTATION_LIST -> ast.children(n, ANNOTATION_ENTRY).let { all -> if (all.mapTo(HashSet()) { annotationName(ast, it) }.size != all.size) decline("repeated annotation") }
+            FILE_ANNOTATION_LIST -> fileAnnotations(ast).let { all -> if (all.mapTo(HashSet()) { annotationName(ast, it) }.size != all.size) decline("repeated annotation") }
             CATCH -> ast.each(ast.child(n, VALUE_PARAMETER_LIST)) { if (declares(it) || ast.has(it, EQ)) decline("catch parameter") }
             SECONDARY_CONSTRUCTOR -> {
                 modifiers(n, visibilities)

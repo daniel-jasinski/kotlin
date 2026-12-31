@@ -223,7 +223,7 @@ internal fun FunctionSymbol.binaryName(): String {
     if (isConstructor) return if (c!!.value) "constructor-impl" else jvmName
     val hash = hash(inputs, result.takeIf { c != null }, isSuspend)
     val name = if (hash == null && !onValue || explicitName) jvmName else mangle(jvmName, name, hash)
-    return name.also { mangled = it }
+    return (if (visibility == Visibility.PRIVATE && !explicitName) name + partSuffix else name).also { mangled = it }
 }
 
 /** What ends the parameters of a synthetic constructor. */
@@ -349,7 +349,13 @@ internal fun annotationDesc(t: Type): String? {
 }
 
 /** The method that carries the annotations of a property. */
-internal fun annotationsName(p: PropertySymbol) = (p.getter?.name ?: org.jetbrains.kotlin.load.java.JvmAbi.getterName(p.name)) + "\$annotations"
+internal fun annotationsName(p: PropertySymbol): String {
+    val part = if (p.visibility == Visibility.PRIVATE) p.partSuffix else ""
+    return (p.getter?.name?.removeSuffix(part) ?: org.jetbrains.kotlin.load.java.JvmAbi.getterName(p.name)) + "\$annotations" + part
+}
+
+/** What the name of a private member has at its end where several files share a class. */
+internal val CallableSymbol.partSuffix: String get() = file?.takeIf { it.multifile != null && owner == null }?.let { "$" + it.facade.substringAfterLast('/') } ?: ""
 internal fun annotationsDesc(p: PropertySymbol) = "(" + p.inputs.joinToString("") { descOf(it) } + ")V"
 internal fun setterDesc(p: PropertySymbol): String = p.setter?.desc?.let { d -> if (p.origin == Origin.KOTLIN) marked(d, listOfNotNull(if (p.onValue) p.owner!!.self else null) + p.inputs + p.type, null) else d } ?: ("(" + (if (p.onValue) selfDesc(p.owner!!) else "") + p.inputs.joinToString("") { descOf(it) } + descOf(p.type) + ")V")
 internal fun fieldDesc(p: PropertySymbol): String = p.fieldDesc?.let { d -> if (p.origin == Origin.KOTLIN && settled(p.type).classType?.symbol?.value == true) marked("()$d", emptyList(), p.type).substring(2) else d } ?: descOf(p.type)

@@ -16,6 +16,9 @@ sealed class Expr {
 
     /** For a value that can be null, what is known when it is not. */
     var present: Facts = emptyList()
+
+    /** What [type] was before a captured type in its place became one that can be written, if null is a value of it. */
+    var captured: CapturedType? = null
 }
 
 class Const(val value: Any?, override var type: Type) : Expr()

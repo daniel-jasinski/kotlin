@@ -205,6 +205,9 @@ class TypeParam(val name: String, val variance: Variance, val reified: Boolean =
 
     /** Defers bounds that can mention the class or the parameter itself. */
     fun boundsBy(compute: () -> List<Type>) { pending = compute }
+
+    /** The bounds in Java as other bounds see them, where a raw type says nothing about its arguments. */
+    var rough: (() -> List<Type>)? = null
     val type = ParamType(this, false)
 
     private var says: (() -> BoundNullness?)? = null

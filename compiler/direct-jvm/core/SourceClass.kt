@@ -287,6 +287,7 @@ class SourceClass(
             p.isVar = ast.has(n, KW_VAR)
             p.isOverride = ast.modifier(n, KW_OVERRIDE)
             p.visibility = module.visibility(ast, n)
+            p.hidden = module.hidden(ast, n)
             p.modality = module.modality(ast, n, this, true)
             if (p.isOverride && !ast.modifier(n, KW_PUBLIC) && p.visibility == Visibility.PUBLIC)
                 supertypes.firstNotNullOfOrNull { it.symbol.allProperties(p.name).firstOrNull() }?.let { p.visibility = it.symbol.visibility }
@@ -296,7 +297,7 @@ class SourceClass(
             val notes = module.annotations(ast, n)
             module.annotate(p, ast, n)
             if ("JvmName" in notes) decline("JVM annotation")
-            if (kind == ClassKind.ANNOTATION) { p.jvmOwner = jvmName; p.getter = Accessor(p.name, annotationDesc(p.type)) } else module.names(p, jvmName)
+            if (kind == ClassKind.ANNOTATION) { p.jvmOwner = jvmName; p.getter = Accessor(module.givenName(p, setter = false) ?: p.name, annotationDesc(p.type)) } else module.names(p, jvmName)
             add(p)
         }
         val entries = ast.children(body, ENUM_ENTRY)

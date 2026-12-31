@@ -20,11 +20,13 @@ import org.jetbrains.org.objectweb.asm.ClassVisitor
 private const val CLASS_KIND = 1
 private const val FILE_KIND = 2
 private const val SYNTHETIC_KIND = 3
+internal const val MULTIFILE_KIND = 4
+private const val PART_KIND = 5
 
 private val conversions = setOf("toByte", "toShort", "toInt", "toLong", "toFloat", "toDouble", "toChar", "unaryMinus")
 
 /** Written by the JVM IR back end with a stable ABI. */
-private const val STABLE = 0x30
+internal const val STABLE = 0x30
 
 /** Marks a class that code in other modules can take along with an inline function. */
 private const val PUBLIC_ABI = 0x80
@@ -89,6 +91,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
                 if (t.lower == t.upper) return lower
                 val bound = type(t.upper)
                 lower.flexibleTypeCapabilitiesId = id(JvmProtoBufUtil.PLATFORM_TYPE_ID)
+                if (isRaw(t)) for (b in listOf(lower, bound)) b.setExtension(JvmProtoBuf.isRaw, true)
                 lower.setFlexibleUpperBound(bound)
                 return lower
             }
@@ -254,7 +257,9 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
             for (t in placed(0, f.receiver, f.params.drop(f.contexts).map { it.type })) append(plainDesc(t) ?: "?")
             append(')').append(plainDesc(f.result) ?: "?")
         }
-        if (name != f.name || plain != raw(desc)) result.setExtension(JvmProtoBuf.methodSignature, method(name.takeIf { it != f.name }, desc.takeIf { raw(it) != plain }))
+        // K2 loses the name of a native method that a static one stands in for.
+        val nameless = f.isExternal && f.traits?.static == true && (f.owner as? SourceClass)?.companionObject == true
+        if (!nameless && (name != f.name || plain != raw(desc))) result.setExtension(JvmProtoBuf.methodSignature, method(name.takeIf { it != f.name }, desc.takeIf { raw(it) != plain }))
         if (emitter.module.options.checksParameters && checksFunctions(f)) result.addVersionRequirement(VersionRequirementUtils.writeVersionRequirement(1, 3, 50, ProtoBuf.VersionRequirement.VersionKind.COMPILER_VERSION, requirements))
         for (n in notes(f)) result.addAnnotation(annotation(n))
         return result
@@ -552,43 +557,47 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         when {
             symbol != null -> annotation(gen.cw, CLASS_KIND, if (gen.travels) STABLE or PUBLIC_ABI else STABLE, JvmProtoBufUtil.writeData(classProto(symbol), strings))
             gen.literal != null -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or (if (gen.travels) PUBLIC_ABI or (ProtoBuf.Visibility.PUBLIC_VALUE shl 8) else ProtoBuf.Visibility.LOCAL_VALUE shl 8), JvmProtoBufUtil.writeData(lambdaProto(gen.literal!!), strings))
-            gen.isFacade -> annotation(gen.cw, FILE_KIND, STABLE, JvmProtoBufUtil.writeData(fileProto(gen.file), strings))
+            gen.isFacade -> annotation(gen.cw, if (gen.file.multifile == null) FILE_KIND else PART_KIND, STABLE, JvmProtoBufUtil.writeData(fileProto(gen.file), strings), gen.file.multifile)
             gen.keeps != null -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or (if (gen.keeps == Keeps.PUBLIC) PUBLIC_ABI else 0) or (ProtoBuf.Visibility.PROTECTED_VALUE shl 8), null)
             gen.travels -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or PUBLIC_ABI or (ProtoBuf.Visibility.PUBLIC_VALUE shl 8), null)
             else -> annotation(gen.cw, SYNTHETIC_KIND, STABLE or ((if (gen.known) ProtoBuf.Visibility.PUBLIC_VALUE else ProtoBuf.Visibility.LOCAL_VALUE) shl 8), null)
         }
     }
 
-    private fun annotation(cw: ClassVisitor, kind: Int, extra: Int, data: Array<String>?) {
-        val out = cw.visitAnnotation("Lkotlin/Metadata;", true)
-        out.visit("mv", MetadataVersion.INSTANCE.toArray())
-        out.visit("k", kind)
-        out.visit("xi", extra)
-        fun array(name: String, values: Iterable<String>) {
-            val list = out.visitArray(name)
-            for (s in values) list.visit(null, s)
-            list.visitEnd()
-        }
-        if (data != null) {
-            array("d1", data.asIterable())
-            array("d2", strings.strings)
-        }
-        out.visitEnd()
+    private fun annotation(cw: ClassVisitor, kind: Int, extra: Int, data: Array<String>?, of: String? = null) = writeMetadata(cw, kind, extra, data?.asList(), strings.strings, of)
+}
+
+/** The annotation with what a class file cannot say about the Kotlin declarations in it. */
+internal fun writeMetadata(cw: ClassVisitor, kind: Int, extra: Int, data: List<String>?, strings: List<String> = emptyList(), of: String? = null) {
+    val out = cw.visitAnnotation("Lkotlin/Metadata;", true)
+    out.visit("mv", MetadataVersion.INSTANCE.toArray())
+    out.visit("k", kind)
+    out.visit("xi", extra)
+    fun array(name: String, values: List<String>) {
+        val list = out.visitArray(name)
+        for (s in values) list.visit(null, s)
+        list.visitEnd()
     }
+    if (data != null) {
+        array("d1", data)
+        if (strings.isNotEmpty() || kind != MULTIFILE_KIND) array("d2", strings)
+    }
+    if (of != null) out.visit("xs", of)
+    out.visitEnd()
 }
 
 internal val jvmInline = Note("kotlin/jvm/JvmInline", true, emptyList())
 private val jvmField = Note("kotlin/jvm/JvmField", false, emptyList())
 
 /** The file that lists the facades of each package, by which other modules find top-level declarations. */
-internal fun moduleFile(facades: Collection<String>): ByteArray {
+internal fun moduleFile(files: List<SourceFile>): ByteArray {
     val builder = JvmModuleProtoBuf.Module.newBuilder()
     builder.setStringTable(ProtoBuf.StringTable.getDefaultInstance())
     builder.setQualifiedNameTable(ProtoBuf.QualifiedNameTable.getDefaultInstance())
-    for ((pack, names) in facades.groupBy { it.substringBeforeLast('/', "").replace('/', '.') }.toSortedMap()) {
-        val parts = PackageParts(pack)
-        names.sorted().forEach { parts.addPart(it, null) }
-        parts.addTo(builder)
+    for ((pack, parts) in files.groupBy { it.pack.replace('/', '.') }.toSortedMap()) {
+        val found = PackageParts(pack)
+        for (f in parts.sortedBy { it.facade }) found.addPart(f.facade, f.multifile)
+        found.addTo(builder)
     }
     return builder.build().serializeToByteArray(MetadataVersion.INSTANCE, 0)
 }

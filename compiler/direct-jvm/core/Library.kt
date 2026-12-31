@@ -269,8 +269,10 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
     /** The callables and aliases of one package, over all the files that contribute to it. */
     inner class PackageScope(val name: String) {
         private val above = parent?.packageScope(name)
+        private val names: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { above?.names.orEmpty() + parts[name].orEmpty().map { it.first } }
         private val sources: List<ProtoSource> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-            val list = parts[name].orEmpty().mapNotNull { (part, facade) ->
+            // Several libraries can have the same file. The first one on the class path is the one that runs.
+            val list = parts[name].orEmpty().distinctBy { it.first }.filter { (part) -> above == null || part !in above.names }.mapNotNull { (part, facade) ->
                 val file = ClassFile(path.read("$part.class") ?: return@mapNotNull null)
                 val metadata = file.metadata ?: return@mapNotNull null
                 val (names, proto) = JvmProtoBufUtil.readPackageDataFrom(strings(metadata, "d1"), strings(metadata, "d2"))

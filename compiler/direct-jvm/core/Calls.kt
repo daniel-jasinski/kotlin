@@ -40,7 +40,8 @@ class Applied(
     val result: Type by lazy(LazyThreadSafetyMode.NONE) {
         val type = subst(candidate.fn.result)
         val alias = candidate.alias
-        if (alias == null || type !is ClassType) type
+        // K2 does not say so for an annotation.
+        if (alias == null || type !is ClassType || type.symbol.kind == ClassKind.ANNOTATION) type
         else ClassType(type.symbol, type.args, type.nullable, type.ext, Written(alias, alias.params.indices.map { Arg(Variance.INV, typeArgs[it]) }, false, type.notes), type.contexts)
     }
 }
@@ -436,7 +437,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val t = infer.zonk(receiver.type)
         if (mayBeNull(t)) return emptyList()
         // A getter that overrides one of Java is a property to a call as well, so that its result takes part.
-        if (called && name.isNotEmpty() && members(t, "get" + name.replaceFirstChar { it.uppercaseChar() }) { c, n -> c.allFunctions(n) }.any { (f, _) -> f.implicit && f.isOverride && f.params.isEmpty() }) decline("call beside an inferred getter")
+        if (called && name.isNotEmpty() && name[0] !in 'A'..'Z' && members(t, "get" + name.replaceFirstChar { it.uppercaseChar() }) { c, n -> c.allFunctions(n) }.any { (f, _) -> f.implicit && f.isOverride && f.params.isEmpty() }) decline("call beside an inferred getter")
         return membersOf(receiver, t, name) { c, n -> c.allProperties(n) }.filter { (p, owner) -> p.receiver == null && canSee(p, receiver) && supplied(p, owner) && !(called && file.bodies.isInferring(p)) }
             .map { (p, owner) -> readProperty(p, owner, receiver, null, called) }
     }
@@ -610,11 +611,22 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             val wanted = if (p.vararg != null && !a.spreads(p)) subst(p.vararg) else paramTypes[slots[i]]
             if (!accepts(a.expr, wanted, fn, if (p.vararg != null && !a.spreads(p)) p.vararg else p.type)) return null
         }
+        if (fn.origin == Origin.JAVA && fn.name == "getOrDefault" && !ofMap(c, args, slots)) return null
         // Some Java collections have the parameter of the interface, which takes no list of `String?` for one of `String`.
         if (fn.origin == Origin.JAVA && fn.name == "addAll" && c.owner?.args?.singleOrNull()?.type.let { it != null && !(if (it is FlexType) it.lower else it).nullable } &&
             args.any { a -> infer.zonk(a.expr.type).classType?.args?.singleOrNull()?.type?.nullable == true }) decline("collection of values that can be null")
         val values = (0 until contexts).map { contextValue(paramTypes[it]) ?: return null }
         return Applied(c, slots, vars, subst, paramTypes, defaults, typeArgs, values)
+    }
+
+    /** The class file of `Map` in Java takes any key and null, where Kotlin wants a key and a value of the map. */
+    private fun ofMap(c: Candidate, args: List<CallArg>, slots: IntArray): Boolean {
+        val map = library.classOrNull("kotlin/collections/Map")
+        val on = c.dispatch ?: return true
+        if (map == null || c.fn.params.size != 2 || args.size != 2) return true
+        return memberTypes(infer.zonk(on.type)).mapNotNull { infer.view(it, map) }.all { m ->
+            args.indices.all { i -> val e = args[i].expr; e is Deferred || m.args[slots[i]].let { it.variance == Variance.INV && infer.check { infer.takes(it.type, infer.zonk(e.type)) } } }
+        }
     }
 
     /**
@@ -674,7 +686,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     private fun accepts(e: Expr, wanted: Type, fn: FunctionSymbol, declared: Type): Boolean {
         val t = infer.zonk(wanted)
-        if (e !is Deferred) return infer.takes(wanted, e.type) || samArgument(e, wanted, fn) || suspended(e, wanted, declared) != null
+        if (e !is Deferred) return infer.takes(wanted, e.captured?.takeIf { wanted.nullable && infer.zonk(wanted) is VarType } ?: e.type) || samArgument(e, wanted, fn) || suspended(e, wanted, declared) != null
         if (isBranched(e)) return t is VarType || t.classType?.symbol.let { it is FunctionClass && !it.isSuspendFunction && !it.reflective } || decline("lambda in a branch")
         if (ast.kind(e.node) != CALLABLE_REFERENCE_EXPRESSION && (t.classType?.symbol as? FunctionClass)?.reflective == true) return false
         if (t.classType?.symbol?.isSuspendFunction == true && ast.kind(e.node) == FUNCTION) decline("anonymous function as a suspend function")
@@ -691,7 +703,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val arity = target.args.size - 1 - target.contexts - if (target.ext) 1 else 0
         val explicit = ast.children(list, VALUE_PARAMETER)
         if (list >= 0) {
-            if (explicit.size != arity && !(target.ext && target.contexts == 0 && explicit.size == arity + 1)) return false
+            if (explicit.size != arity) return false
             val inputs = target.args.dropLast(1).takeLast(explicit.size)
             for ((i, p) in explicit.withIndex()) {
                 val declared = ast.child(p, TYPE_REFERENCE)
@@ -836,8 +848,15 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         if (own.isEmpty()) return all
         return all.filterNot { a ->
             val f = a.candidate.fn
-            f.owner == null && f.origin == Origin.KOTLIN && own.any { b -> val g = b.candidate.fn; g.pack == f.pack && g.name == f.name && f.typeParams.isEmpty() && matches(g, Subst.NONE, f, Subst.NONE) && a.slots.contentEquals(b.slots) }
+            f.owner == null && f.origin == Origin.KOTLIN && own.any { b -> val g = b.candidate.fn; g.pack == f.pack && g.name == f.name && alike(g, f) && a.slots.contentEquals(b.slots) }
         }
+    }
+
+    /** Whether two functions take the same, whatever the names of their type parameters are. */
+    private fun alike(f: FunctionSymbol, g: FunctionSymbol): Boolean {
+        if (f.typeParams.size != g.typeParams.size) return false
+        val renamed = Subst.of(g.typeParams, f.typeParams.map { it.type })
+        return f.typeParams.indices.all { i -> f.typeParams[i].bounds == g.typeParams[i].bounds.map(renamed::invoke) } && matches(f, Subst.NONE, g, renamed)
     }
 
     private fun specific(all: List<Applied>, args: List<CallArg>, types: List<Type>?): Applied {

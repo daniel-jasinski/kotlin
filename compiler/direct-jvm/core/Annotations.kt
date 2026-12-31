@@ -307,7 +307,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
         for (n in file.ast.annotations) {
             if (n in seen) continue
             val name = annotationName(file.ast, n)
-            if (name !in known) decline("annotation $name")
+            if (name !in known && !(name == "JvmMultifileClass" && n in fileAnnotations(file.ast))) decline("annotation $name")
             if (name == "Suppress") module.checkAnnotation(file.ast, n)
             if (name == "OptIn") module.checkMarkers(file, n)
             if ((module.classifier(name, file.scope) as? ClassSymbol)?.id.let { it != "kotlin/$name" && it != "kotlin/jvm/$name" } || file.allClasses().any { it.isAround(n) && nestedClass(it, name) != null }) decline("annotation name taken")
@@ -458,11 +458,14 @@ internal class Annotations(private val module: Module, private val resolver: (So
         }
         if (element != null) return items(file, n, type, element, scope)
         if (c.kind == ClassKind.ANNOTATION) {
-            if (ast.kind(n) != CALL_EXPRESSION || ast.has(n, TYPE_ARGUMENT_LIST) || ast.has(n, LAMBDA_ARGUMENT)) decline("annotation argument")
-            val name = ast.first(n)
-            if (ast.kind(name) != REFERENCE_EXPRESSION || module.classifier(ast.name(name), scope) !== c || taken(file, ast.name(name))) decline("annotation argument")
+            // The class can be a nested one, as in `Outer.Inner("…")`.
+            val call = if (ast.kind(n) == DOT_QUALIFIED_EXPRESSION) ast.last(n) else n
+            if (ast.kind(call) != CALL_EXPRESSION || ast.has(call, TYPE_ARGUMENT_LIST) || ast.has(call, LAMBDA_ARGUMENT)) decline("annotation argument")
+            val path = (if (call == n) emptyList() else file.path(ast.first(n))) + file.path(ast.first(call))
+            val found = path.drop(1).fold(module.classifier(path.firstOrNull() ?: decline("annotation argument"), scope)) { of, name -> (of as? ClassSymbol)?.nested(name) }
+            if (found !== c || taken(file, n, path[0])) decline("annotation argument")
             if (c.id != "kotlin/ReplaceWith") allowed(c)
-            return Note(c.id, true, arguments(file, n, c, scope), c)
+            return Note(c.id, true, arguments(file, call, c, scope), c)
         }
         for (i in n until ast.next(n)) if (ast.kind(i) == ANNOTATION_ENTRY) decline("annotation argument")
         val frame = Frame(null, null, "<annotation>")
@@ -487,7 +490,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
         val ast = file.ast
         val name = if (type.symbol.id == "kotlin/Array") "arrayOf" else type.symbol.name.replaceFirstChar { it.lowercaseChar() } + "Of"
         val called = if (ast.kind(n) == CALL_EXPRESSION && ast.kind(ast.first(n)) == REFERENCE_EXPRESSION) ast.name(ast.first(n)) else ""
-        if (called != name && !(called == "emptyArray" && name == "arrayOf") || taken(file, called) || module.classifier(called, scope) != null || element.classType?.symbol?.id in unsignedIntegers)
+        if (called != name && !(called == "emptyArray" && name == "arrayOf") || taken(file, n, called) || module.classifier(called, scope) != null || element.classType?.symbol?.id in unsignedIntegers)
             decline("annotation argument")
         if (ast.has(n, TYPE_ARGUMENT_LIST) || ast.has(n, LAMBDA_ARGUMENT)) decline("annotation argument")
         if (called == "emptyArray") return if (ast.child(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT) < 0) emptyList() else decline("annotation argument")
@@ -499,8 +502,16 @@ internal class Annotations(private val module: Module, private val resolver: (So
         return items
     }
 
-    /** Whether code of the module could mean something else by the name of a function. */
-    private fun taken(file: SourceFile, name: String): Boolean = name in module.callables || file.imports.any { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name && module.classifierByPath(it.path) !is ClassSymbol }
+    /** Whether the code at [n] could mean something else by the name of a function. */
+    private fun taken(file: SourceFile, n: Int, name: String): Boolean = name in module.callables && inReach(file, n, name) || file.imports.any { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name && module.classifierByPath(it.path) !is ClassSymbol }
+
+    /** Whether some declaration of the module with the name is in the file or its package, imported with a star or possibly inherited. */
+    private fun inReach(file: SourceFile, n: Int, name: String): Boolean {
+        val ast = file.ast
+        fun has(pack: String) = module.ownFunctions(pack, name).isNotEmpty() || module.ownProperties(pack, name).isNotEmpty()
+        return name in file.callables || file.allClasses().any { name in it.memberNames } || has(file.pack) || file.imports.any { it.star && (has(it.path) || module.classifierByPath(it.path) != null) } ||
+            generateSequence(n) { ast.parent(it) }.takeWhile { it >= 0 }.any { ast.has(it, SUPER_TYPE_LIST) }
+    }
 
     private fun elementOf(t: ClassType): Type? = when (t.symbol.id) {
         "kotlin/Array" -> t.args[0].type

@@ -190,13 +190,20 @@ private fun capture(arg: Arg, param: TypeParam, t: ClassType, before: List<Type>
     return CapturedType(arg, upper, bound = if (exact == null) null else ({ c -> Subst.of(earlier + param, before.take(earlier.size) + c)(exact) }), real = declared != null && !admitsNull(declared))
 }
 
+/** An argument that only needs other parameters of [t] whose arguments are known exactly. */
+private fun known(a: Arg, t: ClassType): Arg? {
+    val exact = t.symbol.params.indices.filter { t.args[it].variance == Variance.INV }
+    val params = exact.map { t.symbol.params[it] }
+    return if (mentionsParam(a.type) { it !in params }) null else Arg(a.variance, Subst.of(params, exact.map { t.args[it].type })(a.type))
+}
+
 /** What the [bound] of a parameter says about an argument of [t] that is not known. */
 private fun bound(bound: Type, t: ClassType): Type? = when (bound) {
     is ParamType -> t.symbol.params.indexOf(bound.param).takeIf { it >= 0 }?.let { i ->
         val known = t.args[i]
         if (known.variance == Variance.INV || known.variance == Variance.OUT) known.type.let { if (bound.nullable) it.with(true) else it } else bound.param.bounds.firstNotNullOfOrNull { bound(it, t) }
     }
-    is ClassType -> if (bound.args.none { recursive(it) }) bound else ClassType(bound.symbol, bound.args.map { if (recursive(it)) Arg(Variance.STAR, Builtins.anyOrNull) else it }, bound.nullable)
+    is ClassType -> if (bound.args.none { recursive(it) }) bound else ClassType(bound.symbol, bound.args.map { if (recursive(it)) known(it, t) ?: Arg(Variance.STAR, Builtins.anyOrNull) else it }, bound.nullable)
     is FlexType -> bound(bound.lower, t)?.let { lower -> bound(bound.upper, t)?.let { flexible(lower, it) } }
     else -> null
 }
@@ -344,6 +351,9 @@ sealed class CallableSymbol(val name: String) {
     /** The class file that holds the member. */
     var jvmOwner: String = ""
     var file: SourceFile? = null
+
+    /** The class file with the code of a top-level declaration, also when another class shows it to the world. */
+    val home: String get() = file?.facade ?: jvmOwner
     var node = -1
     var scope: Scope? = null
 }
@@ -377,6 +387,9 @@ class FunctionSymbol(name: String) : CallableSymbol(name) {
     val inputs: List<Type> get() = placed(contexts, receiver, params.map { it.type })
 
     var traits: Traits? = null
+
+    /** The exceptions that `@Throws` names. */
+    val throws: List<String> get() = traits?.throws.orEmpty()
     var params: List<Param> = emptyList()
     @Volatile
     private var type: Type? = null

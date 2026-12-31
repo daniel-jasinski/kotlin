@@ -23,10 +23,18 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int) {
     /** Local and anonymous classes, in the order their bodies were resolved. */
     val localClasses = ArrayList<SourceClass>()
     val facade: String
+
+    /** The class that the file shares with others, which has the public members of [facade]. */
+    val multifile: String?
     internal val localNames by lazy(LazyThreadSafetyMode.NONE) { LocalNames(this) }
+
+    /** The names of all functions and properties in the file, those in bodies included. */
+    val callables: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        (0 until ast.size).filter { ast.kind(it) == FUNCTION || ast.kind(it) == PROPERTY }.mapTo(HashSet()) { ast.name(it) }
+    }
+
     internal val optsInWithin by lazy(LazyThreadSafetyMode.NONE) { optsInWithin(ast) }
     var initFrame: Frame? = null
-    val annotations = ast.child(0, FILE_ANNOTATION_LIST)
 
     /** The annotations that the class for the file has. */
     var notes: List<Note> = emptyList()
@@ -49,20 +57,26 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int) {
             if (!star && !parts.startsWith("kotlin/") && (seen in ignoredAnnotations || seen in jvmAnnotations)) ast.foreign.add(seen)
         }
         var custom: String? = null
-        ast.each(annotations) { n ->
-            if (ast.kind(n) != ANNOTATION_ENTRY) decline("file annotation list")
+        var shares = false
+        for (n in fileAnnotations(ast)) {
             when (val name = annotationName(ast, n)) {
                 "JvmName" -> {
                     custom = stringArgument(ast, n) ?: decline("file annotation argument")
+                    if (!org.jetbrains.kotlin.name.Name.isValidIdentifier(custom)) decline("illegal JVM name")
                     notes = listOfNotNull(module.note(ast, name, n))
                 }
+                "JvmMultifileClass" -> { if (ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).isNotEmpty()) decline("file annotation argument"); shares = true }
                 "Suppress", "OptIn" -> Unit
                 else -> decline("file annotation $name")
             }
         }
         val simple = java.io.File(ast.file).name.substringBeforeLast('.')
-        val name = custom ?: (sanitize(simple).replaceFirstChar { it.uppercaseChar() } + "Kt")
-        facade = if (pack.isEmpty()) name else "$pack/$name"
+        val own = sanitize(simple).replaceFirstChar { it.uppercaseChar() } + "Kt"
+        val name = (if (pack.isEmpty()) "" else "$pack/") + (custom ?: own)
+        // Without a name for it, the annotation says nothing.
+        multifile = name.takeIf { shares && custom != null }
+        facade = if (multifile != null) "${name}__$own" else name
+        if (multifile != null) notes = emptyList()
     }
 
     fun path(n: Int): List<String> = when (ast.kind(n)) {
@@ -129,6 +143,12 @@ internal fun arrayType(module: Module, ast: Ast, n: Int, scope: Scope, type: (In
     return ClassType(c, listOf(Arg(Variance.INV, element)), false)
 }
 
+/** The annotations of a file, also those that share one `@file:[...]`. */
+internal fun fileAnnotations(ast: Ast): List<Int> {
+    val list = ast.child(0, FILE_ANNOTATION_LIST)
+    return ast.children(list, ANNOTATION_ENTRY) + ast.children(list, ANNOTATION).flatMap { ast.children(it, ANNOTATION_ENTRY) }
+}
+
 internal fun annotationName(ast: Ast, n: Int): String {
     val type = ast.child(ast.child(ast.child(n, CONSTRUCTOR_CALLEE), TYPE_REFERENCE), USER_TYPE)
     val name = ast.name(ast.child(type, REFERENCE_EXPRESSION))
@@ -142,8 +162,15 @@ internal fun stringArgument(ast: Ast, n: Int): String? {
     val args = ast.children(ast.child(n, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT)
     val text = args.singleOrNull()?.let { ast.last(it) } ?: return null
     if (ast.kind(text) != STRING_TEMPLATE) return null
-    val part = ast.first(text)
-    return if (part >= 0 && ast.kind(part) == LITERAL_STRING_TEMPLATE_ENTRY && ast.next(part) == ast.next(text)) ast.raw(part) else null
+    val result = StringBuilder()
+    ast.each(text) {
+        when (ast.kind(it)) {
+            LITERAL_STRING_TEMPLATE_ENTRY -> result.append(ast.raw(it))
+            ESCAPE_STRING_TEMPLATE_ENTRY -> result.append(escape(ast.raw(it)))
+            else -> return null
+        }
+    }
+    return result.toString()
 }
 
 /** Names visible at one place. A lookup asks each scope outward from the innermost. */
@@ -172,7 +199,6 @@ internal fun nestedClass(symbol: ClassSymbol, name: String): Any? {
     symbol.classifier(name)?.let { return it }
     // While the supertypes of a class resolve, only its own nested classes are in sight.
     val above = if (symbol is SourceClass && symbol.resolving) null else inheriting(symbol).firstNotNullOfOrNull { it.classifier(name) }
-    if (above != null && symbol is SourceClass && symbol.anonymous) decline("class inherited by an anonymous object")
     val companion = symbol.companion?.takeIf { it !== symbol } ?: return above
     val beside = companion.classifier(name)
     if (beside != null && above != null) decline("nested class with a namesake above")
@@ -312,7 +338,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
     /** The names of all functions and properties, those in bodies included. */
     val callables: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val names = HashSet<String>()
-        for (f in files) for (n in 0 until f.ast.size) if (f.ast.kind(n) == FUNCTION || f.ast.kind(n) == PROPERTY) names.add(f.ast.name(n))
+        for (f in files) names.addAll(f.callables)
         for (c in allClasses()) names.addAll(c.memberNames)
         names
     }
@@ -520,8 +546,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             if (!visible(found, scope, file)) decline("invisible type")
             var full = args
             if (args.size < found.params.size && found.inner) {
-                val outer = generateSequence(found.outer) { if (it.inner) it.outer else null }.firstOrNull { args.size + it.params.size == found.params.size && within(it, scope) } ?: decline("type argument count")
-                full = args + outer.params.map { Arg(Variance.INV, it.type) }
+                full = args + (generateSequence(found.outer) { if (it.inner) it.outer else null }.firstNotNullOfOrNull { outer -> if (args.size + outer.params.size == found.params.size) argumentsWithin(outer, scope) else null } ?: decline("type argument count"))
             }
             if (full.size != found.params.size) decline("type argument count")
             for (i in full.indices) checkProjection(found.params[i], full[i])
@@ -553,13 +578,18 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         else -> decline("projection in alias")
     }
 
-    private fun within(outer: ClassSymbol, scope: Scope): Boolean {
+    /** The type arguments that a class has where it is around the code or a superclass of the innermost class there. */
+    private fun argumentsWithin(outer: ClassSymbol, scope: Scope): List<Arg>? {
         var s: Scope? = scope
+        var inside = false
         while (s != null) {
-            if (s is ClassScope && s.symbol.ancestry.containsKey(outer)) return s.symbol === outer && !s.static
+            if (s is ClassScope) {
+                s.symbol.ancestry[outer]?.let { return if (s.static || inside && s.symbol !== outer) null else if (s.symbol === outer) outer.self.args else it.args }
+                inside = true
+            }
             s = s.parent
         }
-        return false
+        return null
     }
 
     private val befriended = ConcurrentHashMap<String, Boolean>()
@@ -684,7 +714,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             when (ast.kind(it)) {
                 KW_SUSPEND -> if (ast.kind(n) != FUNCTION) decline("suspend modifier")
                 KW_EXPECT, KW_ACTUAL -> decline("expect or actual")
-                KW_EXTERNAL -> decline("external")
+                KW_EXTERNAL -> if (ast.kind(n) != FUNCTION) decline("external")
                 CONTEXT_PARAMETER_LIST -> if (ast.kind(n) != FUNCTION && ast.kind(n) != PROPERTY) decline("context parameters")
                 CONTEXT_RECEIVER_LIST -> decline("context receivers")
                 ANNOTATION -> decline("annotation list")
@@ -734,7 +764,9 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
 
     /** Checks where `@Deprecated` stands. A level other than the default changes how uses resolve, so that only some declarations can have it. */
     private fun deprecation(ast: Ast, n: Int) {
-        val on = ast.kind(ast.parent(ast.parent(n)))
+        val of = ast.parent(ast.parent(n))
+        // On a parameter that declares a property, it is about the property.
+        val on = if (ast.kind(of) == VALUE_PARAMETER && (ast.has(of, KW_VAL) || ast.has(of, KW_VAR))) PROPERTY else ast.kind(of)
         val fine = when (deprecationLevel(ast, n)) {
             "ERROR" -> on in setOf(FUNCTION, PROPERTY, CLASS, OBJECT_DECLARATION, ENUM_ENTRY, PRIMARY_CONSTRUCTOR, SECONDARY_CONSTRUCTOR, PROPERTY_ACCESSOR)
             "HIDDEN" -> on in setOf(FUNCTION, PROPERTY, CLASS, OBJECT_DECLARATION, SECONDARY_CONSTRUCTOR) && !ast.has(n, ANNOTATION_TARGET)
@@ -806,6 +838,9 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
     }
 
     /** The annotations of an accessor, which can stand at the property as well. */
+    /** What `@JvmName` calls an accessor. */
+    fun givenName(p: PropertySymbol, setter: Boolean): String? = accessorAnnotations(p, setter)["JvmName"]?.let { stringArgument(p.file!!.ast, it) ?: decline("JvmName argument") }
+
     private fun accessorAnnotations(p: PropertySymbol, setter: Boolean): Map<String, Int> {
         val ast = p.file!!.ast
         val result = LinkedHashMap<String, Int>()
@@ -860,7 +895,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         f.isInline = ast.modifier(n, KW_INLINE)
         f.isTailrec = ast.modifier(n, KW_TAILREC)
         f.isSuspend = ast.modifier(n, KW_SUSPEND)
-        f.jvmOwner = owner?.jvmName ?: file.facade
+        f.isExternal = ast.modifier(n, KW_EXTERNAL)
+        f.jvmOwner = owner?.jvmName ?: file.multifile?.takeIf { f.visibility != Visibility.PRIVATE } ?: file.facade
         f.notes = notes(ast, n)
         val notes = annotations(ast, n)
         f.hidden = hides(ast, notes)
@@ -950,6 +986,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             }
         }
         names(p, owner?.jvmName ?: file.facade)
+        if (owner == null && p.visibility != Visibility.PRIVATE) p.jvmOwner = file.multifile ?: file.facade
         return p
     }
 
@@ -980,8 +1017,10 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         } else null
         fun method(base: String, setter: Boolean): Accessor {
             val notes = accessorAnnotations(p, setter)
-            val name = notes["JvmName"]?.let { stringArgument(p.file!!.ast, it) ?: decline("JvmName argument") }
-            return (if (name == null) accessor(p, base, setter) else Accessor(name, null)).also { it.traits = traits(notes.keys) }
+            val name = givenName(p, setter)
+            val own = if (name == null) accessor(p, base, setter) else Accessor(name, null)
+            val part = if (name == null && (if (setter) p.setterVisibility else p.visibility) == Visibility.PRIVATE) p.partSuffix else ""
+            return (if (part == "") own else Accessor(own.base, null) { own.name + part }).also { it.traits = traits(notes.keys) }
         }
         val plain = !p.customGetter && p.visibility == Visibility.PRIVATE && !p.delegated && p.hasField
         if (!p.isConst && !p.jvmField) {
@@ -1004,7 +1043,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
 private val named = setOf(VALUE_PARAMETER, PROPERTY, DESTRUCTURING_DECLARATION_ENTRY, FUNCTION, CLASS, OBJECT_DECLARATION)
 private val selections = setOf(DOT_QUALIFIED_EXPRESSION, SAFE_ACCESS_EXPRESSION, CALLABLE_REFERENCE_EXPRESSION)
 private val ignoredAnnotations = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated")
-private val jvmAnnotations = setOf("JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline", "JvmSynthetic")
+private val jvmAnnotations = setOf("JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline", "JvmSynthetic", "JvmMultifileClass")
 
 private val atomicNames = mapOf("load" to "get", "store" to "set", "exchange" to "getAndSet", "compareAndSet" to "compareAndSet", "fetchAndAdd" to "getAndAdd", "addAndFetch" to "addAndGet")
 
@@ -1058,10 +1097,9 @@ internal fun Module.typeWithout(file: SourceFile, n: Int, scope: Scope): ClassSy
 
 /** The type of the class whose arguments all follow from those of the value. */
 internal fun completed(c: ClassSymbol, e: Expr): ClassType {
-    if (e is ThisRef) decline("type argument count")
     val found = completed(c, e.type)
     // Several types can be known of a variable. They have to agree.
-    val declared = if (e is GetLocal) e.local.type else if (e is GetProp) e.declared else e.type
+    val declared = if (e is GetLocal) e.local.type else if (e is GetProp) e.declared else if (e is ThisRef) e.owner.self else e.type
     if (e.type != declared && completed(c, declared ?: decline("type argument count")) != found) decline("type argument count")
     return found
 }

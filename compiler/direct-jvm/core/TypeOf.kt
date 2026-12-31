@@ -133,7 +133,7 @@ internal class TypeOf(private val g: MethodGen) {
         g.type(Opcodes.NEW, "kotlin/jvm/internal/$parent")
         g.op(Opcodes.DUP)
         if (arity >= 0) g.int(arity)
-        g.mv.visitLdcInsn(AsmType.getObjectType(s.owner?.jvmName ?: s.jvmOwner))
+        g.mv.visitLdcInsn(AsmType.getObjectType(s.owner?.jvmName ?: s.home))
         g.mv.visitLdcInsn(name)
         g.mv.visitLdcInsn(signature)
         g.int(if (s.owner == null) 1 else 0)

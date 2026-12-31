@@ -126,7 +126,7 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
                 val count = AsmType.getArgumentCount(insn.desc)
                 val self = if (insn.opcode == Opcodes.INVOKESTATIC) 0 else 1
                 val invoked = insn.name == "invoke" && insn.owner.startsWith("kotlin/jvm/functions/Function")
-                val checked = insn.owner == "kotlin/jvm/internal/Intrinsics" && insn.name == "checkNotNullParameter"
+                val checked = isParameterCheck(insn)
                 for (i in 0 until count + self) {
                     val v = top(i)
                     if (invoked && i == count || checked && i == 1) continue
@@ -147,7 +147,9 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
                 Opcodes.ARETURN, Opcodes.ATHROW, Opcodes.IFNULL, Opcodes.IFNONNULL, Opcodes.MONITORENTER, Opcodes.MONITOREXIT -> escape(top(0))
                 Opcodes.IF_ACMPEQ, Opcodes.IF_ACMPNE -> { escape(top(0)); escape(top(1)) }
                 Opcodes.AASTORE -> escape(top(0))
-                Opcodes.DUP, Opcodes.DUP_X1, Opcodes.DUP_X2, Opcodes.DUP2, Opcodes.DUP2_X1, Opcodes.DUP2_X2, Opcodes.SWAP -> for (i in 0 until minOf(4, frame.stackSize)) escape(top(i))
+                Opcodes.DUP -> escape(top(0))
+                Opcodes.DUP_X1, Opcodes.DUP2, Opcodes.SWAP -> for (i in 0 until minOf(2, frame.stackSize)) escape(top(i))
+                Opcodes.DUP_X2, Opcodes.DUP2_X1, Opcodes.DUP2_X2 -> for (i in 0 until minOf(4, frame.stackSize)) escape(top(i))
             }
         }
     }
@@ -181,6 +183,10 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
     }
 }
 
+/** Whether the call checks that a parameter is not null, as Kotlin does it now or as it did before 1.4. */
+internal fun isParameterCheck(call: MethodInsnNode): Boolean = call.owner == "kotlin/jvm/internal/Intrinsics" && isParameterCheck(call.name)
+internal fun isParameterCheck(name: String): Boolean = name == "checkNotNullParameter" || name == "checkParameterIsNotNull"
+
 /** The library functions whose bodies only say that the compiler replaces them. */
 private val replaced = setOf("isInitialized", "typeOf", "enumEntries", "startCoroutineUninterceptedOrReturn", "contract")
 
@@ -195,7 +201,7 @@ internal class InlinePlans(private val module: Module) {
         if (f.origin != Origin.KOTLIN) return null
         if (f.isTypeOf) return null
         if (f.isIntercepted) return if (e.args[0]?.real is LambdaExpr) Plan(BooleanArray(1) { true }, null) else null
-        if (f.name in replaced) decline("intrinsic ${f.name}")
+        if (f.name in replaced && f.pack.startsWith("kotlin")) decline("intrinsic ${f.name}")
         val lambdas = BooleanArray(f.params.size) { i -> candidate(f.params[i], e.args[i]) }
         val out = f.params.indices.any { (e.args[it]?.real as? LambdaExpr)?.frame?.returnsOut == true }
         val reified = f.typeParams.any { it.reified }
@@ -205,15 +211,15 @@ internal class InlinePlans(private val module: Module) {
         checkReified(f, e.typeArgs)
         val defaults = f.params.indices.any { e.args[it] == null && f.params[it].vararg == null }
         val desc = f.desc()
-        // A suspend function has a copy without a state machine for other functions to take in.
+        // A suspend function that code can call has a copy without a state machine for other functions to take in.
         val code = when {
-            f.isSuspend -> if (defaults) null else InlineCode.load(module.library.base, f.body!!, f.jvmName + if (f.inlineOnly) "" else FOR_INLINE, raw(desc))
             defaults -> defaultCode(f, desc)
+            f.isSuspend -> InlineCode.load(module.library.base, f.body!!, f.jvmName + if (f.inlineOnly || reified) "" else FOR_INLINE, raw(desc))
             else -> InlineCode.load(module.library.base, f.body!!, f.jvmName, raw(desc))
         }
         val problem = when {
             code == null && f.isSuspend -> "inline suspend function"
-            code == null -> "inline body is missing"
+            code == null -> "inline body of ${f.name} is missing"
             code.problem != null -> code.problem
             else -> null
         }
@@ -308,9 +314,55 @@ internal class InlinePlans(private val module: Module) {
             null -> Unit
         }
         analyzed[frame] = false
+        val around = travels
+        travels = (frame.symbol ?: frame.accessor)?.let { !hidden(it) } == true
         for ((l, d) in frame.defaults) { l.param?.let { copy(it, d) }; visit(d, false) }
         frame.body?.let { visit(it, false) }
+        travels = around
         analyzed[frame] = true
+    }
+
+    /** Whether the inline function that is being checked can be used outside its file. */
+    private var travels = false
+
+    private fun hidden(s: CallableSymbol): Boolean = s.visibility == Visibility.PRIVATE || generateSequence(s.owner) { it.outer }.any { it.visibility == Visibility.PRIVATE }
+
+    /** The code of a private inline function that goes along with one others can use must not need a private class. */
+    private fun carried(s: CallableSymbol, frame: Frame?) {
+        if (travels && s.origin == Origin.SOURCE && frame != null && hidden(s) && exposing.getOrPut(frame) { frame.body?.let(::needsPrivate) == true || frame.defaults.values.any(::needsPrivate) }) decline("private class in an inline function")
+    }
+
+    private val exposing = ConcurrentHashMap<Frame, Boolean>()
+
+    private fun needsPrivate(c: ClassSymbol?): Boolean = c != null && c.visibility == Visibility.PRIVATE
+
+    private fun needsPrivate(t: Type): Boolean = t.classType?.let { needsPrivate(it.symbol) || it.args.any { a -> a.variance != Variance.STAR && needsPrivate(a.type) } } == true
+
+    private fun needsPrivate(s: CallableSymbol): Boolean = needsPrivate(s.owner) || when (s) {
+        is FunctionSymbol -> needsPrivate(s.result) || s.params.any { needsPrivate(it.type) } || s.receiver?.let(::needsPrivate) == true
+        is PropertySymbol -> needsPrivate(s.type) || s.receiver?.let(::needsPrivate) == true
+    }
+
+    private fun needsPrivate(expr: Expr): Boolean {
+        val e = expr.real
+        val own = needsPrivate(e.type) || when (e) {
+            is Call -> needsPrivate(e.fn) || e.typeArgs.any(::needsPrivate) || e.fn.isInline && e.fn.frame?.body?.let { b -> hidden(e.fn) && needsPrivate(b) } == true
+            is New -> needsPrivate(e.ctor)
+            is GetProp -> needsPrivate(e.prop) || e.prop.isInline && hidden(e.prop) && e.prop.getterFrame?.body?.let(::needsPrivate) == true
+            is SetProp -> needsPrivate(e.prop) || e.prop.setterInline && hidden(e.prop) && e.prop.setterFrame?.body?.let(::needsPrivate) == true
+            is Is -> needsPrivate(e.target)
+            is Cast -> needsPrivate(e.target)
+            is ClassLit -> e.of?.let(::needsPrivate) == true
+            is SetLocal -> needsPrivate(e.local.type)
+            is Try -> e.catches.any { needsPrivate(it.local.type) }
+            is LambdaExpr -> e.frame.body?.let(::needsPrivate) == true
+            is FunctionRef -> needsPrivate(e.fn)
+            is PropertyRef -> needsPrivate(e.prop)
+            else -> false
+        }
+        if (own) return true
+        e.children { if (needsPrivate(it)) return true }
+        return false
     }
 
     private fun use(l: Local, nested: Boolean) {
@@ -332,6 +384,7 @@ internal class InlinePlans(private val module: Module) {
             }
             is Call -> {
                 val plan = plan(e)
+                if (e.fn.isInline) carried(e.fn, e.fn.frame)
                 val callee = e.dispatch
                 if (callee is GetLocal && callee.local.inlineable && e.fn.owner is FunctionClass) use(callee.local, nested) else callee?.let { visit(it, nested) }
                 e.receiver?.let { visit(it, nested) }
@@ -346,8 +399,8 @@ internal class InlinePlans(private val module: Module) {
                     else visit(x, nested)
                 }
             }
-            is GetProp -> { if (e.prop.origin == Origin.SOURCE && e.prop.isInline) e.prop.getterFrame?.let(::analyze); below(e, nested) }
-            is SetProp -> { if (e.prop.origin == Origin.SOURCE && e.prop.setterInline) e.prop.setterFrame?.let(::analyze); below(e, nested) }
+            is GetProp -> { if (e.prop.origin == Origin.SOURCE && e.prop.isInline) e.prop.getterFrame?.let { analyze(it); carried(e.prop, it) }; below(e, nested) }
+            is SetProp -> { if (e.prop.origin == Origin.SOURCE && e.prop.setterInline) e.prop.setterFrame?.let { analyze(it); carried(e.prop, it) }; below(e, nested) }
             else -> below(e, nested)
         }
     }

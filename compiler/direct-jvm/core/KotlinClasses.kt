@@ -237,13 +237,14 @@ class ProtoSource(
         if (file != null) {
             val signature = JvmProtoBufUtil.getJvmMethodSignature(f, names, table)
             if (signature != null) {
+                val desc = file.descriptor(signature.name, signature.desc)
                 // The metadata of a value class does not say where the code of a generated member is.
                 val held = if (owner?.value == true && signature.name in generated) file.methods.singleOrNull { it.name == signature.name + "-impl" } else null
                 symbol.jvmName = held?.name ?: signature.name
-                symbol.jvmDesc = held?.desc ?: signature.desc
+                symbol.jvmDesc = held?.desc ?: desc
                 symbol.body = file.name
                 if (symbol.isInline) library.checkInlined(file)
-                (held ?: file.method(signature.name, signature.desc))?.let { m ->
+                (held ?: file.method(signature.name, desc))?.let { m ->
                     annotate(symbol, m.annotations)
                     if (m.annotations.any { it.desc == static }) symbol.traits = Traits().also { it.static = true }
                     // An inline-only function is private in the class file. A call has no choice but to inline it.
@@ -256,6 +257,11 @@ class ProtoSource(
             if (symbol.returnStatus == ProtoBuf.ReturnValueStatus.EXPLICITLY_IGNORABLE) symbol.notes = listOf(Note("kotlin/IgnorableReturnValue", true, emptyList()))
         }
         return symbol
+    }
+
+    private fun accessor(file: ClassFile, signature: JvmProtoBuf.JvmMethodSignature): Accessor {
+        val name = names.getString(signature.name)
+        return Accessor(name, file.descriptor(name, names.getString(signature.desc)))
     }
 
     fun property(p: ProtoBuf.Property, owner: KotlinClass?): PropertySymbol {
@@ -303,7 +309,7 @@ class ProtoSource(
         }
         val signature = p.getExtension(JvmProtoBuf.propertySignature)
         if (signature.hasGetter()) {
-            val getter = Accessor(names.getString(signature.getter.name), names.getString(signature.getter.desc))
+            val getter = accessor(file, signature.getter)
             symbol.getter = getter
             file.method(getter.name, getter.desc!!)?.let {
                 symbol.isInline = Flags.IS_INLINE_ACCESSOR.get(p.getterFlags)
@@ -312,7 +318,7 @@ class ProtoSource(
             }
         }
         if (symbol.isInline || p.hasSetterFlags() && Flags.IS_INLINE_ACCESSOR.get(p.setterFlags)) library.checkInlined(file)
-        if (signature.hasSetter()) symbol.setter = Accessor(names.getString(signature.setter.name), names.getString(signature.setter.desc))
+        if (signature.hasSetter()) symbol.setter = accessor(file, signature.setter)
         for (a in listOfNotNull(symbol.getter, symbol.setter)) a.optIn = file.method(a.base, a.desc!!)?.annotations?.let(::optIn).orEmpty()
         val own = if (signature.hasSyntheticMethod()) file.method(names.getString(signature.syntheticMethod.name), names.getString(signature.syntheticMethod.desc)) else null
         if (own != null) annotate(symbol, own.annotations)
@@ -321,7 +327,7 @@ class ProtoSource(
         val field = JvmProtoBufUtil.getJvmFieldSignature(p, names, table)
         if (field != null) {
             symbol.fieldName = field.name
-            symbol.fieldDesc = field.desc
+            symbol.fieldDesc = file.fields.find { it.name == field.name && moved(field.desc, it.desc) }?.desc ?: field.desc
             symbol.hasField = true
             // The fields of a companion are static fields of the class around it. An interface only has some of them.
             val moved = owner != null && owner.companionObject && (!owner.outer!!.isInterface || JvmProtoBufUtil.isMovedFromInterfaceCompanion(p))
@@ -329,7 +335,8 @@ class ProtoSource(
             symbol.fieldStatic = owner == null || owner.isObject
             if (symbol.isConst) {
                 val holder = if (moved) library.classFile(symbol.fieldOwner) else file
-                val value = holder?.fields?.find { it.name == field.name }?.value
+                // The parts of a multifile class leave their constants to the class.
+                val value = (holder?.fields?.find { it.name == field.name } ?: if (owner == null) library.classFile(symbol.jvmOwner)?.fields?.find { it.name == field.name } else null)?.value
                 symbol.constant = when {
                     value is Int && field.desc == "Z" -> value != 0
                     value is Int && field.desc == "C" -> value.toChar()
@@ -354,8 +361,8 @@ class ProtoSource(
         symbol.jvmOwner = owner.jvmName
         if (file != null) {
             val signature = JvmProtoBufUtil.getJvmConstructorSignature(c, names, table)
-            symbol.jvmDesc = signature?.desc
-            if (signature != null) file.method("<init>", signature.desc)?.let { annotate(symbol, it.annotations) }
+            symbol.jvmDesc = signature?.let { file.descriptor("<init>", it.desc) }
+            symbol.jvmDesc?.let { file.method("<init>", it) }?.let { annotate(symbol, it.annotations) }
         } else annotate(symbol, c.getExtension(BuiltInSerializerProtocol.constructorAnnotation).map(::data))
         return symbol
     }

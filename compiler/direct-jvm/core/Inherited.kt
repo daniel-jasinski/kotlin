@@ -42,6 +42,17 @@ private fun Library.javaNote(a: AnnotationData): Note? {
     return note(a).let { Note(it.id, kept == null || kept == "RUNTIME", it.args, it.symbol) }
 }
 
+/** The method that gives the value of the parameter [name] of an annotation class. */
+internal fun memberOf(annotation: ClassSymbol, name: String): String = annotation.properties(name).singleOrNull()?.getter?.name ?: name
+
+/** The default of a parameter of a compiled annotation class. */
+internal fun Library.defaultOf(annotation: ClassSymbol, p: Param): Any? {
+    val default = classFile(annotation.jvmName)?.methods?.find { it.name == memberOf(annotation, p.name) }?.default ?: return null
+    val element = p.type.classType?.let { if (it.symbol.id == "kotlin/Array") it.args[0].type.classType else it }
+    if (element?.symbol?.id.orEmpty().removeSuffix("Array") in unsignedIntegers) return null
+    return argument(default.values["value"], default.enums["value"])
+}
+
 private fun Library.argument(value: Any?, enum: String?): Any = when {
     value is List<*> -> value.map { argument(it, enum) }
     enum != null -> EntryValue(classByJavaName(enum.substring(1, enum.length - 1)) ?: decline("annotation of an inherited member"), value as String)
@@ -131,7 +142,7 @@ private fun ClassGen.headerOf(m: Method): Header =
 
 /** The exceptions that the declaration of a method names. */
 private fun ClassGen.throws(m: Method): List<String> = when (val s = m.symbol) {
-    is FunctionSymbol if s.origin == Origin.SOURCE -> s.traits?.throws.orEmpty()
+    is FunctionSymbol if s.origin == Origin.SOURCE -> s.throws
     is PropertySymbol if s.origin == Origin.SOURCE -> (if (m.setter) s.setter else s.getter)?.traits?.throws.orEmpty()
     else -> module.classFile(s.owner!!.jvmName)?.method(m.name, raw(m.desc))?.throws.orEmpty()
 }
@@ -217,7 +228,8 @@ internal fun narrower(a: Member<out CallableSymbol>, b: Member<out CallableSymbo
     return if (below) -1 else if (above) 1 else 0
 }
 
-private fun varargs(s: CallableSymbol) = if (s is FunctionSymbol && s.params.lastOrNull()?.vararg != null) Opcodes.ACC_VARARGS else 0
+/** The flag of a method whose last parameter takes any number of values. In one that suspends, the continuation is the last. */
+internal fun varargs(s: CallableSymbol) = if (s is FunctionSymbol && !s.isSuspend && s.params.lastOrNull()?.vararg != null) Opcodes.ACC_VARARGS else 0
 
 private fun ClassGen.guards(g: MethodGen, m: Method) {
     val descs = paramDescs(m.desc)
@@ -307,7 +319,7 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
         if (compatible) for (f in c.allDeclaredFunctions) {
             if (f.visibility == Visibility.PRIVATE) continue
             if (f.modality != Modality.ABSTRACT) for (m in methods(f)) add(m, m)
-            if (f.params.any { it.default }) forward(f.binaryName() + "\$default", gen.module.defaultDesc(f))
+            if (f.params.any { it.default }) forward(f.binaryName() + "\$default", gen.module.defaultDesc(f), gen.defaultsHeader(f))
         }
         if (compatible) for (p in c.allDeclaredProperties) {
             if (p.modality != Modality.ABSTRACT && p.visibility != Visibility.PRIVATE) for (m in methods(p)) if (!m.setter || p.setterVisibility != Visibility.PRIVATE) add(m, m)
@@ -323,7 +335,7 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
         }
     }
 
-    private fun forward(name: String, desc: String) = out.method(PUBLIC or STATIC or SYNTHETIC, name, desc, null) { g ->
+    private fun forward(name: String, desc: String, header: Header) = out.method(PUBLIC or STATIC or SYNTHETIC, name, desc, null, header = header) { g ->
         gen.atClass(g)
         arguments(g, desc, desc, 0)
         g.static(gen.name, name, desc, true)
@@ -335,7 +347,7 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
         val full = "(L${gen.name};" + own.desc.substring(1)
         val name = "access$${own.name}\$jd"
         val there = gen.elsewhere(target.symbol, target)
-        if (!there) gen.method(PUBLIC or STATIC or SYNTHETIC, name, full, null) { g ->
+        if (!there) gen.method(PUBLIC or STATIC or SYNTHETIC or varargs(s), name, full, null) { g ->
             gen.atClass(g)
             g.load(OBJECT, 0)
             arguments(g, own.desc, target.desc, 1)

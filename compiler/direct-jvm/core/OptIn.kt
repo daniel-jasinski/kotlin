@@ -50,7 +50,7 @@ private fun Module.declared(s: CallableSymbol): List<String> {
     val node = if (s is FunctionSymbol) s.node else (s as PropertySymbol).node
     if (node >= 0) return markers(file, node, scope, null)
     // What the compiler adds to a data class shows what its properties hold.
-    return if (c != null && c.data) c.primary!!.params.flatMap { markers(file, it.node, scope) } else emptyList()
+    return if (c != null && c.data) c.primary!!.params.flatMap { markers(file, it.node, scope) }.filter { it != FORBIDDEN } else emptyList()
 }
 
 /** The opt-in markers that a call of the getter, or with [setter] of the setter, needs beside those of the property. */
@@ -169,7 +169,8 @@ private fun Module.optedIn(file: SourceFile, marker: String, n: Int): Boolean {
     if (marker == FORBIDDEN) return suppressed(file, n, "DEPRECATION_ERROR")
     if (marker.replace('/', '.').replace('$', '.') in options.optIn) return true
     val ast = file.ast
-    fun holds(list: Int) = ast.children(list, ANNOTATION_ENTRY).any { a -> opens(file, a, marker) }
+    fun holds(list: List<Int>) = list.any { a -> opens(file, a, marker) }
+    fun holds(list: Int) = holds(ast.children(list, ANNOTATION_ENTRY))
     var found = false
     var at = n
     while (at >= 0) {
@@ -177,17 +178,18 @@ private fun Module.optedIn(file: SourceFile, marker: String, n: Int): Boolean {
         if (ast.kind(at) == ANNOTATED_EXPRESSION && holds(at)) found = true
         at = ast.parent(at)
     }
-    return found || holds(file.annotations)
+    return found || holds(fileAnnotations(ast))
 }
 
 /** Whether the file, or a declaration or an expression around [n], silences a message of the compiler. */
 internal fun Module.suppressed(file: SourceFile, n: Int, message: String): Boolean {
     val ast = file.ast
-    fun holds(list: Int) = ast.children(list, ANNOTATION_ENTRY).any { a ->
+    fun holds(list: List<Int>) = list.any { a ->
         annotationName(ast, a) == "Suppress" && annotationClass(file, a, file.scope)?.id == "kotlin/Suppress" &&
             ast.children(ast.child(a, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).any { ast.raw(ast.last(it)) == "\"$message\"" }
     }
-    if (holds(file.annotations)) return true
+    fun holds(list: Int) = holds(ast.children(list, ANNOTATION_ENTRY))
+    if (holds(fileAnnotations(ast))) return true
     return generateSequence(n) { ast.parent(it) }.takeWhile { it >= 0 }.any { at ->
         ast.has(at, MODIFIER_LIST) && holds(ast.child(at, MODIFIER_LIST)) || ast.kind(at) == ANNOTATED_EXPRESSION && holds(at)
     }
@@ -200,11 +202,11 @@ private fun Module.opens(file: SourceFile, a: Int, marker: String): Boolean {
     if (annotationName(ast, a) != "OptIn") {
         if (annotationName(ast, a) != simple) return false
         val type = ast.child(ast.child(ast.child(a, CONSTRUCTOR_CALLEE), TYPE_REFERENCE), USER_TYPE)
-        return means(file, ast.raw(type).split('.').map { it.trim() }, marker, simple)
+        return means(file, a, ast.raw(type).split('.').map { it.trim() }, marker, simple)
     }
     return ast.children(ast.child(a, VALUE_ARGUMENT_LIST), VALUE_ARGUMENT).any { arg ->
         val e = ast.last(arg)
-        ast.kind(e) == CLASS_LITERAL_EXPRESSION && means(file, file.path(ast.first(e)), marker, simple)
+        ast.kind(e) == CLASS_LITERAL_EXPRESSION && means(file, a, file.path(ast.first(e)), marker, simple)
     }
 }
 
@@ -221,13 +223,18 @@ internal fun Module.checkMarkers(file: SourceFile, a: Int) {
     }
 }
 
-/** Whether a name in the file is that of the marker. Where a nested class shares the simple name, only a full name tells. */
-private fun Module.means(file: SourceFile, path: List<String>, marker: String, simple: String): Boolean {
+/** Whether a name in the annotation [a] is that of the marker. Where a class around it can have a nested class of that name, only a full name tells. */
+private fun Module.means(file: SourceFile, a: Int, path: List<String>, marker: String, simple: String): Boolean {
     if (path.lastOrNull() != simple) return false
     var found = if (path.size == 1) classifier(simple, file.scope) else classifier(path[0], file.scope)?.let { first ->
         path.drop(1).fold(first as Any?) { c, name -> (c as? ClassSymbol)?.nested(name) }
     } ?: classifierByPath(path.joinToString("/"))
     if (path.size == 1) {
+        // An annotation of a class does not see what is in that class.
+        val list = file.ast.parent(a)
+        val owner = if (file.ast.kind(list) == MODIFIER_LIST) file.ast.parent(list) else list
+        val around = generateSequence(file.ast.parent(owner)) { file.ast.parent(it) }.takeWhile { it >= 0 }
+        if (found != null && around.none { file.ast.kind(it) == CLASS || file.ast.kind(it) == OBJECT_DECLARATION }) return (found as? ClassSymbol)?.jvmName == marker
         val namesakes = allClasses().filter { it.name == simple }
         // A class around the use can have another of that name in it. One at the top level of some other package is not meant.
         if (namesakes.any { it.jvmName != marker && (found == null || it.outer != null) }) return false

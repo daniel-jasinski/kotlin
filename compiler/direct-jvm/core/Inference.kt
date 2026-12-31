@@ -218,7 +218,7 @@ class Infer {
             // Null can be a value of the variable itself, which says nothing about [b].
             if (a is VarType && b.nullable) return lower(b.v, definite(a)) && (a.nullable || a.definite || upper(a.v, b))
             if (b.nullable) {
-                if (a is ParamType && !a.definite && admitsNull(a) && b.v.exact) push(b.v.preferred, a.with(false))
+                if ((a is ParamType && !a.definite || a is CapturedType) && admitsNull(a) && b.v.exact) push(b.v.preferred, a.with(false))
                 return lower(b.v, definite(a))
             }
             if (b.definite) return !(a.nullable || a is ParamType && admitsNull(a)) && lower(b.v, a) && (a !is VarType || a.definite || upper(a.v, b))
@@ -336,7 +336,7 @@ class Infer {
         val uppers = v.uppers.map { zonk(it) }.filter { !it.mentionsVar() }
         if (lowers.isNotEmpty()) {
             val preferred = v.preferred + v.equals.flatMap { e -> (zonk(e) as? VarType)?.takeIf { !it.nullable && !it.definite }?.v?.preferred.orEmpty() }
-            if (preferred.isNotEmpty()) approximate(join(lowers + preferred), true).let { if (check { agrees(v, it) }) return it }
+            if (preferred.isNotEmpty()) approximate(join(preferred + lowers), true).let { if (check { agrees(v, it) }) return it }
             // `x ?: emptySet()` is a Set of what x has, whatever the call could have returned.
             val open = v.lowers.map { zonk(it) }.filter { t -> (t is ClassType || t is FlexType) && t.mentionsVar() && undetermined(t, v) }
             // What a generic function reference is cannot follow from values beside it that take other inputs.
@@ -399,7 +399,7 @@ class Infer {
                 (c as ClassType).args.map { a -> (a.type as? CapturedType)?.takeIf { it.arg.variance == Variance.STAR && it.upper is FlexType && it.exact == null }?.let { Arg(a.variance, CapturedType(it.arg, (it.upper as FlexType).lower, it.nullable, real = it.real)) } ?: a }
                     .let { args -> if (args.indices.all { args[it] === c.args[it] }) c else ClassType(c.symbol, args, c.nullable, c.ext, contexts = c.contexts) }
             }
-            is FlexType -> t.map { fresh(it) }
+            is FlexType -> if (isRaw(t)) t else t.map { fresh(it) }
             else -> t
         }
         return join(types.filter { it !in values } + values.map(::fresh))
@@ -444,11 +444,29 @@ class Infer {
         var common = classes[0].flatMap { it.symbol.ancestry.keys }.distinct().filter { s -> classes.all { has(it, s) } }
         common = common.filter { s -> common.none { it !== s && it.ancestry.containsKey(s) } }
         if (common.size > 1) common = common.filter { it !== Builtins.any.symbol }
+        // A type parameter that all of them are below says more than its bounds.
+        val params = types.map(::paramsOf).reduce { a, b -> a intersect b }.let { all -> all.filter { p -> all.none { it !== p && p in paramsOf(it.type) } } }
+        if (params.isNotEmpty()) {
+            common = common.filter { s -> params.none { has(classesOf(it.type), s) } }
+            if (common.isNotEmpty()) decline("type parameter and class in common")
+            return (if (params.size == 1) params[0].type else InterType(params.map { it.type })).let { if (types.any(::marked)) it.with(true) else it }
+        }
         if (joining == 0) limit = types.maxOf(::depth)
         val parts = common.map { s -> joinArgs(s, classes.map { all -> all.firstNotNullOf { view(it, s) } }, types) }
         val result = if (parts.isEmpty()) Builtins.any else parts.singleOrNull() ?: InterType(parts)
         return if (orNull) result.with(true) else result
     }
+
+    private fun paramsOf(t: Type): Set<TypeParam> = when (t) {
+        is ParamType -> t.param.bounds.flatMapTo(linkedSetOf(t.param)) { paramsOf(it) }
+        is FlexType -> paramsOf(t.lower)
+        is CapturedType -> paramsOf(t.upper)
+        is InterType -> t.parts.flatMapTo(LinkedHashSet()) { paramsOf(it) }
+        else -> emptySet()
+    }
+
+    /** Whether the type says itself that null is a value of it, which a type parameter leaves to its argument. */
+    private fun marked(t: Type): Boolean = t.nullable || t is CapturedType && marked(t.upper)
 
     private fun classesOf(t: Type): List<ClassType> = when (t) {
         is ClassType -> listOf(t)

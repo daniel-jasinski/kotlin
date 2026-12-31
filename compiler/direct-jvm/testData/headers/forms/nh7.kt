@@ -1,0 +1,11 @@
+package forms.nh7
+class O<T>(var o: T?)
+fun f(a: MutableList<out String?>) = O((a[0]))
+fun f2(a: MutableList<out String?>, c: Boolean) = O(if (c) a[0] else null)
+fun f3(a: MutableList<out String?>, c: Boolean) = O(a[0] ?: a[1])
+fun f4(a: MutableList<out MutableList<out String?>>, c: Boolean) = O(a[0][1])
+fun f5(a: List<String?>, c: Boolean) = O(a[0])
+fun f6(a: MutableList<out String?>?, c: Boolean) = O(a?.get(0))
+class B<X>(val x: X, var y: X)
+fun f7(a: B<out String?>) = O(a.x)
+fun f8(a: B<out String?>) = O(a.y)

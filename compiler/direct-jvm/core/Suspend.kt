@@ -156,6 +156,7 @@ internal fun ClassGen.suspendLambda(e: LambdaExpr, b: Body, outer: ClassSymbol?,
         g.ret(NONE)
     }
     fun body(g: MethodGen) {
+        g.named("\$result", OBJECT, 1)
         g.continuation = 0
         lambdaEnv(g, b, outer, from)
         for ((i, l) in params.withIndex()) {
@@ -164,6 +165,7 @@ internal fun ClassGen.suspendLambda(e: LambdaExpr, b: Body, outer: ClassSymbol?,
             g.mv.visitFieldInsn(Opcodes.GETFIELD, name, field, d)
             if (d == OBJECT) g.coerce(OBJECT, descs[i].let { if (isMarked(it)) raw(it) else it })
             g.env.slots[l] = Slot(g.alloc(descs[i]).also { g.store(d, it) }, descs[i], false)
+            nameOf(l)?.let { n -> g.named(if (l === f.receiver) "<this>" else n, raw(descs[i]), g.env.slots.getValue(l).index) }
         }
         run(g, f, OBJECT)
     }

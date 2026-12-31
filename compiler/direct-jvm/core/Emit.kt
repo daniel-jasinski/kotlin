@@ -57,6 +57,14 @@ internal class Env(val parent: Env?, val self: Self?, val types: Subst) {
     /** What all type parameters of the inline function at hand stand for, by name. */
     var arguments: Map<String, Type> = emptyMap()
         get() = field.ifEmpty { parent?.arguments ?: field }
+
+    /** Whether the code at hand is that of an inline function, whose variables are not those of the function that calls it. */
+    var foreign: Boolean? = null
+        get() = field ?: parent?.foreign
+
+    /** The class of the member function that is expanded at hand, if it is one. */
+    fun expanded(): ClassSymbol? = self?.takeIf { it.slot > 0 }?.cls ?: parent?.expanded()
+
     fun slot(l: Local): Slot? = slots[l] ?: parent?.slot(l)
     fun lambda(l: Local): InlineLambda? = lambdas[l] ?: if (l in slots) null else parent?.lambda(l)
     fun target(f: Frame): Target? = targets[f] ?: parent?.target(f)
@@ -126,6 +134,14 @@ internal class Code(to: MethodVisitor) : MethodVisitor(Opcodes.API_VERSION, to) 
     override fun visitMultiANewArrayInsn(descriptor: String, dimensions: Int) { next(); mv.visitMultiANewArrayInsn(descriptor, dimensions) }
 }
 
+/** A variable of the source and the code where its slot holds it. */
+private class Variable(val name: String, val desc: String, val slot: Int, val start: Mark) {
+    var end: Mark? = null
+}
+
+/** The name of a variable for a debugger. The compiler makes some that have none. */
+internal fun nameOf(l: Local): String? = if (l.name == "_") "<unused var>" else if (l.name[0] == '$' && !l.name.startsWith("\$this\$")) null else l.name
+
 /** A label that knows how many instructions come before it. */
 private class Mark : Label() {
     var offset = 0
@@ -134,7 +150,7 @@ private class Mark : Label() {
 /** Writes the code of one JVM method. */
 internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env, private var next: Int, val desc: String, val name: String) {
     /** The name in the source code, from which the names of classes in the method are made. */
-    val plainName: String get() = name.removeSuffix(FOR_INLINE).trim('<', '>')
+    val plainName: String get() = name.removeSuffix(FOR_INLINE).trim('<', '>').let { n -> if (cls.shared == null) n else n.removeSuffix("\$" + cls.name.substringAfterLast('/')) }
 
     /** Whether the method reads or writes a property. */
     var accessor = false
@@ -208,8 +224,45 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
 
     private inline fun scoped(block: () -> Unit) {
         val saved = next
+        val count = variables.size
+        val outermost = whole
+        whole = false
         block()
         next = saved
+        if (!outermost) close(count)
+    }
+
+    /** Set before the block that is the whole body of the method. Its variables are there until the method returns. */
+    var whole = false
+
+    // ---- variables ----
+
+    private val variables = ArrayList<Variable>()
+    private val first = here()
+
+    /** The names of what arrives in a method for the code around it. */
+    val arriving = HashMap<Local, String>(0)
+
+    private fun here() = Mark().also(mv::visitLabel)
+
+    /** Ends the variables from the number [first] on, which no code after this can see. */
+    private fun close(first: Int) {
+        if ((first until variables.size).none { variables[it].end == null }) return
+        val end = here()
+        for (i in first until variables.size) variables[i].let { if (it.end == null) it.end = end }
+    }
+
+    /** Tells that a slot has a variable of the source from here on. */
+    fun named(name: String, desc: String, slot: Int) { variables.add(Variable(name, desc, slot, here())) }
+
+    /** Tells a debugger about the variables of the method. The first [arrived] slots hold what it is called with. */
+    fun variables(self: Pair<String, String>?, arrived: Int) {
+        val end = here()
+        for (v in variables) (v.end ?: end).let { if (it.offset > v.start.offset) mv.visitLocalVariable(v.name, v.desc, null, v.start, it, v.slot) }
+        if (self != null) mv.visitLocalVariable(self.first, self.second, null, first, end, 0)
+        if (continuation >= 0 && continuation == arrived - 1) mv.visitLocalVariable("\$completion", CONTINUATION, null, first, end, continuation)
+        for ((l, s) in env.slots.entries.filter { it.value.index in 0 until arrived }.sortedBy { it.value.index })
+            mv.visitLocalVariable(arriving[l] ?: nameOf(l) ?: continue, if (s.cell) refDesc(s.desc) else raw(s.desc), null, first, end, s.index)
     }
 
     // ---- conversions ----
@@ -418,7 +471,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             checkResult(text)
             return coerce(boxed(phys), phys)
         }
-        if (!isPrimitive(phys) && isPrimitive(desc(wanted)) && (boxedByJava(x) || x is Call && settled(x.fn.result) is ParamType)) return gen(e, phys)
+        if (!isPrimitive(phys) && isPrimitive(desc(wanted)) && (boxedByJava(x) || x is Call && settled(x.fn.result) is ParamType || resumes(x) && desc(x.type) == desc(wanted))) return gen(e, phys)
         val own = if (isUnit(wanted)) UNIT else desc(wanted)
         if (!isPrimitive(phys) && (isPrimitive(own) || unboxedOf(own) != null || boxless(own).let { isMarked(it) && it != phys })) { gen(e, own); coerce(own, phys) }
         else gen(e, phys)
@@ -623,6 +676,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val index = alloc(if (cell) OBJECT else desc)
         env.slots[l] = Slot(index, desc, cell)
         store(if (cell) OBJECT else desc, index)
+        if (env.foreign != true && l.name != "_") nameOf(l)?.let { named(it, if (cell) refDesc(desc) else raw(desc), index) }
     }
 
     private fun setLocal(e: SetLocal) {
@@ -791,13 +845,14 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val visibility = if (s is PropertySymbol && setter) s.setterVisibility else s.visibility
         val static = s.staticHolder(setter)
         val caller = caller(s, visibility, dispatch, static ?: owner)
+        val holder = if (owner == null && visibility == Visibility.PRIVATE) s.home else s.jvmOwner
         fun call(opcode: Int, holder: String, itf: Boolean, by: ClassSymbol?) {
-            if (owner == null && hidden(s, visibility)) through(s.jvmOwner, false, Access(opcode, holder, name, desc, desc))
+            if (owner == null && hidden(s, visibility)) through(s.home, false, Access(opcode, holder, name, desc, desc))
             else if (by == null || by === cls.symbol) mv.visitMethodInsn(opcode, holder, name, desc, itf)
             else through(by.jvmName, by.isInterface, Access(opcode, holder, name, desc, if (opcode == Opcodes.INVOKESTATIC) desc else "(L${by.jvmName};" + desc.substring(1), itf))
         }
         if (static != null) return call(Opcodes.INVOKESTATIC, static.jvmName, static.isInterface, caller)
-        if (dispatch == null || owner == null || s.onValue) return call(Opcodes.INVOKESTATIC, s.jvmOwner, owner?.isInterface == true, caller)
+        if (dispatch == null || owner == null || s.onValue) return call(Opcodes.INVOKESTATIC, holder, owner?.isInterface == true, caller)
         if (viaSuper) {
             val parent = (dispatch as SuperRef).parent.symbol
             // The superclass has a method of its own for what it inherits from an interface.
@@ -841,11 +896,15 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (visibility != Visibility.PROTECTED) return null
         val from = cls.name.substringBeforeLast('/', "")
         if (owner.jvmName.substringBeforeLast('/', "") == from) return null
-        val of = if (on == null || on is SuperRef || on is ThisRef || s.isStatic) null else classesOf(settled(on.type))
-        var c: ClassSymbol? = cls.symbol ?: cls.within ?: decline("protected member in a synthetic class")
-        while (c != null) {
-            if (c.ancestry.containsKey(owner) && (of == null || of.any { it.ancestry.containsKey(c) })) return c.takeIf { it !== cls.symbol }
-            c = (c as? SourceClass)?.let { it.outer ?: out.closures.of(it)?.parent?.cls }
+        // The code of an inline function has the rights of the class that declares it.
+        val expanded = env.expanded()
+        val of = if (on == null || on is SuperRef || on is ThisRef && expanded == null || s.isStatic) null else classesOf(settled(on.type))
+        for (start in listOfNotNull(cls.symbol ?: cls.within ?: expanded ?: decline("protected member in a synthetic class"), expanded)) {
+            var c: ClassSymbol? = start
+            while (c != null) {
+                if (c.ancestry.containsKey(owner) && (of == null || of.any { it.ancestry.containsKey(c) })) return c.takeIf { it !== cls.symbol }
+                c = (c as? SourceClass)?.let { it.outer ?: out.closures.of(it)?.parent?.cls }
+            }
         }
         decline("protected member in a nested class")
     }
@@ -1309,7 +1368,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val f = e.ctor
         val missing = f.params.indices.filter { e.args[it] == null && f.params[it].default }
         val args = e.args.copyOf()
-        for (i in missing) args[i] = constant(f.params[i].constant ?: decline("default of a compiled annotation class"), f.params[i].type)
+        for (i in missing) args[i] = constant(f.params[i].constant ?: out.module.library.defaultOf(c, f.params[i]) ?: decline("default of a compiled annotation class"), f.params[i].type)
         val name = cls.annotationInstance(c)
         type(Opcodes.NEW, name)
         op(Opcodes.DUP)
@@ -2074,11 +2133,28 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         static("kotlin/jvm/internal/InlineMarker", name, "(I)V")
     }
 
+    /** Whether the value is what a suspend call gives, which is a box. */
+    private fun resumes(e: Expr): Boolean = when (val x = e.real) {
+        is Call -> x.fn.isSuspend && continuation >= 0 && x.fn.unboxedResult() == null
+        is If -> x.otherwise != null && (resumes(x.then) || resumes(x.otherwise))
+        is Block -> x.body.isNotEmpty() && resumes(x.body.last())
+        else -> false
+    }
+
+    /** The code that returns the value of [e] as [r] does. */
+    private fun returned(e: Expr, r: Return): Expr = when (val x = e.real) {
+        is If -> if (x.otherwise == null) Return(r.target, e) else If(x.condition, returned(x.then, r), returned(x.otherwise, r), Builtins.nothing)
+        is Block -> if (x.body.isEmpty()) Return(r.target, e) else Block(x.body.dropLast(1) + returned(x.body.last(), r), Builtins.nothing)
+        else -> Return(r.target, e)
+    }.also { it.line = if (it is Return) r.line else e.line }
+
     private fun ret(e: Return) {
         val target = env.target(e.target)
         val d = target?.desc ?: result
         val depth = target?.tries ?: 0
         val type = e.target.result ?: Builtins.unit
+        // Each branch returns on its own, so that a suspend call at its end can be the last thing the function does.
+        if (target == null && tries.isEmpty() && d == OBJECT && e.value?.real.let { it is If || it is Block } && isPrimitive(desc(type)) && resumes(e.value!!)) return gen(returned(e.value, e), NONE)
         if (e.value != null) {
             if (d == NONE) gen(e.value, NONE) else if (isUnit(settled(type))) { gen(e.value, NONE); coerce(NONE, d) } else arg(e.value, type, d)
         } else if (d != NONE) coerce(NONE, d)
@@ -2472,6 +2548,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val reified = f.typeParams.indices.filter { f.typeParams[it].reified }
         val types = Subst.of(reified.map { f.typeParams[it] }, reified.map { given(settled(e.typeArgs[it]).let { t -> if (t is FlexType && t.lower is ParamType) t.lower else t }) })
         val inner = Env(null, self, types)
+        inner.foreign = true
         inner.only = f.typeParams.singleOrNull()?.let { it to told(e.typeArgs[0]) } ?: NO_PARAMETER
         inner.vague = env.vague || reified.any { hidesElements(e.typeArgs[it]) }
         if (reified.isNotEmpty()) inner.arguments = f.typeParams.indices.associate { f.typeParams[it].name to given(settled(e.typeArgs[it])) }
@@ -2548,7 +2625,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             // The code calls a function object of its caller as any other, which would hide that this can suspend.
             for (i in f.params.indices) if (f.params[i].type.classType?.symbol?.isSuspendFunction == true && !(inlined[i + shift] && e.args[i]!!.real.let { it is LambdaExpr || it is GetLocal && env.lambda(it.local) != null })) decline("suspend function object in an inline suspend function")
             if (f.unboxedResult() != null) decline("inline suspend function with a value class result")
-            isolated(OBJECT) { expand(code, f.desc(), arguments, types, inlined, null, f.typeParams, e.typeArgs, e.order?.map(::place), f.params, suspends = true) }
+            isolated(OBJECT) { expand(code, if (defaults) defaultDesc(f, f.desc()) else f.desc(), arguments, types, inlined, if (defaults) e else null, f.typeParams, e.typeArgs, e.order?.map(::place), f.params, suspends = true) }
             return OBJECT
         }
         return expand(code, if (defaults) defaultDesc(f, f.desc()) else f.desc(), arguments, types, inlined, if (defaults) e else null, f.typeParams, e.typeArgs, e.order?.map(::place), f.params, unchecked = plan.unchecked)
@@ -2599,7 +2676,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 var mask = 0
                 for (i in word * 32 until minOf(symbols.size, word * 32 + 32)) if (defaults.args[i] == null && symbols[i].default) mask = mask or (1 shl (i - word * 32))
                 int(mask)
-                store("I", base + offsets[arguments.size + word])
+                store("I", base + offsets[arguments.size + (if (suspends) 1 else 0) + word])
             }
             op(Opcodes.ACONST_NULL)
             store(OBJECT, base + offsets.last())
@@ -2610,9 +2687,9 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         for ((i, p) in params.withIndex()) if (p.reified) reified[p.name] = given(typeArgs[i])
         val copies = if (code.nameless.isEmpty()) emptyMap() else {
             val given = params.indices.associate { params[it].name to given(typeArgs[it]) }
-            out.copies(code.nameless, unchecked, node.name.removeSuffix(FOR_INLINE).removeSuffix("\$default"), cls, this, given, reified)
+            out.copies(code.nameless, unchecked, node.name.removeSuffix(FOR_INLINE).let { if (!suspends) it.removeSuffix("\$default") else it }, cls, this, given, reified)
         }
-        val copy = Copy(code, base, lambdas, handed, reified, copies, result, suspends)
+        val copy = Copy(code, base, lambdas, handed, reified, copies, result, if (suspends) offsets[arguments.size] else -1)
         if (code.catches) isolated(result) { copy.write() } else copy.write()
         lastLine = -1
         return result
@@ -2625,7 +2702,9 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
      */
     private inner class Copy(
         private val code: InlineCode, private val base: Int, private val lambdas: Map<Int, InlineLambda>, private val handed: Set<Int>,
-        private val reified: Map<String, Type>, copies: Map<String, String>, private val result: String, private val suspends: Boolean,
+        private val reified: Map<String, Type>, copies: Map<String, String>, private val result: String,
+        /** The parameter of a suspend function for its continuation, or -1. Its code runs in the coroutine at hand. */
+        private val own: Int,
     ) {
         private val renames = Copied.Names(copies)
         private val reifies = copies.values.any(out::reifies)
@@ -2633,9 +2712,6 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         private val count = node.instructions.size()
         private val last = (count - 1 downTo 0).first { node.instructions[it].opcode >= 0 && code.frames[it] != null }
         private val end = Mark()
-
-        /** The last parameter of a suspend function. Its code runs in the coroutine at hand. */
-        private val own = if (suspends) code.slots.last() else -1
 
         /** What a lambda has to do to leave each `try` of the function. */
         private val scopes = node.tryCatchBlocks.map { t -> TryScope(null, env, if (t.type != null) null else ({ val inner = code.finally(t); part(inner.first, inner.last + 1, HashMap()) })) }
@@ -2697,7 +2773,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                     when (insn) {
                         is VarInsnNode -> {
                             if (insn.opcode == Opcodes.ALOAD && gone(frame.getLocal(insn.`var`))) continue
-                            if (insn.opcode == Opcodes.ALOAD && insn.`var` in handed && (insn.next?.next as? MethodInsnNode)?.name == "checkNotNullParameter") { skip = 2; continue }
+                            if (insn.opcode == Opcodes.ALOAD && insn.`var` in handed && (insn.next?.next as? MethodInsnNode)?.let(::isParameterCheck) == true) { skip = 2; continue }
                             if (insn.opcode == Opcodes.ASTORE && gone(top(0))) continue
                             if (insn.`var` == own) { if (insn.opcode != Opcodes.ALOAD) decline("continuation of an inline function"); load(OBJECT, continuation); continue }
                             mv.visitVarInsn(insn.opcode, base + insn.`var`)
@@ -2714,11 +2790,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                         }
                         is MethodInsnNode -> {
                             if (isInlineMarker(insn)) {
-                                if (suspends) when (insn.name) {
+                                if (own >= 0) when (insn.name) {
                                     "mark" -> when (node.instructions[i - 1].constant) {
                                         0, 1, 11, 12 -> { mv.visitMethodInsn(insn.opcode, insn.owner, insn.name, insn.desc, insn.itf); continue }
+                                        // Kotlin before 1.4 says so that the call before gives `Unit`, whatever it hands over when it resumes.
+                                        2 -> { op(Opcodes.POP); mark(1); op(Opcodes.POP); coerce(NONE, OBJECT); skip = 2; continue }
                                         3 -> { op(Opcodes.POP); load(OBJECT, continuation); skip = 1; continue }
-                                        else -> decline("mark in an inline suspend function")
+                                        else -> decline("mark ${node.instructions[i - 1].constant} in the inline suspend function ${node.name}")
                                     }
                                     // What waits on the stack would have to survive the suspension.
                                     "beforeInlineCall" -> for (k in 0 until frame.stackSize) if (!gone(frame.getStack(k))) decline("loaded stack in an inline suspend function")
@@ -2737,7 +2815,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                                     continue
                                 }
                                 if (insn.name == "needClassReification") { if (reifies) needsReification(); continue }
-                                if (insn.name == "checkNotNullParameter" && gone(top(1))) { op(Opcodes.POP); continue }
+                                if (isParameterCheck(insn) && gone(top(1))) { op(Opcodes.POP); continue }
                             }
                             if (insn.name == "invoke" && insn.owner.startsWith("kotlin/jvm/functions/Function")) {
                                 val arity = AsmType.getArgumentCount(insn.desc)
@@ -2857,12 +2935,14 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val params = f.inputs
         if (params.size != given.size) decline("lambda arity")
         env = inner
+        val count = variables.size
         for (i in params.indices.reversed()) {
             val d = descOf(params[i].type)
             coerce(given[i], d)
             define(params[i], d)
         }
         val d = lambdaBody(f, inner)
+        close(count)
         env = saved
         return d
     }

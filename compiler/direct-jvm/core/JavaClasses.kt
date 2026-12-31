@@ -89,6 +89,11 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     private val own: List<TypeParam> by lazy(LazyThreadSafetyMode.PUBLICATION) { check(file.typeNotes); file.signature?.let { Reader(it, enclosing).params(file.typeNotes) }.orEmpty() }
     private val enclosing: List<TypeParam> get() = if (inner) outer!!.params else emptyList()
     override val params: List<TypeParam> by lazy(LazyThreadSafetyMode.PUBLICATION) { own + enclosing }
+    private val rawParents: MutableSet<ClassSymbol> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /** Whether the class has the members of [c] as a raw type has them, because it extends one. */
+    fun hasRaw(c: ClassSymbol): Boolean = supertypes.isNotEmpty() && rawParents.any { c in it.ancestry }
+
     override val supertypes: List<ClassType> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val signature = file.signature
         val parents = if (signature == null) (listOfNotNull(file.superName) + file.interfaces).map { Reader("L$it;", emptyList()).supertype(0) } else {
@@ -98,16 +103,17 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         }
         // K2 refuses some uses of a class that inherits from a private one of Kotlin.
         if (parents.any { it.symbol is SourceClass && it.symbol.visibility == Visibility.PRIVATE }) decline("Java class with a private Kotlin supertype")
-        val purely = file.annotations.find { it.name == "kotlin/jvm/PurelyImplements" }
-        if (purely != null && id !in pure) {
-            val collection = library.classOrNull((purely.values["value"] as String).replace('.', '/'))
+        val marked = file.annotations.find { it.name == "kotlin/jvm/PurelyImplements" }
+        if (marked != null && id !in pure) {
+            val collection = library.classOrNull((marked.values["value"] as String).replace('.', '/'))
             if (collection == null || collection.params.size != params.size) decline("purely implemented collection")
             listOf(ClassTypeOf(collection, params.map { Arg(Variance.INV, it.type) })) + parents.filter { it.symbol !== collection }
         } else if (signature == null || id !in pure) parents else {
             fun plain(p: ClassType) = ClassTypeOf(p.symbol, p.args.map { Arg(it.variance, if (it.type is FlexType) it.type.lower else it.type) })
-            // The language sees these as direct implementations of a Kotlin collection.
-            val collection = parents.firstNotNullOfOrNull { p -> p.symbol.ancestry.entries.firstOrNull { it.key.id in collections }?.let { substOf(p)(it.value) as ClassType } }
-            (listOfNotNull(collection) + parents).map { plain(it) }.distinctBy { it.symbol }.sortedBy { it.symbol.id !in collections }
+            // The language sees these as direct implementations of a Kotlin collection or function, with the arguments of the class as they are.
+            val direct = parents.firstNotNullOfOrNull { p -> p.symbol.ancestry.entries.firstOrNull { it.key.id in purely }?.let { substOf(p)(it.value) as ClassType } } ?: decline("purely implemented collection")
+            val concurrent = if (library.progressive) parents.filter { it.symbol.id == "java/util/concurrent/ConcurrentMap" }.map(::plain) else emptyList()
+            (listOf(plain(direct)) + concurrent + parents.map { if (it.symbol.id in pure) plain(it) else it }).distinctBy { it.symbol }
         }
     }
 
@@ -124,6 +130,10 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         private var notes: List<TypeNote> = emptyList()
         private var path = ""
         private var local: List<TypeParam> = emptyList()
+
+        /** Whether the text is a bound, which cannot ask for the bounds of others, and whether it is read for the use in others. */
+        private var inBound = false
+        private var isRough = false
         val done: Boolean get() = at >= text.length
 
         /** Reads the declared type parameters. Their bounds can mention any of them, and the class itself. */
@@ -139,7 +149,8 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
                 val p = TypeParam(text.substring(at, colon), Variance.INV)
                 val index = result.size
                 result.add(p)
-                p.boundsBy { Reader(text, scope, colon, strict).also { it.local = result }.bounds(notes, index) }
+                p.boundsBy { Reader(text, scope, colon, strict).also { it.local = result; it.inBound = true }.bounds(notes, index) }
+                p.rough = { Reader(text, scope, colon, strict).also { it.local = result; it.inBound = true; it.isRough = true }.bounds(notes, index) }
                 p.nullnessBy { Reader(text, scope, colon, strict).also { it.local = result }.nullness(notes, index) }
                 at = colon
                 while (text[at] == ':') {
@@ -272,7 +283,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
                     val (symbol, args) = classRef()
                     val upper = ClassTypeOf(symbol, args.ifEmpty { symbol.params.map { Arg(Variance.STAR, Builtins.anyOrNull) } })
                     val mutable = readOnly[symbol.id]?.let { library.classOrNull(it) } ?: symbol
-                    val lower = ClassTypeOf(mutable, args.ifEmpty { mutable.params.map { Arg(Variance.INV, known(erased(it), emptyList(), strict, it)) } })
+                    val lower = ClassTypeOf(mutable, args.ifEmpty { raw(mutable) })
                     return FlexType(lower, upper.with(true))
                 }
                 else -> {
@@ -282,11 +293,11 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
             }
         }
 
-        private fun erased(p: TypeParam): Type = when (val bound = p.bounds.firstOrNull()) {
-            is ClassType -> if (bound.args.isEmpty()) bound else ClassTypeOf(bound.symbol, bound.args.map { Arg(Variance.STAR, Builtins.anyOrNull) })
-            is FlexType -> (bound.lower as? ClassType)?.let { if (it.args.isEmpty()) bound else ClassTypeOf(it.symbol, it.args.map { Arg(Variance.STAR, Builtins.anyOrNull) }) }
-                ?: Builtins.anyOrNull
-            else -> flexible(Builtins.any, Builtins.anyOrNull)
+        /** The type arguments that a raw type of [c] stands for. */
+        private fun raw(c: ClassSymbol): List<Arg> {
+            if (isRough) return c.params.map { Arg(Variance.STAR, Builtins.anyOrNull) }
+            val erasure = Erasure(inBound)
+            return c.params.map { Arg(Variance.INV, known(erasure(it), emptyList(), strict, it)) }
         }
 
         private fun classRef(): Pair<ClassSymbol, List<Arg>> {
@@ -340,7 +351,8 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
             val (symbol, args) = classRef()
             if (symbol.id == "kotlin/Any" && isInterface) return Builtins.any
             val mutable = readOnly[symbol.id]?.let { library.classOrNull(it) } ?: symbol
-            return ClassTypeOf(mutable, args.ifEmpty { mutable.params.map { Arg(Variance.INV, known(erased(it), emptyList(), strict, it)) } })
+            if (args.isEmpty() && mutable.params.isNotEmpty()) rawParents.add(mutable)
+            return ClassTypeOf(mutable, args.ifEmpty { raw(mutable) })
         }
     }
 
@@ -390,7 +402,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
     /** Refuses what annotations say at places that this compiler does not look at. */
     private fun check(inside: List<TypeNote>) {
         if (library.strictJsr305) library.checkQualifiers(inside.map { it.note })
-        for (n in inside) if (('.' in n.path || n.index < 0 && n.index - Int.MIN_VALUE < 256 && (nullnessOf(n.note) != NullabilityQualifier.NOT_NULL || n.note.name in placed)) && (nullnessOf(n.note) != null || nullness[n.note.name] is MutabilityQualifier)) decline("annotation inside a Java type")
+        for (n in inside) if (('.' in n.path || n.index < 0 && n.index - Int.MIN_VALUE < 256 && n.note.name in placed) && (nullnessOf(n.note) != null || nullness[n.note.name] is MutabilityQualifier)) decline("annotation inside a Java type")
     }
 
     /** Whether types without an annotation do not admit null in the class. */
@@ -642,7 +654,7 @@ class JavaClass(id: String, private val file: ClassInfo, private val library: Li
         return methodsByName[name].orEmpty().find { m -> m.access and Opcodes.ACC_STATIC == 0 && paramDescs(m.desc).map { it == "I" } == params }
     }
 
-    private val collections = setOf("kotlin/collections/MutableList", "kotlin/collections/MutableSet", "kotlin/collections/MutableMap")
+    private val purely = setOf("kotlin/collections/MutableList", "kotlin/collections/MutableSet", "kotlin/collections/MutableMap", "java/util/function/Function", "java/util/function/BiFunction")
     private val pure = setOf(
         "java/util/ArrayList", "java/util/LinkedList", "java/util/HashSet", "java/util/TreeSet", "java/util/LinkedHashSet", "java/util/HashMap", "java/util/TreeMap",
         "java/util/LinkedHashMap", "java/util/concurrent/ConcurrentHashMap", "java/util/concurrent/ConcurrentSkipListMap", "java/util/function/UnaryOperator", "java/util/function/BinaryOperator",
@@ -926,4 +938,50 @@ internal fun single(symbol: ClassSymbol): Member<FunctionSymbol>? {
         if (symbol.allProperties(name).any { it.symbol.modality == Modality.ABSTRACT }) return null
     }
     return found
+}
+
+/** What stands for the type parameters in a raw type. With [rough] the bounds are those that other bounds see. */
+internal class Erasure(private val rough: Boolean = false) {
+    private val found = HashMap<TypeParam, Type?>()
+
+    operator fun invoke(p: TypeParam): Type = of(p) ?: decline("recursive bound")
+
+    /** The first bound of a type parameter, with the parameters in it replaced as well. Null inside that bound. */
+    private fun of(p: TypeParam): Type? {
+        if (p in found) return found[p]
+        found[p] = null
+        val bounds = (if (rough) p.rough?.invoke() else null) ?: p.bounds
+        return erased(bounds.firstOrNull() ?: Builtins.anyOrNull).also { found[p] = it }
+    }
+
+    private fun erased(t: Type): Type = when (t) {
+        is ClassType -> if (t.args.isEmpty()) t else ClassType(t.symbol, t.args.map { a ->
+            val p = (if (a.type is FlexType) a.type.lower else a.type) as? ParamType
+            when {
+                a.variance == Variance.STAR -> a
+                p == null -> Arg(a.variance, erased(a.type))
+                else -> of(p.param)?.let { Arg(Variance.INV, it) } ?: Arg(Variance.STAR, Builtins.anyOrNull)
+            }
+        }, t.nullable)
+        is FlexType -> FlexType(erased(t.lower), erased(t.upper))
+        is ParamType -> (of(t.param) ?: decline("recursive bound")).let { if (t.nullable) it.with(true) else it }
+        else -> t
+    }
+}
+
+/** The type of a member as a raw type has it: raw as well, whatever the arguments of the class are. */
+internal fun rawMember(t: Type): Type {
+    fun low(t: Type) = if (t is FlexType) t.lower else t
+    fun high(t: Type) = if (t is FlexType) t.upper else t
+    return when {
+        t is ParamType -> rawMember(Erasure()(t.param).let { if (t.nullable) it.with(true) else it })
+        t is FlexType -> FlexType(low(rawMember(t.lower)), high(rawMember(t.upper)))
+        t !is ClassType || t.args.isEmpty() -> t
+        isArray(t.symbol) -> ClassType(t.symbol, t.args.map { if (it.variance == Variance.STAR) it else Arg(it.variance, rawMember(it.type)) }, t.nullable)
+        else -> {
+            val erasure = Erasure()
+            val args = t.symbol.params.mapIndexed { i, p -> Arg(Variance.INV, erasure(p).let { if (t.args[i].type.let { a -> a is ParamType && a.nullable || a is ClassType && a.nullable }) it.with(true) else it }) }
+            FlexType(ClassType(t.symbol, args, t.nullable), ClassType(t.symbol, t.args.map { Arg(Variance.STAR, Builtins.anyOrNull) }, t.nullable))
+        }
+    }
 }

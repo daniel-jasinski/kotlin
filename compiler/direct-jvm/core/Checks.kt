@@ -9,7 +9,7 @@ class Checks(private val module: Module) {
 
     // ---- modifiers ----
 
-    private val functionModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_OPERATOR, KW_INFIX, KW_INLINE, KW_TAILREC, KW_SUSPEND)
+    private val functionModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_OPERATOR, KW_INFIX, KW_INLINE, KW_TAILREC, KW_EXTERNAL, KW_SUSPEND)
     private val propertyModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_CONST, KW_LATEINIT, KW_INLINE)
     private val classModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_SEALED, KW_DATA, KW_INNER, KW_ENUM, KW_FUN, KW_COMPANION, KW_VALUE, KW_INLINE, KW_ANNOTATION)
     private val visibilities = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC)
@@ -426,7 +426,6 @@ class Checks(private val module: Module) {
         if (own.size == 1 && c.allDeclaredFunctions.isEmpty() && c.allDeclaredProperties.isEmpty() && c.companion == null) return
         for ((a, t) in own) { val s = substOf(t); for (name in a.memberNames) visit(a, s, name) }
         for ((a) in own) (a.companion as SourceClass?)?.let { standIns(it) { name, desc, s -> sources.add(name); put(name, desc, s, true) } }
-        for (name in sources) if (name.endsWith("\$default")) decline("name of a JVM method")
         if (own.size == c.ancestry.size || own.size + 1 == c.ancestry.size && c.ancestry.keys.any { it === Builtins.any.symbol }) return
         for ((a, t) in c.ancestry) {
             if (a.origin == Origin.SOURCE || a === Builtins.any.symbol) continue
@@ -716,7 +715,7 @@ class Checks(private val module: Module) {
 
     private fun alias(a: AliasSymbol) {
         if (a.target is ParamType) decline("alias of a type parameter")
-        bounds(a.target)
+        bounds(a.target, alias = true)
         val owner = a.owner as SourceClass?
         a.file?.let { explicit(it.ast, a.node, a.visibility, false, owner) }
         if (owner?.nameless != true) exposure(a.target, seen(a.visibility, owner), "alias", owner)
@@ -766,10 +765,13 @@ class Checks(private val module: Module) {
         if (explicit(ast, f.node, f.visibility, f.published, c, KW_OVERRIDE in m) && ast.has(f.node, EQ)) explicitType(ast, f.node)
         if (c == null && m.any { it in inheritance || it == KW_OVERRIDE || it == KW_PROTECTED }) decline("top-level modifier")
         member(c, m, f, hasBody)
-        if (!hasBody && f.modality != Modality.ABSTRACT) decline("function without a body")
+        if (f.isExternal && (hasBody || f.modality == Modality.ABSTRACT || c?.isInterface == true || c?.value == true || f.isInline || f.isSuspend || f.isTailrec || c?.companionObject == true && f.traits?.static == true && c.outer!!.isInterface)) decline("external")
+        if (!hasBody && f.modality != Modality.ABSTRACT && !f.isExternal) decline("function without a body")
         if (hasBody && KW_ABSTRACT in m) decline("abstract function with a body")
         f.traits?.let { traits(it, f, c) }
         if (f.explicitName) renamed(f, c)
+        // A subclass can have a function whose method for the defaults has the same name.
+        if (c != null && f.name.endsWith("\$default")) decline("name of a JVM method")
         if (KW_OPERATOR in m) operator(f, c)
         if (KW_INFIX in m) infix(f, c)
         if (KW_TAILREC in m && (f.isInline || !f.closed && f.visibility != Visibility.PRIVATE)) decline("open tailrec function")
@@ -808,7 +810,6 @@ class Checks(private val module: Module) {
             f.receiver?.let { exposure(it, level, "receiver", f.owner) }
             for (p in f.typeParams) for (b in p.bounds) exposure(b, level, "bound", f.owner)
         }
-        if (c != null && f.receiver == null && f.typeParams.isEmpty() && hiddenAnyMember(f, c)) decline("member hides one of Any")
     }
 
     private fun infix(f: FunctionSymbol, c: SourceClass?) {
@@ -822,7 +823,6 @@ class Checks(private val module: Module) {
     }
 
     private fun suspend(f: FunctionSymbol) {
-        if (f.owner == null && f.name == "main") decline("suspend main")
         if (f.owner?.value == true) decline("suspend function of a value class")
         if (f.notes.any { it.id == "kotlin/test/Test" }) decline("suspend test")
     }
@@ -847,8 +847,6 @@ class Checks(private val module: Module) {
     }
 
     private fun ofNothing(p: Param): Boolean = p.vararg.let { it?.classType?.symbol === Builtins.nothing.symbol || (it as? ParamType)?.param?.bounds?.any { b -> b.classType?.symbol === Builtins.nothing.symbol } == true }
-
-    private fun hiddenAnyMember(f: FunctionSymbol, c: SourceClass): Boolean = !f.isOverride && f.params.isEmpty() && f.name in setOf("getClass", "notify", "notifyAll", "wait") && c.name.isNotEmpty()
 
     private fun member(c: SourceClass?, m: Set<Int>, s: CallableSymbol, hasBody: Boolean) {
         if (c == null) return
@@ -913,7 +911,7 @@ class Checks(private val module: Module) {
     }
 
     private fun renamed(s: CallableSymbol, c: SourceClass?) {
-        if (s.isOverride || c != null && (c.modality != Modality.FINAL && !s.closed || c.isInterface || c.value)) decline("JVM name of a member that can be overridden")
+        if (s.isOverride || c != null && c.kind != ClassKind.ANNOTATION && (c.modality != Modality.FINAL && !s.closed || c.isInterface || c.value)) decline("JVM name of a member that can be overridden")
     }
 
     fun property(p: PropertySymbol) {
@@ -974,7 +972,7 @@ class Checks(private val module: Module) {
         if (p.isLateinit) {
             if (!p.isVar || initialized || p.customGetter || p.setterNode >= 0 && p.setterFrame != null || p.delegated || p.receiver != null || admitsNull(p.type) || p.type.classType?.symbol.let { it != null && (it.id in primitives || it.value) }) decline("lateinit property")
         }
-        if (p.jvmField && (p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true && (c.anonymous || c.companionObject && c.outer!!.isInterface && !c.movesFields) || p.type.classType?.symbol?.value == true)) decline("JvmField")
+        if (p.jvmField && (c == null && p.file?.multifile != null || p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true && (c.anonymous || c.companionObject && c.outer!!.isInterface && !c.movesFields) || p.type.classType?.symbol?.value == true)) decline("JvmField")
         if (p.setterNode >= 0 && ast.modifier(p.setterNode, KW_PROTECTED) && (c == null || c.isObject || c.kind == ClassKind.ENUM_ENTRY)) decline("setter visibility")
         if (p.isVar && (rank(p.setterVisibility) > rank(p.visibility) || setOf(p.setterVisibility, p.visibility) == setOf(Visibility.PROTECTED, Visibility.INTERNAL))) decline("setter visibility")
         if (c?.isInterface == true && p.setterVisibility != p.visibility && p.modality == Modality.ABSTRACT) decline("setter visibility")
@@ -987,22 +985,31 @@ class Checks(private val module: Module) {
 
     // ---- types ----
 
-    /** Written type arguments must satisfy the bounds of their parameters. */
-    fun bounds(t: Type) {
+    /** Written type arguments must satisfy the bounds of their parameters. An [alias] is only asked for those that its use cannot change. */
+    fun bounds(t: Type, alias: Boolean = false) {
         when (t) {
             is ClassType -> {
                 if (t.args.isEmpty()) return
                 val s = Subst.of(t.symbol.params, t.args.map { if (it.variance == Variance.STAR) Builtins.nothing else it.type })
                 for ((i, a) in t.args.withIndex()) {
                     if (a.variance == Variance.STAR) continue
-                    bounds(a.type)
-                    for (b in t.symbol.params[i].bounds) if (b != Builtins.anyOrNull && !infer.check { infer.sub(a.type, s(b)) }) decline("type argument out of bounds")
+                    bounds(a.type, alias)
+                    if (alias && (a.type as? ClassType)?.args?.isEmpty() != true) continue
+                    for (b in t.symbol.params[i].bounds) if (b != Builtins.anyOrNull && !infer.check { infer.sub(a.type, within(b, t, s)) }) decline("type argument out of bounds")
                 }
             }
-            is InterType -> t.parts.forEach { bounds(it) }
+            is InterType -> t.parts.forEach { bounds(it, alias) }
             else -> Unit
         }
     }
+
+    /** The [bound] of a parameter of [t], where the arguments of [t] keep their projections. */
+    private fun within(bound: Type, t: ClassType, plain: Subst): Type = if (bound is FlexType && bound.lower is ClassType) bound.map { within(it, t, plain) } else if (bound !is ClassType || t.args.all { it.variance == Variance.INV }) plain(bound) else
+        ClassType(bound.symbol, bound.args.map { a ->
+            val param = a.type.let { if (it is FlexType) it.lower else it } as? ParamType
+            val at = if (a.variance == Variance.INV && param != null && !param.nullable && !param.definite) t.symbol.params.indexOf(param.param) else -1
+            if (at >= 0) t.args[at] else if (a.variance == Variance.STAR) a else Arg(a.variance, within(a.type, t, plain))
+        }, bound.nullable, bound.ext, contexts = bound.contexts)
 
     private fun effective(c: ClassSymbol): Seen = seen(c.visibility, c.outer)
 

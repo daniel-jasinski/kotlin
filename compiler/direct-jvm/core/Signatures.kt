@@ -316,6 +316,6 @@ private fun value(to: org.jetbrains.org.objectweb.asm.AnnotationVisitor, name: S
 internal fun fill(out: org.jetbrains.org.objectweb.asm.AnnotationVisitor, n: Note) {
     // Class files have the arguments in the order of the parameters, the metadata has them as written.
     val order = if (n.args.size < 2) null else n.symbol?.constructors?.singleOrNull()?.params?.map { it.name }
-    for ((name, v) in if (order == null) n.args else n.args.sortedBy { (name) -> order.indexOf(name) }) value(out, name, v)
+    for ((name, v) in if (order == null) n.args else n.args.sortedBy { (name) -> order.indexOf(name) }) value(out, n.symbol?.let { memberOf(it, name) } ?: name, v)
     out.visitEnd()
 }

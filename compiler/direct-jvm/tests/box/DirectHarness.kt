@@ -86,6 +86,7 @@ internal class DirectInput(
         for (mode in directives[LanguageSettingsDirectives.EXPLICIT_API_MODE]) add("-Xexplicit-api=${mode.state}")
         for (mode in directives[LanguageSettingsDirectives.RETURN_VALUE_CHECKER_MODE]) add("-Xreturn-value-checker=${mode.state}")
         if (LanguageSettingsDirectives.PROGRESSIVE_MODE in directives) add("-progressive")
+        if (LanguageSettingsDirectives.INHERIT_MULTIFILE_PARTS in directives) add("-Xmultifile-parts-inherit")
         if (LanguageSettingsDirectives.DISABLE_PARAM_ASSERTIONS in directives) add("-Xno-param-assertions")
         if (LanguageSettingsDirectives.DISABLE_CALL_ASSERTIONS in directives) add("-Xno-call-assertions")
         addAll(System.getProperty("direct.jvm.options", "").split(' ').filter { it.isNotEmpty() })

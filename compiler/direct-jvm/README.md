@@ -123,8 +123,10 @@ rules:
 Class files have the declarations, metadata and generic signatures of K2,
 but not its exact bytes. The known differences are:
 
-* A coroutine has no names of variables for a debugger, and does not keep
-  variables over a suspension that nothing reads any more.
+* A debugger sees the variables of a method and of the lambdas that are
+  inlined into it, but not those of the inline functions, which K2 names
+  like `x$iv`. Some methods that no source code stands for, such as the
+  constructor of a coroutine, have no names of parameters.
 * The classes of a file form a nest, so that nothing needs the `access$`
   methods with which K2 reaches private members.
 * A class in the code of an inline function of the module is used where it
@@ -144,6 +146,8 @@ but not its exact bytes. The known differences are:
 * A reference that stands for a Kotlin functional interface, or for one of
   Java in a public inline function, is a class for the function and another
   one for the interface. K2 makes one class of both.
+* The JVM starts a `main` that suspends through a lambda, for which K2 makes a
+  class.
 * With `-Xlambdas=class` the fields of captured values have no generic type.
 * Metadata leaves out the parameter names in the inferred type of a
   callable reference.

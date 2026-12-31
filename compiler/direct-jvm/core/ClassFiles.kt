@@ -166,6 +166,9 @@ class ClassFileMethod(val access: Int, val name: String, val desc: String, val s
     val paramAnnotations = HashMap<Int, ArrayList<AnnotationData>>(0)
     var names: List<String>? = null
     var hasDefault = false
+
+    /** What the method of an annotation gives by default, as the argument `value`. Only a class file has it. */
+    var default: AnnotationData? = null
     var typeNotes: List<TypeNote> = emptyList()
 }
 
@@ -213,6 +216,23 @@ interface ClassInfo {
 
 internal fun ClassInfo.method(name: String, desc: String): ClassFileMethod? = methods.find { it.name == name && it.desc == desc }
 
+/**
+ * The descriptor in the class file for one from its metadata. A tool that moves
+ * the packages of a library can leave the descriptors in the metadata as they were.
+ */
+internal fun ClassInfo.descriptor(name: String, desc: String): String =
+    if (method(name, desc) != null) desc else methods.singleOrNull { it.name == name && moved(desc, it.desc) }?.desc ?: desc
+
+/** Whether [to] is [from] with some of the classes in a package further in. */
+internal fun moved(from: String, to: String): Boolean {
+    val a = from.split(';')
+    val b = to.split(';')
+    return a.size == b.size && a.indices.all { i ->
+        val at = a[i].indexOf('L')
+        a[i] == b[i] || at >= 0 && b[i].startsWith(a[i].substring(0, at + 1)) && b[i].endsWith("/" + a[i].substring(at + 1))
+    }
+}
+
 /** The [TypeNote.index] of what stands on a type parameter or a supertype. */
 internal const val BOUNDS = -2
 
@@ -223,7 +243,7 @@ internal fun paramIndex(param: Int): Int = Int.MIN_VALUE + param
 internal fun boundIndex(param: Int, number: Int): Int = BOUNDS - 1 - param * 256 - number
 
 /** The [TypeNote.index] of a supertype, counted from the superclass on. */
-internal fun superIndex(number: Int): Int = Int.MIN_VALUE + number
+internal fun superIndex(number: Int): Int = Int.MIN_VALUE + 256 + number
 
 private const val ON_CLASS_PARAMETER = 0x00
 private const val ON_TYPE_PARAMETER = 0x01
@@ -332,7 +352,7 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION), ClassInfo
             override fun visitParameter(name: String?, access: Int) {
                 if (name != null) method.names = method.names.orEmpty() + name
             }
-            override fun visitAnnotationDefault(): AnnotationVisitor? { method.hasDefault = true; return null }
+            override fun visitAnnotationDefault(): AnnotationVisitor { method.hasDefault = true; return AnnotationData("").let { method.default = it; Values(it) } }
         }
     }
 
