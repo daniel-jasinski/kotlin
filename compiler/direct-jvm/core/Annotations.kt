@@ -28,7 +28,7 @@ class ClassName(val name: String)
 class UnsignedValue(val number: Number)
 
 /** What the declaration of an annotation class says about its use. */
-class AnnotationRules(val targets: Set<String>, val retention: String, val container: String? = null)
+class AnnotationRules(val targets: Set<String>, val retention: String, val container: String? = null, val fewer: Boolean = false)
 
 internal val defaultTargets = setOf("CLASS", "PROPERTY", "FIELD", "LOCAL_VARIABLE", "VALUE_PARAMETER", "CONSTRUCTOR", "FUNCTION", "PROPERTY_GETTER", "PROPERTY_SETTER")
 
@@ -39,10 +39,10 @@ internal val required = setOf("Target", "SinceKotlin", "WasExperimental", "Depre
 internal val known = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated", "JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline", "JvmRecord", "JvmSynthetic")
 
 /** Those of an annotation class that say how to use it. */
-private val meta = setOf("kotlin/annotation/Target", "kotlin/annotation/Retention", "kotlin/annotation/MustBeDocumented", REPEATABLE, "kotlin/RequiresOptIn", "kotlin/DslMarker")
+private val meta = setOf("kotlin/annotation/Target", RETENTION, "kotlin/annotation/MustBeDocumented", REPEATABLE, "kotlin/RequiresOptIn", "kotlin/DslMarker")
 
 /** Those that Java gives a meaning to and that are as good in Kotlin. */
-private val javaMeta = setOf("java/lang/annotation/Inherited", JAVA_REPEATABLE, "java/lang/SuppressWarnings")
+private val javaMeta = setOf("java/lang/annotation/Inherited", JAVA_REPEATABLE, JAVA_RETENTION, "java/lang/SuppressWarnings")
 
 /** Those of a data class that say who sees its copy function. */
 private val copying = setOf("kotlin/ConsistentCopyVisibility", "kotlin/ExposedCopyVisibility")
@@ -53,6 +53,8 @@ private val nullnessNotes = setOf("NotNull", "Nullable", "UnknownNullability")
 internal const val CONTAINER = "\$Container"
 private const val REPEATABLE = "kotlin/annotation/Repeatable"
 private const val JAVA_REPEATABLE = "java/lang/annotation/Repeatable"
+private const val JAVA_RETENTION = "java/lang/annotation/Retention"
+private const val RETENTION = "kotlin/annotation/Retention"
 internal const val JVM_WILDCARD = "kotlin/jvm/JvmWildcard"
 internal const val SUPPRESS_WILDCARDS = "kotlin/jvm/JvmSuppressWildcards"
 private val wildcards = setOf(JVM_WILDCARD, SUPPRESS_WILDCARDS)
@@ -82,7 +84,7 @@ internal fun Library.annotationRules(c: ClassSymbol): AnnotationRules = rules.ge
     val file = classFile(c.jvmName) ?: decline("annotation class without a class file")
     fun find(id: String) = file.annotations.find { it.desc == "L$id;" }
     if (find("kotlin/OptionalExpectation") != null && c.name !in known) decline("annotation with a meaning")
-    val retention = find("java/lang/annotation/Retention")?.values?.get("value") as String? ?: "RUNTIME"
+    val retention = find(JAVA_RETENTION)?.values?.get("value") as String? ?: "RUNTIME"
     val own = find(if (c.origin == Origin.JAVA) "java/lang/annotation/Target" else "kotlin/annotation/Target")?.values?.values?.singleOrNull() as List<*>?
     val container = (find(JAVA_REPEATABLE)?.values?.get("value") as? org.jetbrains.org.objectweb.asm.Type)?.internalName
     if (own == null) return@getOrPut AnnotationRules(defaultTargets, retention, container)
@@ -117,6 +119,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
         if (f.node >= 0) {
             val all = plainly(file, f.node, scope, "FUNCTION")
             f.notes = notes(all)
+            if (f.published && f.visibility != Visibility.INTERNAL) decline("published declaration that is not internal")
             f.traits?.throws = all.flatMap { it.throws }
         }
         for (p in f.params) p.notes = plain(file, p.node, scope, "VALUE_PARAMETER")
@@ -205,7 +208,10 @@ internal class Annotations(private val module: Module, private val resolver: (So
         val java = ArrayList<Note>()
         fun entry(kind: String, name: String) = EntryValue(module.library.classOrNull("java/lang/annotation/$kind")!!, name)
         if (c.notes.any { it.id == "kotlin/annotation/MustBeDocumented" }) java.add(Note("java/lang/annotation/Documented", true, emptyList()))
-        java.add(Note("java/lang/annotation/Retention", true, listOf("value" to entry("RetentionPolicy", if (rules.retention == "BINARY") "CLASS" else rules.retention))))
+        if (c.notes.any { it.id == JAVA_RETENTION }) {
+            // The front end of K2 knows nothing of this one.
+            if ("EXPRESSION" in rules.targets || module.markerLevel(c) != null || c.notes.any { it.id == RETENTION } || c.notes.any { it.id == REPEATABLE } && c.notes.none { it.id == JAVA_REPEATABLE }) decline("retention for Java")
+        } else java.add(Note(JAVA_RETENTION, true, listOf("value" to entry("RetentionPolicy", if (rules.retention == "BINARY") "CLASS" else rules.retention))))
         if (c.notes.any { it.id == "kotlin/annotation/Target" }) {
             val targets = rules.targets.mapNotNull {
                 when (it) {
@@ -220,7 +226,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
         if (explicit != null) checkContainer(c, rules, (explicit.args.single().second as ClassValue).type.symbol)
         else if (c.notes.any { it.id == REPEATABLE }) {
             if (c.nested("Container") != null) decline("repeatable annotation with a class of its own for them")
-            c.container = c.notes.filter { it.id == "kotlin/annotation/Retention" || it.id == "kotlin/annotation/Target" || it.id == "java/lang/annotation/Inherited" } +
+            c.container = c.notes.filter { it.id == RETENTION || it.id == "kotlin/annotation/Target" || it.id == "java/lang/annotation/Inherited" } +
                 Note("kotlin/jvm/internal/RepeatableContainer", true, emptyList()) + java.filter { it.id != "java/lang/annotation/Documented" }
             java.add(Note(JAVA_REPEATABLE, true, listOf("value" to ClassName(c.jvmName + CONTAINER))))
         }
@@ -238,7 +244,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
         val value = params.find { it.name == "value" }?.let { it.vararg ?: elementOf(it.type as? ClassType ?: decline("container of an annotation")) }
         if (value?.classType?.symbol !== c || params.any { it.name != "value" && !it.default }) decline("container of an annotation")
         val others = rules(holder)
-        if (others.retention != rules.retention || others.targets != rules.targets) decline("container of an annotation")
+        if (others.retention != rules.retention || !rules.targets.containsAll(others.targets)) decline("container of an annotation")
     }
 
     fun property(p: PropertySymbol) {
@@ -287,6 +293,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
         }
         accessor(p.getterNode, "get", "PROPERTY_GETTER")
         accessor(p.setterNode, "set", "PROPERTY_SETTER")
+        if (p.published && p.visibility != Visibility.INTERNAL) decline("published declaration that is not internal")
         if (p.setterNode >= 0) for (n in ast.children(ast.child(p.setterNode, VALUE_PARAMETER_LIST), VALUE_PARAMETER)) accessor(n, "setparam", "VALUE_PARAMETER")
         for (a in moved) {
             if (a.fits("FIELD")) add("field", a)
@@ -354,6 +361,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
         for ((c, same) in all.groupBy { it.symbol }) if (same.size > 1) {
             val container = same[0].rules.container ?: decline("repeated annotation")
             if (all.any { it.symbol.jvmName == container }) decline("repeated annotation beside its container")
+            if (same[0].rules.fewer) decline("repeated annotation")
             // The container has a retention of its own.
             if (c !is SourceClass && same[0].note != null && module.library.classFile(container)?.annotations?.find { it.desc == "Ljava/lang/annotation/Retention;" }?.values?.get("value") != same[0].rules.retention.let { if (it == "BINARY") "CLASS" else it }) decline("repeated annotation")
             for (a in same) a.note?.container = container
@@ -388,7 +396,11 @@ internal class Annotations(private val module: Module, private val resolver: (So
             module.note(ast, name, n)
         } else {
             if (c.optionalTargets == null) allowed(c) else if (file.fragment.let { it == null || it === module.options.fragments.last() }) decline("annotation for common code only")
-            if (c.id == PUBLISHED && !ast.modifier(ast.parent(ast.parent(n)), KW_INTERNAL)) decline("published declaration that is not internal")
+            if (c.id == PUBLISHED) {
+                val of = ast.parent(ast.parent(n))
+                // An override can have its visibility from above.
+                if (!ast.modifier(of, KW_INTERNAL) && (!ast.modifier(of, KW_OVERRIDE) || ast.kind(of) != FUNCTION && ast.kind(of) != PROPERTY)) decline("published declaration that is not internal")
+            }
             val args = arguments(file, n, c, scope)
             if (rules.retention == "SOURCE") null else Note(c.id, rules.retention == "RUNTIME", args, c)
         }
@@ -418,16 +430,17 @@ internal class Annotations(private val module: Module, private val resolver: (So
             var targets = defaultTargets
             var retention = "RUNTIME"
             var container: String? = null
+            var holder: ClassSymbol? = null
             for (n in ast.children(ast.child(c.node, MODIFIER_LIST), ANNOTATION_ENTRY)) {
                 val s = symbol(c.file, n, c.outside)
                 if (s.id == REPEATABLE && container == null) container = c.jvmName + CONTAINER
-                if (s.id != JAVA_REPEATABLE && s.id !in meta) continue
+                if (s.id != JAVA_REPEATABLE && s.id != JAVA_RETENTION && s.id !in meta) continue
                 val value = arguments(c.file, n, s, c.outside).singleOrNull()?.second
                 if (s.name == "Target") targets = (value as List<*>).mapTo(LinkedHashSet()) { (it as EntryValue).name }
-                if (s.name == "Retention" && value != null) retention = (value as EntryValue).name
-                if (s.id == JAVA_REPEATABLE) container = (value as ClassValue).type.symbol.jvmName
+                if (s.name == "Retention" && value != null) retention = (value as EntryValue).name.let { if (it == "CLASS") "BINARY" else it }
+                if (s.id == JAVA_REPEATABLE) container = (value as ClassValue).type.symbol.also { holder = it }.jvmName
             }
-            AnnotationRules(targets, retention, container)
+            AnnotationRules(targets, retention, container, holder != null && rules(holder).targets != targets)
         }
     }
 

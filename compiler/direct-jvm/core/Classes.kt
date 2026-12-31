@@ -316,7 +316,8 @@ internal class FileEmitter(private val whole: ModuleEmitter, private val file: S
 
     fun localClass(c: SourceClass, from: MethodGen) {
         if (from.env.types !== Subst.NONE) decline("local class in an inline function with reified parameters")
-        if (c.jvmName in gens) return
+        // The file of an inline function writes its classes, also for the others that have its code in place.
+        if (c.jvmName in gens || c.file !== file) return
         val all = c.within
         if (from.travels) travelling.addAll(all)
         all.forEach(whole::header)

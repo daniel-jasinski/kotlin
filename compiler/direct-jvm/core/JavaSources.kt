@@ -101,10 +101,10 @@ class JavaSources(private val module: Module, private val library: Library, file
 
 /** The names that a place in a Java source sees. A [member] of a class sees what the class declares and inherits. */
 internal class JavaScope(private val sources: JavaSources, private val file: JavaFile, private val owner: JavaDeclaration?, private val params: List<List<JavaTypeParam>>) {
-    /** The JVM name of the class that [parts] name together, or null if there is none. */
-    fun resolve(parts: List<String>): String? {
+    /** The JVM name of the class that [parts] name together, or null if there is none. An import can name none only for an annotation, which K2 then leaves out. */
+    fun resolve(parts: List<String>, note: Boolean = false): String? {
         var at = 1
-        var found = simple(parts[0])
+        var found = simple(parts[0], note)
         if (found == null) {
             var pack = parts[0]
             while (found == null && at < parts.size) {
@@ -119,7 +119,7 @@ internal class JavaScope(private val sources: JavaSources, private val file: Jav
     }
 
     /** The class that a type names with each class around it: from the outermost, with the number of parts up to it. */
-    fun simple(name: String): String? {
+    fun simple(name: String, note: Boolean = false): String? {
         var c = owner
         while (c != null) {
             sources.member(c.jvmName, name)?.let { return it }
@@ -130,7 +130,7 @@ internal class JavaScope(private val sources: JavaSources, private val file: Jav
         for (i in file.imports) if (!i.star && i.path.substringAfterLast('/') == name) {
             val at = JavaScope(sources, noNames, null, emptyList())
             val parts = i.path.split('/')
-            if (!i.static) return at.resolve(parts) ?: decline("unresolved Java import")
+            if (!i.static) return at.resolve(parts) ?: if (note && !sources.hasClass(if (file.pack.isEmpty()) name else file.pack + "/" + name) && !sources.hasClass("java/lang/$name")) null else decline("unresolved Java import")
             val holder = at.resolve(parts.dropLast(1)) ?: decline("unresolved Java import")
             sources.member(holder, name)?.let { return it }
         }
@@ -258,14 +258,14 @@ internal class JavaScope(private val sources: JavaSources, private val file: Jav
     // ---- annotations ----
 
     fun annotation(note: JavaNote): AnnotationData? {
-        val name = resolve(note.name.split('.')) ?: return null.also { missing(note.name.replace('.', '/')) }
+        val name = resolve(note.name.split('.'), note = true) ?: return null.also { missing(note.name.replace('.', '/')) }
         return JavaAnnotation("L$name;", note, this, sources, file, owner)
     }
 
-    /** K2 goes by the name of an annotation that says something about null, also when it finds no such class. */
+    /** K2 goes by the full name of an annotation that says something about null, also when it finds no such class. It leaves one out that an import names. */
     private fun missing(name: String) {
-        val names = if ('/' in name) listOf(name) else file.imports.map { if (it.star) "${it.path}/$name" else it.path }.filter { it.endsWith("/$name") } + "${file.pack}/$name"
-        if (names.any { it.startsWith("org/jspecify/") || saysNullness(it) }) decline("missing annotation about null")
+        val full = if ('/' in name) name else "${file.pack}/$name"
+        if (full.startsWith("org/jspecify/") || saysNullness(full)) decline("missing annotation about null")
     }
 
     /** Collects the annotations of the type and what it consists of, with the way to each as a class file has it. */

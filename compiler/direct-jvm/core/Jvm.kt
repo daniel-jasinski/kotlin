@@ -3,6 +3,7 @@ package org.jetbrains.kotlin.direct
 import java.util.concurrent.ConcurrentHashMap
 
 internal const val OBJECT = "Ljava/lang/Object;"
+internal const val COMPARABLE = "Ljava/lang/Comparable;"
 const val STRING = "Ljava/lang/String;"
 internal const val UNIT = "Lkotlin/Unit;"
 

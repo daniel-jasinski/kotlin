@@ -4,6 +4,9 @@ compiler/direct-jvm/testData/box/annotatedByChecker.kt
 compiler/direct-jvm/testData/box/annotatedByJetBrains.kt
 compiler/direct-jvm/testData/box/annotatedTypeParameters.kt
 compiler/direct-jvm/testData/box/annotationsFromJava.kt
+compiler/direct-jvm/testData/box/argumentsFromJavaSubclass.kt
+compiler/direct-jvm/testData/box/assignedInConditions.kt
+compiler/direct-jvm/testData/box/buildersInBuilders.kt
 compiler/direct-jvm/testData/box/companionFieldsOfInterfaces.kt
 compiler/direct-jvm/testData/box/copiedDefaults.kt
 compiler/direct-jvm/testData/box/delegatedJavaMembers.kt
@@ -11,12 +14,16 @@ compiler/direct-jvm/testData/box/finallyInLibraries.kt
 compiler/direct-jvm/testData/box/friendModules.kt
 compiler/direct-jvm/testData/box/hiddenConstructors.kt
 compiler/direct-jvm/testData/box/hidesLibraryClass.kt
+compiler/direct-jvm/testData/box/inlineClassFromOtherFile.kt
+compiler/direct-jvm/testData/box/inlineLocalTypes.kt
 compiler/direct-jvm/testData/box/inlineSuspendDefaultsAcrossModules.kt
 compiler/direct-jvm/testData/box/javaNullChecks.kt
 compiler/direct-jvm/testData/box/javaSources.kt
 compiler/direct-jvm/testData/box/joinedJavaCollections.kt
+compiler/direct-jvm/testData/box/lambdasFromLambdas.kt
 compiler/direct-jvm/testData/box/libraryBridges.kt
 compiler/direct-jvm/testData/box/libraryInlines.kt
+compiler/direct-jvm/testData/box/literalsDecidedLate.kt
 compiler/direct-jvm/testData/box/multifileClassAcrossModules.kt
 compiler/direct-jvm/testData/box/multiplatform/actualInTheMiddle.kt
 compiler/direct-jvm/testData/box/multiplatform/actualOfGenericJavaClass.kt
@@ -58,6 +65,7 @@ compiler/direct-jvm/testData/box/multiplatform/threeSourceSets.kt
 compiler/direct-jvm/testData/box/multiplatform/twoParents.kt
 compiler/direct-jvm/testData/box/multiplatform/widerVisibility.kt
 compiler/direct-jvm/testData/box/narrowJavaOverrides.kt
+compiler/direct-jvm/testData/box/nearerNames.kt
 compiler/direct-jvm/testData/box/nonNullDefaults.kt
 compiler/direct-jvm/testData/box/nullThroughJava.kt
 compiler/direct-jvm/testData/box/nullsForCopiedLambdas.kt
@@ -66,6 +74,8 @@ compiler/direct-jvm/testData/box/objectsInCopiedObjects.kt
 compiler/direct-jvm/testData/box/openCalls.kt
 compiler/direct-jvm/testData/box/protectedInline.kt
 compiler/direct-jvm/testData/box/protectedMembersInInternalInlineFunctions.kt
+compiler/direct-jvm/testData/box/rangeChecks.kt
+compiler/direct-jvm/testData/box/rangeConstants.kt
 compiler/direct-jvm/testData/box/rawJavaTypes.kt
 compiler/direct-jvm/testData/box/realCode/shape10o2.kt
 compiler/direct-jvm/testData/box/realCode/shape10o3.kt
@@ -197,9 +207,11 @@ compiler/direct-jvm/testData/box/reifiedValues.kt
 compiler/direct-jvm/testData/box/repeatedAnnotations.kt
 compiler/direct-jvm/testData/box/serializableLambdas.kt
 compiler/direct-jvm/testData/box/suspendInterfaces.kt
+compiler/direct-jvm/testData/box/suspendInterfacesInLibraries.kt
 compiler/direct-jvm/testData/box/suspendMain.kt
 compiler/direct-jvm/testData/box/syntheticIsGetters.kt
 compiler/direct-jvm/testData/box/syntheticMembers.kt
+compiler/direct-jvm/testData/box/triesInLibraries.kt
 compiler/direct-jvm/testData/box/valueClassesOfLibraries.kt
 compiler/testData/codegen/box/annotations/annotationWithDefaultArgInDifferentModule.kt
 compiler/testData/codegen/box/annotations/annotations0.kt
@@ -563,6 +575,7 @@ compiler/testData/codegen/box/inference/lastExpressionOfLambdaWithNothingConstra
 compiler/testData/codegen/box/inference/overrideDefaultProperty.kt
 compiler/testData/codegen/box/inference/overrideGenericDefaultMethod.kt
 compiler/testData/codegen/box/inference/pcla/issues/kt47052.kt
+compiler/testData/codegen/box/inference/pcla/issues/kt47744.kt
 compiler/testData/codegen/box/inference/pcla/issues/kt76058.kt
 compiler/testData/codegen/box/inference/plusAssignInsideLambda.kt
 compiler/testData/codegen/box/initializers/files/globalInitedAfterAccessingFile.kt

@@ -1185,6 +1185,11 @@ private fun completed(c: ClassSymbol, value: Type): ClassType {
                 if (p.definite) decline("type argument count")
                 if (found.put(p.param, b).let { it != null && it != b }) decline("type argument count")
             }
+            // A class of Java hands its type parameter on, with whatever that stands for.
+            p is FlexType -> {
+                val q = (p.lower as? ParamType)?.takeIf { it.param in c.params && !it.definite && !it.nullable } ?: decline("type argument count")
+                if (found.put(q.param, b).let { it != null && it != b }) decline("type argument count")
+            }
             b.variance != Variance.INV || b.type.nullable -> return
             p is ClassType -> (b.type as? ClassType)?.takeIf { it.symbol === p.symbol }?.let { t -> for (i in p.args.indices) match(p.args[i], t.args[i]) }
             else -> decline("type argument count")
@@ -1194,7 +1199,7 @@ private fun completed(c: ClassSymbol, value: Type): ClassType {
     return ClassType(c, c.params.map { found[it] ?: decline("type argument count") }, false)
 }
 
-private fun mentions(t: Type, c: ClassSymbol): Boolean = t is ParamType && t.param in c.params || t is ClassType && t.args.any { mentions(it.type, c) }
+private fun mentions(t: Type, c: ClassSymbol): Boolean = t is ParamType && t.param in c.params || t is ClassType && t.args.any { mentions(it.type, c) } || t is FlexType && mentions(t.lower, c)
 
 private fun known(t: ClassType): Boolean = t.args.all { a -> a.variance == Variance.STAR || a.type.let { it is ClassType && known(it) || it is ParamType && it.param.reified } }
 

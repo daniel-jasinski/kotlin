@@ -423,18 +423,9 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             }
             is DeclareClass -> { out.localClass(e.symbol, this); coerce(NONE, to) }
             is DeclareFunction -> { cls.localFunction(e.fn, this); coerce(NONE, to) }
-            is Not, is Logic, is Equals, is Compare, is Is -> {
-                val no = Mark()
-                val end = Mark()
-                branch(e, no, false)
-                int(1)
-                mv.visitJumpInsn(Opcodes.GOTO, end)
-                mv.visitLabel(no)
-                int(0)
-                mv.visitLabel(end)
-                coerce("Z", to)
-            }
+            is Not, is Logic, is Equals, is Compare, is Is -> condition(e, to)
             else -> {
+                if (e is Call && e.written && rangeCheck(e) != null) return condition(e, to)
                 val from = if (e is Call && e.fn.isPolymorphic) polymorphic(e, if (to == NONE) NONE else OBJECT) else value(e)
                 if (from == null) return
                 val t = settled(e.type)
@@ -443,6 +434,18 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 coerce(from, to)
             }
         }
+    }
+
+    private fun condition(e: Expr, to: String) {
+        val no = Mark()
+        val end = Mark()
+        branch(e, no, false)
+        int(1)
+        mv.visitJumpInsn(Opcodes.GOTO, end)
+        mv.visitLabel(no)
+        int(0)
+        mv.visitLabel(end)
+        coerce("Z", to)
     }
 
     private fun joined(e: Expr, to: String) {
@@ -1917,6 +1920,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     fun branch(expr: Expr, to: Label, on: Boolean) {
         val e = expr.real
         line(e)
+        if (e is Call && e.written) rangeCheck(e)?.let { return within(it, to, on) }
         when {
             e is Const && e.value is Boolean -> if (e.value == on) mv.visitJumpInsn(Opcodes.GOTO, to)
             e is Not -> branch(e.value, to, !on)
@@ -2023,6 +2027,115 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         mv.visitJumpInsn(if (on) Opcodes.IFNE else Opcodes.IFEQ, to)
     }
 
+    /** `item in low..high`, where [open] leaves out `high` itself and [down] says that `high` is written first. */
+    private class RangeCheck(val item: Expr, val low: Expr, val high: Expr, val open: Boolean = false, val down: Boolean = false)
+
+    /** What the call compares if it asks a range that is written right there. K2 makes no object for such a range. */
+    private fun rangeCheck(e: Call): RangeCheck? {
+        val f = e.fn
+        if (f.name != "contains" || (f.owner == null && f.pack != "kotlin/ranges") || f.origin == Origin.SOURCE) return null
+        val item = e.args.singleOrNull()?.real ?: return null
+        if (admitsNull(settled(item.type)) && settled(item.type).let { it !is ParamType || it.nullable }) return null
+        val range = (e.dispatch ?: e.receiver)?.real
+        if (range is GetProp && range.prop.name == "indices" && range.prop.owner == null && range.prop.origin != Origin.SOURCE && (range.prop.pack == "kotlin/collections" || range.prop.pack == "kotlin/text")) {
+            val of = range.receiver ?: return null
+            val c = settled(range.prop.receiver ?: return null).classType?.symbol ?: return null
+            val size = c.allProperties(if (range.prop.pack == "kotlin/text") "length" else "size").singleOrNull { it.symbol.receiver == null } ?: return null
+            return RangeCheck(item, Const(0, Builtins.int), GetProp(size.symbol, of, null, Builtins.int).also { it.declared = Builtins.int; it.owner = size.owner; it.line = range.line }, open = true)
+        }
+        if (range !is Call || range.fn.origin == Origin.SOURCE) return null
+        val a = range.dispatch ?: range.receiver ?: return null
+        val b = range.args.singleOrNull() ?: return null
+        val known = if (range.fn.owner != null) range.fn.owner!!.id.let { it in primitives || it in unsignedIntegers } else range.fn.pack == "kotlin/ranges"
+        return if (!known) null else when (range.fn.name) {
+            "rangeTo" -> RangeCheck(item, a, b)
+            "rangeUntil" -> if (range.fn.owner == null) null else RangeCheck(item, a, b, open = true)
+            "until" -> RangeCheck(item, a, b, open = true)
+            "downTo" -> RangeCheck(item, b, a, down = true)
+            else -> null
+        }
+    }
+
+    private fun kindOf(e: Expr): String? = settled(e.type).let { if (it is LitType) it.default() else it }.let { it.classType ?: valueType(it) }?.symbol?.id
+
+    /** Whether K2 takes the expression for one that it can evaluate later, more than once or not at all. */
+    private fun plain(e: Expr): Boolean = when (e) {
+        is GetLocal -> e.local.delegate == null && e.type == e.local.type
+        is ThisRef, is ObjectRef -> true
+        else -> Constants.value(e) != null && !late(e, true)
+    }
+
+    /** Whether K2 has not computed the constant [e] by the time it looks at ranges. */
+    private fun late(e: Expr, whole: Boolean): Boolean {
+        val x = e.real
+        if (x is GetProp && (x.prop.origin == Origin.JAVA && !whole || x.prop.name == "length" || x.prop.name == "code")) return true
+        if (x is Call && (x.fn.name == "lowercase" || x.fn.name == "uppercase")) return true
+        if (x is Concat && x.parts.any { p -> p.real.let { it is Const && it.value == null } }) return true
+        x.children { if (late(it, false)) return true }
+        return false
+    }
+
+    /** Whether K2 converts the number [e] before it compares it with others of the type [d]. */
+    private fun converted(e: Expr, d: String): Boolean = (kindOf(e) in unsignedIntegers || isPrimitive(desc(e.type))) && jvmKind(e) != d && (kindOf(e) in unsignedIntegers || Constants.value(e) == null) || settled(e.type) is FlexType && d.length == 1
+
+    /** The primitive that holds the number, where the smaller unsigned ones have a letter of their own. */
+    private fun jvmKind(e: Expr): String = when (kindOf(e)) { "kotlin/UInt" -> "I"; "kotlin/ULong" -> "J"; "kotlin/UByte", "kotlin/UShort" -> "U"; else -> desc(e.type) }
+
+    /** Pushes an unsigned number as an Int or a Long that has the same value. */
+    private fun unsigned(e: Expr, to: String) {
+        gen(e, desc(e.type))
+        when (kindOf(e)) { "kotlin/UByte" -> { int(0xFF); op(Opcodes.IAND) }; "kotlin/UShort" -> { int(0xFFFF); op(Opcodes.IAND) } }
+        if (to == "J" && kindOf(e) != "kotlin/ULong") { op(Opcodes.I2L); push(0xFFFFFFFFL, "J"); op(Opcodes.LAND) }
+    }
+
+    /**
+     * Compares in the order of K2, which can be seen where an operand does
+     * more than give a value. It does not evaluate the upper bound at all when
+     * the lower one has decided and neither that nor the item does anything.
+     */
+    private fun within(c: RangeCheck, to: Label, on: Boolean) = scoped {
+        fun kept(e: Expr): Expr = if (plain(e.real)) e.real else Local("\$tmp", e.type.let { if (it is LitType) it.default() else it }, false).let { l -> gen(SetLocal(l, e, declares = true), NONE); GetLocal(l, l.type) }
+        var low = c.low.real
+        var high = c.high.real
+        var item = c.item
+        var highFirst = false
+        val all = listOf(low, high, item).map(::jvmKind)
+        val d = if (kindOf(item) in unsignedIntegers) if ("J" in all) "J" else "I" else if (all.all(::isPrimitive)) if (all.all { it == all[0] && it != "B" && it != "S" }) all[0] else all.reduce(::wider) else ""
+        if (!plain(item) || converted(item, d)) {
+            if (c.down) { high = kept(high); low = kept(low) } else { low = kept(low); high = kept(high) }
+            item = kept(item)
+        } else if (!plain(low) && !plain(high)) if (c.down) high = kept(high) else { low = kept(low); highFirst = true }
+        val skip = Mark()
+        fun side(upper: Boolean, target: Label, on: Boolean) = if (upper) bounded(item, if (c.open) LT else LTEQ, high, target, on) else bounded(item, GTEQ, low, target, on)
+        side(highFirst, if (on) skip else to, false)
+        side(!highFirst, to, on)
+        mv.visitLabel(skip)
+    }
+
+    /** Compares the [item] of a range with one of its bounds. */
+    private fun bounded(item: Expr, op: Int, bound: Expr, to: Label, on: Boolean) {
+        val x = desc(item.type)
+        val y = desc(bound.type)
+        val number = kindOf(item)
+        if (isBare(x) && isBare(y) && number !in unsignedIntegers) {
+            val d = wider(x, y)
+            // The lower bound comes before the item.
+            if (op == GTEQ) { numeric(bound, y, d); hold(d) { numeric(item, x, d) } } else { numeric(item, x, d); hold(d) { numeric(bound, y, d) } }
+            return compared(d, if (op == GTEQ) LTEQ else op, to, on)
+        }
+        if (number in unsignedIntegers) {
+            val w = if (number == "kotlin/ULong" || kindOf(bound) == "kotlin/ULong") "J" else "I"
+            unsigned(item, w)
+            hold(w) { unsigned(bound, w) }
+            static(if (w == "J") "java/lang/Long" else "java/lang/Integer", "compareUnsigned", "($w$w)I")
+        } else {
+            gen(item, COMPARABLE)
+            hold(COMPARABLE) { gen(bound, OBJECT) }
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/lang/Comparable", "compareTo", "($OBJECT)I", true)
+        }
+        compared("", op, to, on)
+    }
+
     private fun comparison(e: Compare, to: Label, on: Boolean) {
         var a = e.left.real
         var b = e.right.real
@@ -2042,7 +2155,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         back(e.line)
         a = b
         b = a
-        val op = e.op
+        compared(d, e.op, to, on)
+    }
+
+    /** Jumps by the comparison of two values of the type [d], or of the result of a `compareTo` with zero where that is empty. */
+    private fun compared(d: String, op: Int, to: Label, on: Boolean) {
         val code = when (op) {
             LT -> if (on) Opcodes.IFLT else Opcodes.IFGE
             LTEQ -> if (on) Opcodes.IFLE else Opcodes.IFGT
@@ -2050,6 +2167,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             else -> if (on) Opcodes.IFGE else Opcodes.IFLT
         }
         when (d) {
+            "" -> Unit
             "J" -> op(Opcodes.LCMP)
             // Any comparison with NaN is false.
             "F" -> op(if (op == LT || op == LTEQ) Opcodes.FCMPG else Opcodes.FCMPL)

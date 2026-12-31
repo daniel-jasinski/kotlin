@@ -631,6 +631,9 @@ class Checks(private val module: Module) {
         else -> t
     }
 
+    /** Whether [t] is one end of the Java type [java]. */
+    private fun within(t: Type, java: Type): Boolean = java is FlexType && (java.lower == t || java.upper == t)
+
     private fun result(s: CallableSymbol, ss: Subst, o: CallableSymbol, os: Subst) {
         val generic = if (o.typeParams.isEmpty()) os else Subst.of(o.typeParams, s.typeParams.map { it.type }).then(os)
         val a = ss(if (s is FunctionSymbol) s.result else (s as PropertySymbol).type)
@@ -641,7 +644,7 @@ class Checks(private val module: Module) {
         for (i in s.typeParams.indices) {
             val x = s.typeParams[i].bounds.map { ss(it) }
             val y = o.typeParams[i].bounds.map { generic(it) }
-            if (x.size != y.size || x.any { b -> y.none { it == b || it is FlexType && (it.lower == b || it.upper == b) } }) decline("override type parameter bounds")
+            if (x.size != y.size || x.any { b -> y.none { it == b || within(b, it) || within(it, b) } }) decline("override type parameter bounds")
         }
     }
 
@@ -708,6 +711,7 @@ class Checks(private val module: Module) {
             // Kotlin gives the searches of a map the types of its keys and values, whatever the class in Java says.
             if (s is FunctionSymbol && o.origin == Origin.JAVA && s.name in mapSearches) c.ancestry.entries.firstOrNull { it.key.id == "kotlin/collections/Map" }?.let { (_, t) ->
                 if (s.params.isNotEmpty() && s.params[0].type != plain(t.args[if (s.name == "containsValue") 1 else 0].type)) decline("overrides nothing")
+                if (s.name == "getOrDefault" && s.params.size == 2 && s.params[1].type != plain(t.args[1].type)) decline("overrides nothing")
             }
             // A method of Java leaves open whether its result holds null, where the interface that it implements can be clear.
             if (o.origin == Origin.JAVA) for ((a, t) in c.ancestry) if (a.origin == Origin.BUILTIN) {
@@ -933,7 +937,7 @@ class Checks(private val module: Module) {
     fun traits(t: Traits, s: CallableSymbol, c: SourceClass?, visibility: Visibility = s.visibility) {
         if (t.static) shared(s, c, visibility)
         // The copies in other classes would be hidden as well.
-        if (t.synthetic && c != null && c.isInterface) decline("synthetic member of an interface")
+        if (t.synthetic && c != null && c.isInterface && s.modality != Modality.ABSTRACT) decline("synthetic member of an interface")
         if (t.synchronized && (s.isInline || s is FunctionSymbol && s.isSuspend || s.modality == Modality.ABSTRACT || c != null && (c.isInterface || c.value))) decline("synchronized method")
         if (c?.kind == ClassKind.ANNOTATION) decline("JVM annotation in an annotation class")
         if (!t.overloads) return
@@ -971,7 +975,7 @@ class Checks(private val module: Module) {
             p.receiver?.let { exposure(it, level, "receiver", c) }
             for (q in p.typeParams) for (b in q.bounds) exposure(b, level, "bound", c)
         }
-        if (p.node >= 0 && (!p.isVar || p.delegated) && "Volatile" in module.annotations(ast, p.node)) decline("volatile property")
+        if (p.node >= 0 && (!p.isVar || p.delegated) && ast.children(ast.child(p.node, MODIFIER_LIST), ANNOTATION_ENTRY).any { annotationName(ast, it) == "Volatile" }) decline("volatile property")
         if (p.jvmField && (c == null && p.file?.multifile != null || p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true && (c.anonymous || c.companionObject && c.outer!!.isInterface && !c.movesFields) || valueType(p.type) != null)) decline("JvmField")
         if (p.param != null) return
         val m = modifiers(ast, p.node, propertyModifiers)

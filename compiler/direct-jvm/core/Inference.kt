@@ -26,6 +26,13 @@ class InferVar(val param: TypeParam, private val callee: CallableSymbol? = null)
     val implied = ArrayList<Type>(0)
     val used = ArrayList<Type>(0)
 
+    /** Those of the [uppers] that follow from the bound of any other variable, and those of them that a use asks for too. */
+    val derived = ArrayList<Type>(0)
+    val direct = ArrayList<Type>(0)
+
+    /** Types above the variable that a use asks for and no bound. */
+    val wanted: List<Type> get() = uppers.drop(bounds).let { all -> if (derived.isEmpty()) all else all.filter { it !in derived || it in direct } }
+
     /** Types above the variable that say something about it. */
     val asked: List<Type> get() = uppers.drop(bounds).let { all -> if (implied.isEmpty()) all else all.filter { it !in implied || it in used } }
 
@@ -127,11 +134,16 @@ class Infer {
     /** Whether the constraints that are added follow from a bound such as `Object` in Java, which K2 leaves out. */
     private var bounding = false
 
+    /** The same for every bound. */
+    private var bound = false
+
     /** Whether [t] is below what is at [i] above the variable. */
     private fun below(t: Type, v: InferVar, i: Int): Boolean {
         val before = bounding
         bounding = before || v.uppers[i].let { it == Builtins.anyOrNull && (i < v.bounds || it in v.implied && it !in v.used) }
-        return sub(t, v.uppers[i]).also { bounding = before }
+        val outer = bound
+        bound = outer || i < v.bounds || v.uppers[i].let { it in v.derived && it !in v.direct }
+        return sub(t, v.uppers[i]).also { bounding = before; bound = outer }
     }
 
     private fun upper(v: InferVar, t: Type): Boolean {
@@ -140,9 +152,11 @@ class Infer {
         val at = v.uppers.lastIndexOf(t)
         if (at >= 0 && at >= v.bounds) {
             if (!bounding && t in v.implied && t !in v.used) push(v.used, t)
+            if (!bound && t in v.derived && t !in v.direct) push(v.direct, t)
             return true
         }
         if (bounding && t !in v.implied) push(v.implied, t)
+        if (bound && t !in v.derived) push(v.derived, t)
         push(v.uppers, t)
         if (at >= 0) return true
         return v.lowers.indices.all { sub(v.lowers[it], t) } && v.equals.indices.all { sub(v.equals[it], t) }
@@ -366,7 +380,7 @@ class Infer {
             val open = v.lowers.map { zonk(it) }.filter { t -> (t is ClassType || t is FlexType) && t.mentionsVar() && undetermined(t, v) }
             // What a generic function reference is cannot follow from values beside it that take other inputs.
             if (open.any { t -> (t.classType?.symbol as? FunctionClass)?.reflective == true && lowers.none { it.classType?.symbol is FunctionClass && it.classType!!.args.size == t.classType!!.args.size } }) decline("not enough information to infer a type")
-            val joined = (if (open.isEmpty()) joinValues(lowers, v.values.map { zonk(it) }) else join(lowers + open).also { if (it.mentionsVar()) return null }).let { if (v.loose.isEmpty() && v.lowers.none { t -> zonk(t).let { it is VarType && it.nullable } }) it else it.with(true) }
+            val joined = (if (open.isEmpty()) joinValues(lowers, valuesOf(v, lowers)) else join(lowers + open).also { if (it.mentionsVar()) return null }).let { if (v.loose.isEmpty() && v.lowers.none { t -> zonk(t).let { it is VarType && it.nullable } }) it else it.with(true) }
             if (joined is LitType) {
                 uppers.firstOrNull { it is ClassType && (it.symbol.id in primitives || it.symbol.id in unsignedIntegers) && joined.fits(it) }?.let { return it.with(joined.nullable) }
                 return joined.default()
@@ -396,6 +410,13 @@ class Infer {
         return real.firstOrNull { u -> real.all { it === u || check { sub(u, it) } } } ?: if (real.count { it is ClassType && !it.symbol.isInterface } > 1) null else InterType(real)
     }
 
+    /** The types of the values for [v]. Those that come by way of another variable are only among the [lowers]. */
+    private fun valuesOf(v: InferVar, lowers: List<Type>): List<Type> {
+        val all = v.values.map { zonk(it) }
+        if (all.none { it.mentionsVar() }) return all
+        return all.filter { !it.mentionsVar() }.let { known -> known + lowers.filter { it !in known } }
+    }
+
     /** Whether all that is known of the variable is that it is below one of the [captured] types. */
     private fun InferVar.below(captured: List<CapturedType>): Boolean = equals.isEmpty() && lowers.all { zonk(it) is VarType } && uppers.any { zonk(it) in captured }
 
@@ -410,7 +431,73 @@ class Infer {
         else -> true
     }
 
+    /**
+     * The one of [among] to settle before [v]. K2 settles a variable that only
+     * literals say something about after one above it that more is known of,
+     * because the literal can still become a number of another type then.
+     */
+    fun beforeLiterals(v: InferVar, among: List<InferVar>): InferVar? {
+        // A type that has to be known at run time comes first.
+        if (v.param.reified || v.lowers.isEmpty() || speaks(v) || !onlyLiterals(told(v))) return null
+        val asked = v.wanted.map { zonk(it) }.filter { !it.mentionsVar() && it != Builtins.anyOrNull }
+        // This is what the variable is then, whatever comes first.
+        if (asked.any { (it is ClassType || it is FlexType) && (it.classType?.symbol?.id in integers || it.classType?.symbol?.id in unsignedIntegers) }) return null
+        fun asked(o: InferVar) = o.wanted.any { u -> zonk(u).let { !it.mentionsVar() && it != Builtins.anyOrNull } }
+        val above = linkedSetOf(v)
+        val todo = arrayListOf(v)
+        while (todo.isNotEmpty()) {
+            val at = todo.removeLast()
+            val direct = (at.uppers + at.equals).mapNotNull { (zonk(it) as? VarType)?.v }
+            // A variable that is above only with null does not stand among the types above.
+            for (o in direct + among.filter { o -> o !in above && o.lowers.any { t -> zonk(t).let { it is VarType && it.v === at } } }) if (above.add(o)) todo.add(o)
+        }
+        above.remove(v)
+        for (o in above) told(o).filterIsInstance<LitType>().let { all -> if (all.any { it.unsigned } && all.any { !it.unsigned }) decline("literals of different kinds") }
+        if (above.any { it.param.reified && onlyLiterals(told(it)) }) return null
+        val first = above.firstOrNull { it in among && (asked(it) || !onlyLiterals(told(it))) } ?: return null
+        val all = told(first)
+        if (onlyLiterals(all)) return null
+        // Beside anything else the literal is what it always is.
+        val other = all.any { t -> t is LitType && !onlyLiterals(listOf(t)) || (if (t is FlexType) t.lower else t).classType?.symbol.let { it !== Builtins.int.symbol && (it?.id in integers || it?.id in unsignedIntegers) } }
+        // Which of the two K2 settles first depends on where a type from outside comes from.
+        if (other && (asked(v) || asked(first))) decline("literal beside other numbers where a type is asked for")
+        for (t in all) if (first.lowers.none { zonk(it) == t } && first.equals.none { zonk(it) == t }) push(first.lowers, t)
+        return first
+    }
+
+    /** Collects the types below [o], also those by way of other variables. */
+    private fun told(o: InferVar, into: LinkedHashSet<Type>, seen: HashSet<InferVar>, nullable: Boolean) {
+        if (seen.add(o)) for (t in o.lowers + o.equals) zonk(t).let { z -> if (z is VarType) told(z.v, into, seen, nullable || z.nullable) else if (!z.mentionsVar()) into.add(if (nullable) z.with(true) else z) }
+    }
+
+    private fun told(o: InferVar): List<Type> = if (o.lowers.isEmpty() && o.equals.isEmpty()) emptyList() else LinkedHashSet<Type>().also { told(o, it, HashSet(), false) }.toList()
+
+    /** Whether a value or another use tells the variable, and not only what it must be within. */
+    fun valued(v: InferVar): Boolean = (v.lowers + v.equals).any { !zonk(it).mentionsVar() }
+
+    /** Whether nothing tells the variable but the bound of a type parameter that it has to be within. */
+    fun bounded(v: InferVar): Boolean = v.derived.isNotEmpty() && !valued(v) && v.wanted.none { !zonk(it).mentionsVar() }
+
+    /** Whether a type right below the variable is no literal, which is the case for most and quick to see. */
+    private fun speaks(v: InferVar): Boolean {
+        for (i in v.lowers.indices) v.lowers[i].let { if (it !is LitType && it !is VarType && (it.nullable || it.classType?.symbol !== Builtins.nothing.symbol) && !it.mentionsVar()) return true }
+        return false
+    }
+
+    /** Whether only literals say something about the variable. */
+    fun fromLiterals(v: InferVar): Boolean = !v.param.reified && v.equals.isEmpty() && v.lowers.isNotEmpty() && !speaks(v) && v.lowers.none { zonk(it).let { t -> t !is VarType && t.mentionsVar() } } && onlyLiterals(told(v))
+
+    /** Whether all of [types] but Nothing are numbers that can still get another type. A literal that only a Long can hold is one. */
+    fun onlyLiterals(types: List<Type>): Boolean {
+        val rest = types.filter { it.nullable || !it.isClass("kotlin/Nothing") }
+        return rest.isNotEmpty() && rest.all { it is LitType && (it.unsigned || it.value.toInt().toLong() == it.value) }
+    }
+
+    /** How many variables only literals decided. */
+    var literally = 0
+
     fun fix(v: InferVar, t: Type): Boolean {
+        if (fromLiterals(v)) literally++
         v.fixed = t
         fixes.add(v)
         return agrees(v, t)
@@ -445,8 +532,9 @@ class Infer {
     fun join(types: List<Type>): Type {
         val distinct = types.distinct()
         if (distinct.size == 1) return distinct[0]
-        // What two unknown arguments from Java have in common is what Java says about both.
-        if (distinct.any { it is CapturedType && !it.real && it.upper is FlexType }) return join(distinct.map { if (it is CapturedType && !it.real && it.upper is FlexType) (if (it.nullable) it.upper.with(true) else it.upper) else it })
+        types.firstOrNull { it is ClassType && it.guess }?.let { guess -> distinct.any { t -> (if (t is FlexType) t.lower else t).classType?.symbol.let { it !== guess.symbol && (it?.id in integers || it?.id in unsignedIntegers) } } }?.let { if (it) decline("literal beside other numbers") }
+        // Beside another argument, what a projection from Java stands for is not null.
+        if (distinct.any { it is CapturedType && it.upper is FlexType }) return join(distinct.map { if (it is CapturedType && it.upper is FlexType) it.upper.lower.with(it.nullable) else it })
         val flexible = distinct.any { it is FlexType && admitsNull(it.upper) }
         val promised = distinct.all { it is FlexType && !admitsNull(it.upper) }
         val nullable = distinct.any { it.nullable }
@@ -457,6 +545,7 @@ class Infer {
         val lits = rest.filterIsInstance<LitType>()
         if (lits.size == rest.size) {
             if (lits.all { it.unsigned }) return LitType(lits.maxOf { it.value.toULong() }.toLong(), nullable, false, true)
+            if (lits.any { it.unsigned } && lits.any { !it.unsigned }) decline("literals of different kinds")
             if (lits.none { it.unsigned }) return LitType(lits.maxByOrNull { kotlin.math.abs(it.value.toDouble()) }!!.value, nullable, lits.any { it.computed })
         }
         var plain = rest.filter { it !is LitType }.map { it.with(false) }.distinct()

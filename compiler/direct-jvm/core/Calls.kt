@@ -924,7 +924,9 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     private fun byLambdaResult(all: List<Applied>, args: List<CallArg>, types: List<Type>?): List<Applied> {
         val at = args.indices.singleOrNull { args[it].expr is Deferred } ?: decline("overload by lambda result")
         val e = args[at].expr as Deferred
-        if (ast.kind(e.node) != LAMBDA_EXPRESSION || builders.isNotEmpty()) decline("overload by lambda result")
+        if (ast.kind(e.node) != LAMBDA_EXPRESSION) decline("overload by lambda result")
+        // K2 mixes up what the lambda gives with what a builder around it has found out.
+        if (builders.isNotEmpty() && (args.map { it.expr } + all.flatMap { listOf(it.candidate.dispatch, it.candidate.receiver) }).any { it != null && it !is Deferred && infer.zonk(it.type).mentionsVar() }) decline("overload by lambda result")
         class Shape(val inputs: List<Type>, val ext: Boolean, val suspends: Boolean, val inlined: Boolean, val once: Int) {
             fun same(o: Shape) = inputs == o.inputs && ext == o.ext && suspends == o.suspends && inlined == o.inlined && once == o.once
         }
@@ -950,10 +952,12 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         afterArguments?.let { flow = it }
         val start = flow
         if (shape.once == 2) runsOnce(e.node)
+        val literally = infer.literally
         val lambda = lambda(e.node, shape.inputs, shape.ext, 0, null, shape.inlined && !all[0].candidate.fn.params[all[0].slots[at]].crossinline, shape.once > 0, shape.suspends)
-        e.early = Deferred.Early(lambda, start, flow)
+        e.early = Deferred.Early(lambda, start, flow, infer.literally != literally)
         flow = before
         val result = lambda.frame.result!!
+        if (builders.isNotEmpty() && infer.zonk(result).mentionsVar()) decline("overload by lambda result")
         val literal = lambda.frame.returned.any { infer.zonk(it) is LitType }
         var other = false
         var int = false
@@ -1073,14 +1077,26 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 break
             }
             val waiting = (firstLambda until postponed.size).flatMap { inputVars(postponed[it]) }.toSet()
-            val pool = if (waiting.isEmpty()) vars else vars.filter { it in waiting || dependsOn(it, waiting) }.ifEmpty { vars }
+            // What only the bound of a parameter says comes after what a value says, but before what has open types in it.
+            val sure = if (vars.none(infer::bounded)) vars else vars.filterNot { infer.bounded(it) || tangled(it) }.let { all ->
+                if (all.any(infer::valued)) all
+                else if (all.any { infer.solve(it) != null } && vars.any { v -> infer.bounded(v) && v.derived.any { it != Builtins.anyOrNull } }) decline("type of a bound beside that of a use")
+                else vars
+            }
+            val pool = if (waiting.isEmpty()) sure else sure.filter { it in waiting || dependsOn(it, waiting) }.ifEmpty { sure }
             fun known(v: InferVar) = infer.solve(v) != null
-            val next = pool.firstOrNull { proper(it) && known(it) } ?: pool.firstOrNull { known(it) } ?: vars.firstOrNull { proper(it) && known(it) } ?: vars.firstOrNull { postponed.size == firstLambda && related(it, vars) != null }
+            val next = pool.firstOrNull { proper(it) && known(it) } ?: pool.firstOrNull { !tangled(it) && known(it) } ?: pool.firstOrNull { known(it) } ?: vars.firstOrNull { proper(it) && known(it) } ?: vars.firstOrNull { postponed.size == firstLambda && related(it, vars) != null }
             if (next == null) {
                 // A reference says what its inputs are, if nothing else does.
                 val reference = (firstLambda until postponed.size).firstOrNull { ast.kind(postponed[it].expr.node) == CALLABLE_REFERENCE_EXPRESSION }
                 if (reference != null) {
                     analyze(postponed.removeAt(reference))
+                    continue
+                }
+                // The body around the call has said what this is but for an argument of the type, as in `run { }` within `buildList { }`.
+                val shown = if (postponed.size > firstLambda) pool.firstOrNull { shown(it) != null } else null
+                if (shown != null) {
+                    if (!infer.fix(shown, shown(shown)!!)) decline("type mismatch")
                     continue
                 }
                 if (postponed.size > firstLambda) {
@@ -1096,6 +1112,10 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 if (!vars.all { touches(it) }) decline("not enough information to infer a type")
                 keep(vars)
                 break
+            }
+            infer.beforeLiterals(next, vars)?.let { first ->
+                if (!infer.fix(first, infer.solve(first) ?: decline("not enough information to infer a type"))) decline("type mismatch")
+                continue
             }
             if (vague && next in waiting && next.lowers.isEmpty() && next.equals.isEmpty()) decline("builder in a branch without a type")
             val outer = related(next, vars)?.takeIf { postponed.size == firstLambda || infer.solve(next) != null }
@@ -1142,6 +1162,9 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         builders.addAll(vars)
     }
 
+    /** Whether the variable is one that the body of a lambda determines, or below such a one. */
+    private fun built(v: InferVar, seen: MutableSet<InferVar>): Boolean = v in builders || seen.add(v) && (v.uppers + v.equals).any { u -> infer.zonk(u).let { it is VarType && built(it.v, seen) } }
+
     /** The type a variable gets from one that belongs to a call further out. */
     private fun related(v: InferVar, own: List<InferVar>): Type? {
         if (builders.isEmpty()) return null
@@ -1150,7 +1173,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             val known = (t as VarType).v.lowers
             if (v.equals.isEmpty() && v.lowers.all { l -> infer.zonk(l) == t || known.any { it == l || infer.zonk(it) == infer.zonk(l) } }) return t
         }
-        if (infer.solve(v) != null) return null
+        if (infer.solve(v) != null) return if (infer.fromLiterals(v)) v.asked.map { infer.zonk(it) }.filter { it != Builtins.anyOrNull }.takeIf { all -> all.all { it is VarType && !it.nullable && !it.definite && built(it.v, hashSetOf(v)) } }?.firstOrNull().also { t -> if (t == null && (v.wanted.any { u -> infer.zonk(u).let { it is VarType && built(it.v, hashSetOf(v)) } } || builders.any { b -> b !== v && b.lowers.any { l -> infer.zonk(l).let { it is VarType && it.v === v } } })) decline("literal beside other numbers in a builder") } else null
         fun outer(t: Type) = own.none { mentions(t, it) } && builders.any { mentions(t, it) }
         v.equals.map { infer.zonk(it) }.firstOrNull { outer(it) }?.let { return it }
         return (v.lowers + v.uppers.drop(v.bounds)).map { infer.zonk(it) }.filter { it != Builtins.anyOrNull }.distinct().singleOrNull()?.takeIf { outer(it) }
@@ -1201,10 +1224,14 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     }
 
     /** What the body has said of a variable, where only the arguments of the type are still open. */
-    private fun shown(v: InferVar): Type? = (v.lowers + v.equals).map { infer.zonk(it) }.filter { it is ClassType }.distinct().singleOrNull()?.takeIf { t -> variables(t).all { it in builders } }
+    private fun shown(v: InferVar): Type? = (v.lowers + v.equals).map { infer.zonk(it) }.filter { it is ClassType }.distinct().singleOrNull()?.takeIf { t -> variables(t).let { all -> all.isNotEmpty() && all.all { it in builders } } }
 
     private fun dependsOn(v: InferVar, targets: Set<InferVar>): Boolean = targets.any { t -> (t.lowers + t.equals + t.uppers).any { mentions(infer.zonk(it), v) } }
     private fun proper(v: InferVar): Boolean = v.equals.any { !infer.zonk(it).mentionsVar() } || (v.lowers + v.equals).none { infer.zonk(it).mentionsVar() }
+
+    /** Whether a type around the variable has an open type as an argument, as in `List<T>`. K2 settles such a variable last, unless a lambda around the call determines the open type. */
+    private fun tangled(v: InferVar): Boolean = (v.lowers + v.equals + v.uppers).any { u -> infer.zonk(u).let { it !is VarType && it.mentionsVar() && variables(it).any { o -> o !in builders } } }
+
     protected fun mentions(t: Type, v: InferVar): Boolean = when (t) {
         is ClassType -> t.args.any { it.variance != Variance.STAR && mentions(it.type, v) }
         is VarType -> t.v === v
@@ -1266,16 +1293,31 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 continue
             }
             val outside = variables(result)
-            fun apart(v: InferVar) = v !in outside && proper(v) && outside.none { o -> (o.lowers + o.equals + o.uppers).any { mentions(infer.zonk(it), v) } || (v.lowers + v.equals + v.uppers).any { mentions(infer.zonk(it), o) } }
+            fun apart(v: InferVar) = v !in outside && v !in builders && outside.none { o -> (o.lowers + o.equals + o.uppers).any { mentions(infer.zonk(it), v) } || (v.lowers + v.equals + v.uppers).any { mentions(infer.zonk(it), o) } }
+            /** The variables that [vars] depend on, which come first. */
+            fun needed(vars: Set<InferVar>): Set<InferVar> {
+                val all = LinkedHashSet(vars)
+                val todo = ArrayDeque(vars)
+                while (todo.isNotEmpty()) { val v = todo.removeLast(); for (t in v.lowers + v.equals + v.uppers) for (o in variables(t)) if (all.add(o)) todo.add(o) }
+                return all
+            }
             val next = (firstLambda until postponed.size).firstOrNull { i ->
-                ast.kind(postponed[i].expr.node).let { it == LAMBDA_EXPRESSION && !yieldsLambda(postponed[i].expr.node) || it == CALLABLE_REFERENCE_EXPRESSION } && infer.zonk(postponed[i].wanted) !is VarType && inputVars(postponed[i]).all { apart(it) && infer.solve(it) != null }
+                ast.kind(postponed[i].expr.node).let { it == LAMBDA_EXPRESSION && !yieldsLambda(postponed[i].expr.node) || it == CALLABLE_REFERENCE_EXPRESSION } && infer.zonk(postponed[i].wanted) !is VarType && needed(inputVars(postponed[i])).all { apart(it) && (!proper(it) || infer.solve(it) != null) }
             } ?: return
-            for (v in inputVars(postponed[next])) if (!infer.fix(v, infer.solve(v)!!)) decline("type mismatch")
+            val rest = needed(inputVars(postponed[next])).toMutableList()
+            while (rest.isNotEmpty()) {
+                val v = rest.firstOrNull(::proper)?.let { infer.beforeLiterals(it, rest) ?: it } ?: return
+                if (!infer.fix(v, infer.solve(v) ?: return)) decline("type mismatch")
+                rest.remove(v)
+            }
         }
     }
 
     /** Whether the result is another lambda, which has to know what the outer call wants of it. */
-    private fun yieldsLambda(n: Int): Boolean = ast.child(ast.child(n, FUNCTION_LITERAL), BLOCK).let { it >= 0 && ast.last(it).let { last -> last >= 0 && ast.kind(last) == LAMBDA_EXPRESSION } }
+    protected fun yieldsLambda(n: Int): Boolean = givesLambda(ast.child(ast.child(n, FUNCTION_LITERAL), BLOCK))
+
+    /** Whether a branch of the expression is a lambda, whose inputs the parameter for the whole expression tells. */
+    protected abstract fun givesLambda(n: Int): Boolean
 
     /** The lambda that does what the reference [e] does, for an inline function that puts the call in its own code. */
     private fun opened(e: Expr, wanted: Type): Expr {
@@ -1398,7 +1440,13 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     private fun resolved(early: Deferred.Early, target: ClassType): LambdaExpr {
         val lambda = early.lambda
         val result = output(target.args.last())
-        if (!infer.sub(lambda.frame.result!!, result)) decline("type mismatch")
+        // What only literals say can still become a number of another type.
+        val given = lambda.frame.returned.map { infer.zonk(it) }.let { all -> if (infer.onlyLiterals(all)) infer.joinValues(all) else lambda.frame.result!! }
+        if (!infer.sub(given, result)) decline("type mismatch")
+        // K2 leaves such a number in a call within the lambda open as well.
+        if (early.decided && given == Builtins.int && result is VarType) later {
+            for (u in result.v.uppers.drop(result.v.bounds)) if (u is VarType && infer.zonk(u).with(false) != given) decline("literal in a lambda that chooses the function")
+        }
         lambda.frame.result = result
         val t = lambda.type as ClassType
         lambda.type = ClassType(t.symbol, t.args.dropLast(1) + Arg(Variance.INV, result), false, t.ext, contexts = t.contexts)

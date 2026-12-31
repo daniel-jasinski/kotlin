@@ -550,6 +550,9 @@ class Local(val name: String, var type: Type, val isVar: Boolean) {
     /** The variable whose delegate this is. */
     var delegates: PropertySymbol? = null
 
+    /** What the compiler keeps in this variable of its own. */
+    var kept: Expr? = null
+
     /** Used by a method other than the one that declares it. */
     var crossed = false
 

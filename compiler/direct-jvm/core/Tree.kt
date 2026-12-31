@@ -56,6 +56,9 @@ class Call(
     var receiverType: Type? = null
     var owner: ClassType? = null
 
+    /** Whether the call of `contains` is written as `in`. */
+    var written = false
+
     /** The function that this call starts again instead of calling it. See [TailCalls]. */
     var tail: Frame? = null
 }
@@ -252,12 +255,18 @@ class FieldScope(val prop: PropertySymbol, parent: Scope) : Scope(parent) {
 }
 
 /** The instance of an object or companion. */
-class ObjectRef(val symbol: ClassSymbol) : Expr() { override var type: Type = symbol.plain(false) }
+class ObjectRef(val symbol: ClassSymbol) : Expr() {
+    override var type: Type = symbol.plain(false)
+    /** Whether a class of its name is nearer. */
+    var behind = false
+}
 
 /** A class or package name before a dot, maybe by an [alias]. It never reaches the emitter. */
 class Qualifier(val symbol: ClassSymbol?, val pack: String?, val alias: AliasSymbol? = null) : Expr() {
     override var type: Type = Builtins.unit
     val aliased get() = alias != null
+    /** The class or alias from further out that is a value under this name, where [symbol] is none. */
+    var behind: Any? = null
 }
 
 /** An argument whose meaning depends on its parameter: a lambda or an overloaded reference. */
@@ -268,7 +277,7 @@ class Deferred(val node: Int, override var type: Type) : Expr() {
     var definite = false
 
     /** A lambda whose result chose the function, with the flow [before] and [after] it. */
-    class Early(val lambda: LambdaExpr, val before: Flow, val after: Flow)
+    class Early(val lambda: LambdaExpr, val before: Flow, val after: Flow, val decided: Boolean)
     var early: Early? = null
 }
 
@@ -329,6 +338,9 @@ class Reach(val width: Int, val effective: Effective) {
 /** What limits the use of a declaration, itself or through the classes around it: a class (0) or a file (1), else the module and the [holders] of protected ones. */
 class Effective(val level: Int, private val internal: Boolean, private val holders: Set<ClassSymbol>) {
     fun within(o: Effective): Effective = if (level < 2 || o.level < 2) (if (level < o.level) this else o) else Effective(2, internal || o.internal, holders + o.holders)
+
+    /** Whether it is for more than a file but not for all. */
+    val partial: Boolean get() = internal || holders.isNotEmpty()
 
     /** Whether everything that can use [o] can use this. */
     fun covers(o: Effective): Boolean = o.level < level || o.level == level && (level < 2 || (!internal || o.internal) && holders.all { h -> o.holders.any { it === h || it.ancestry.containsKey(h) } })

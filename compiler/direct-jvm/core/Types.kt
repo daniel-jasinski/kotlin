@@ -47,8 +47,16 @@ internal const val CONTEXTUAL = "kotlin/ContextFunctionTypeParams"
  * Neither takes part in equality, as in K2.
  */
 class ClassType(val symbol: ClassSymbol, val args: List<Arg>, override val nullable: Boolean, val ext: Boolean = false, val written: Written? = null, val contexts: Int = 0) : Type() {
+    /** Whether the type is Int or UInt only because nothing but literals told it. K2 can still choose another number type for it. */
+    var guess = false
+        private set
+
+    /** The same type as a [guess]. */
+    fun guessed(): ClassType = if (guess) this else ClassType(symbol, args, nullable).also { it.guess = true }
+
     override fun with(nullable: Boolean): Type = when {
         nullable == this.nullable -> this
+        guess -> ClassType(symbol, args, nullable).guessed()
         args.isEmpty() && written == null -> symbol.plain(nullable)
         else -> ClassType(symbol, args, nullable, ext, written?.let { Written(it.alias, it.args, nullable, it.notes) }, contexts)
     }
