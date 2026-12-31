@@ -1859,6 +1859,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
 
     /** An empty method that carries the annotations of a declaration without code. */
     private fun annotations(visibility: Visibility, name: String, desc: String, notes: List<Note>) {
+        if (notes.isNotEmpty() && notes.all { it.absent }) return
         val access = if (visibility == Visibility.PRIVATE) Opcodes.ACC_PRIVATE else if (visibility == Visibility.PROTECTED) Opcodes.ACC_PROTECTED else PUBLIC
         method(access or STATIC or SYNTHETIC, name, desc, null, header = Header(null, null, emptyList(), notes, deprecated = true)) { g -> g.ret(NONE) }
     }

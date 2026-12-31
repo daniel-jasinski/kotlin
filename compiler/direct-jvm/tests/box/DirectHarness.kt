@@ -11,6 +11,7 @@ import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.config.JVMConfigurationKeys
 import org.jetbrains.kotlin.config.JvmDefaultMode
 import org.jetbrains.kotlin.config.languageVersionSettings
+import org.jetbrains.kotlin.platform.jvm.isJvm
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.ASSERTIONS_MODE
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.JDK_KIND
 import org.jetbrains.kotlin.test.directives.JvmEnvironmentConfigurationDirectives.LAMBDAS
@@ -28,6 +29,7 @@ import org.jetbrains.kotlin.test.services.isKtFile
 import org.jetbrains.kotlin.test.services.isKtsFile
 import org.jetbrains.kotlin.test.services.javaFiles
 import org.jetbrains.kotlin.test.services.sourceFileProvider
+import org.jetbrains.kotlin.test.services.targetPlatform
 import org.opentest4j.MultipleFailuresError
 
 /** The direct compiler, or this harness, refused the module. [stage] groups refusals in the report. */
@@ -63,6 +65,8 @@ internal object DirectCompiler {
     }
 }
 
+private const val MULTIPLATFORM = "+MultiPlatformProjects"
+
 /** What the direct compiler is given for one test module: the same sources, Java ones included, and classpath K2 would get. */
 internal class DirectInput(
     val module: TestModule,
@@ -70,6 +74,8 @@ internal class DirectInput(
     val sources: List<File>,
     val classpath: List<File>,
     val configuration: CompilerConfiguration,
+    /** The source sets of a multiplatform module with their files, each after those it refines. */
+    val fragments: List<Pair<TestModule, List<File>>> = emptyList(),
     /** Whose internal declarations the module sees. */
     val friends: List<File> = configuration.getList(JVMConfigurationKeys.FRIEND_PATHS).map { File(it) },
 ) {
@@ -78,7 +84,14 @@ internal class DirectInput(
         val directives = module.directives
         for (marker in configuration.languageVersionSettings.getFlag(AnalysisFlags.optIn)) add("-opt-in=$marker")
         if (friends.isNotEmpty()) add("-Xfriend-paths=${friends.joinToString(",")}")
-        for (flags in directives[LanguageSettingsDirectives.LANGUAGE]) for (flag in flags.split(' ', ',')) if (flag.isNotEmpty()) add("-XXLanguage:$flag")
+        for (flags in directives[LanguageSettingsDirectives.LANGUAGE]) for (flag in flags.split(' ', ',')) if (flag.isNotEmpty() && !(flag == MULTIPLATFORM && fragments.isNotEmpty())) add("-XXLanguage:$flag")
+        if (fragments.isNotEmpty()) {
+            add("-Xmulti-platform")
+            add("-Xfragments=${fragments.joinToString(",") { it.first.name }}")
+            for ((fragment, files) in fragments) for (file in files) add("-Xfragment-sources=${fragment.name}:${file.absolutePath}")
+            val refines = fragments.flatMap { (fragment, _) -> fragment.dependsOnDependencies.map { "${fragment.name}:${it.dependencyModule.name}" } }
+            add("-Xfragment-refines=${refines.joinToString(",")}")
+        }
         for (mode in directives[ASSERTIONS_MODE]) add("-Xassertions=${mode.description}")
         for (scheme in directives[LAMBDAS]) add("-Xlambdas=${scheme.description}")
         for (scheme in directives[SAM_CONVERSIONS]) add("-Xsam-conversions=${scheme.description}")
@@ -110,7 +123,6 @@ internal fun wantsOtherShape(module: TestModule): Boolean =
 internal fun directInput(testServices: TestServices, module: TestModule): DirectInput {
     val directives = module.directives
     if (module.files.any { it.isKtsFile }) throw DirectDeclined("setup", "script")
-    if (module.dependsOnDependencies.isNotEmpty()) throw DirectDeclined("setup", "multiplatform module")
     if (directives[JDK_KIND].isNotEmpty()) throw DirectDeclined("setup", "specific JDK")
     val versions = directives[LanguageSettingsDirectives.API_VERSION].any { it != ApiVersion.LATEST } || directives[LanguageSettingsDirectives.LANGUAGE_VERSION].isNotEmpty()
     if (versions) throw DirectDeclined("setup", "language or API version")
@@ -120,12 +132,18 @@ internal fun directInput(testServices: TestServices, module: TestModule): Direct
     } catch (e: Exception) {
         throw DirectDeclined("harness", "${e.javaClass.simpleName}: ${e.message.orEmpty().lineSequence().firstOrNull().orEmpty()}")
     }
-    val kotlin = module.files.filter { it.isKtFile }
+    val fragments = LinkedHashSet<TestModule>()
+    fun add(fragment: TestModule) { fragment.dependsOnDependencies.forEach { add(it.dependencyModule) }; fragments.add(fragment) }
+    add(module)
+    if (fragments.size > 1 && !module.targetPlatform(testServices).isJvm()) throw DirectDeclined("setup", "other platform")
+    val kotlin = fragments.flatMap { it.files }.filter { it.isKtFile }
     if (kotlin.isEmpty()) throw DirectDeclined("setup", "no Kotlin sources")
-    val sources = (kotlin + module.javaFiles).map { testServices.sourceFileProvider.getOrCreateRealFileForSourceFile(it) }
+    fun files(list: List<TestFile>) = list.map { testServices.sourceFileProvider.getOrCreateRealFileForSourceFile(it) }
+    val sources = files(kotlin + fragments.flatMap { it.javaFiles })
     // With a modular JDK the framework registers the standard library as a module root, not a classpath root.
     val classpath = (configuration.jvmModularRoots + configuration.jvmClasspathRoots).distinct().filter { it.exists() }
-    return DirectInput(module, kotlin, sources, classpath, configuration)
+    val sets = if (fragments.size == 1) emptyList() else fragments.map { f -> f to files(f.files.filter { it.isKtFile }) }
+    return DirectInput(module, kotlin, sources, classpath, configuration, sets)
 }
 
 /**

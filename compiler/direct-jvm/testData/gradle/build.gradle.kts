@@ -4,7 +4,8 @@ plugins {
 }
 
 subprojects {
-    apply(plugin = "org.jetbrains.kotlin.jvm")
+    // The one plugin brings the other along.
+    apply(plugin = "org.jetbrains.kotlin." + if (name == "shared") "multiplatform" else "jvm")
     apply(plugin = "org.jetbrains.kotlin.direct-jvm")
-    extensions.configure<org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension> { jvmToolchain(17) }
+    extensions.configure<org.jetbrains.kotlin.gradle.dsl.KotlinBaseExtension> { jvmToolchain(17) }
 }

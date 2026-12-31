@@ -7,4 +7,4 @@ pluginManagement {
 }
 dependencyResolutionManagement { repositories { mavenCentral() } }
 rootProject.name = "sample"
-include("lib", "app", "refused")
+include("lib", "app", "refused", "shared")

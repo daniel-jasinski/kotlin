@@ -9,9 +9,9 @@ class Checks(private val module: Module) {
 
     // ---- modifiers ----
 
-    private val functionModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_OPERATOR, KW_INFIX, KW_INLINE, KW_TAILREC, KW_EXTERNAL, KW_SUSPEND)
-    private val propertyModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_CONST, KW_LATEINIT, KW_INLINE)
-    private val classModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_SEALED, KW_DATA, KW_INNER, KW_ENUM, KW_FUN, KW_COMPANION, KW_VALUE, KW_INLINE, KW_ANNOTATION)
+    private val functionModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_OPERATOR, KW_INFIX, KW_INLINE, KW_TAILREC, KW_EXTERNAL, KW_SUSPEND, KW_EXPECT, KW_ACTUAL)
+    private val propertyModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_OVERRIDE, KW_CONST, KW_LATEINIT, KW_INLINE, KW_EXPECT, KW_ACTUAL)
+    private val classModifiers = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OPEN, KW_FINAL, KW_ABSTRACT, KW_SEALED, KW_DATA, KW_INNER, KW_ENUM, KW_FUN, KW_COMPANION, KW_VALUE, KW_INLINE, KW_ANNOTATION, KW_EXPECT, KW_ACTUAL)
     private val visibilities = setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC)
     private val inheritance = setOf(KW_FINAL, KW_OPEN, KW_ABSTRACT, KW_SEALED)
 
@@ -23,6 +23,7 @@ class Checks(private val module: Module) {
             if (kind !in allowed || !seen.add(kind)) decline("modifier")
         }
         if (seen.count { it in visibilities } > 1 || seen.count { it in inheritance } > 1) decline("incompatible modifiers")
+        if (KW_EXPECT in seen && KW_ACTUAL in seen) decline("expect and actual")
         return seen
     }
 
@@ -52,6 +53,7 @@ class Checks(private val module: Module) {
         if (module.options.progressive && KW_INLINE in m) decline("inline class")
         if (!c.isLocal && !c.anonymous && c.kind != ClassKind.ENUM_ENTRY) explicit(ast, c.node, c.visibility, c.published, c.outer as SourceClass?)
         for (f in c.constructors) if (!f.primary && !c.isLocal) explicit(ast, f.node, f.visibility, f.published, c)
+        if (c.isExpect) expected(c, m)
         cycle(c)
         expansive(c)
         finite(c)
@@ -81,7 +83,7 @@ class Checks(private val module: Module) {
         if ((c.isObject || c.anonymous || c.kind == ClassKind.ENUM_ENTRY) && (c.primaryNode >= 0 || ast.has(ast.child(c.node, CLASS_BODY), SECONDARY_CONSTRUCTOR) || ast.has(c.node, TYPE_PARAMETER_LIST))) decline("object constructor")
         if (c.kind == ClassKind.ENUM && ast.has(c.node, TYPE_PARAMETER_LIST)) decline("generic enum")
         for (p in c.primaryParams) {
-            val pm = modifiers(ast, p, setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OVERRIDE, KW_OPEN, KW_FINAL, KW_VARARG))
+            val pm = modifiers(ast, p, setOf(KW_PRIVATE, KW_PROTECTED, KW_INTERNAL, KW_PUBLIC, KW_OVERRIDE, KW_OPEN, KW_FINAL, KW_VARARG, KW_ACTUAL))
             if (!ast.has(p, KW_VAL) && !ast.has(p, KW_VAR) && pm.any { it != KW_VARARG }) decline("parameter modifier")
             if (c.data && KW_VARARG in pm) decline("data class vararg")
             if (KW_PRIVATE in pm && (KW_OPEN in pm || KW_OVERRIDE in pm)) decline("incompatible modifiers")
@@ -120,11 +122,28 @@ class Checks(private val module: Module) {
         for (e in c.entries) if (!names.add(e.name)) decline("redeclaration")
     }
 
+    /** The rules for a class that only says what there is. */
+    private fun expected(c: SourceClass, m: Set<Int>) {
+        val ast = c.file.ast
+        val body = ast.child(c.node, CLASS_BODY)
+        if (c.outer != null && KW_EXPECT in m || KW_PRIVATE in m) decline("modifier of an expect class")
+        if (c.superEntries.any { ast.kind(it) != SUPER_TYPE_ENTRY }) decline("supertype of an expect class with a value")
+        if (c.data || c.value && c.primaryNode < 0) decline("expect class of this kind")
+        if (c.kind == ClassKind.ENUM && (c.primaryNode >= 0 || ast.has(body, SECONDARY_CONSTRUCTOR))) decline("constructor of an expect enum class")
+        for (e in ast.children(body, ENUM_ENTRY)) if (ast.has(e, CLASS_BODY) || ast.has(e, INITIALIZER_LIST)) decline("entry of an expect enum class with a value")
+        if (ast.has(body, CLASS_INITIALIZER)) decline("initializer of an expect class")
+        if (c.kind != ClassKind.ANNOTATION && !c.value && c.primaryParams.any { ast.has(it, KW_VAL) || ast.has(it, KW_VAR) }) decline("property in the constructor of an expect class")
+        for (n in ast.children(body, SECONDARY_CONSTRUCTOR)) {
+            val target = ast.child(ast.child(n, CONSTRUCTOR_DELEGATION_CALL), CONSTRUCTOR_DELEGATION_REFERENCE)
+            if (ast.has(n, BLOCK) || target >= 0 && ast.first(target) >= 0) decline("constructor of an expect class with a body")
+        }
+    }
+
     private val annotationParameter = setOf(KW_OVERRIDE, KW_OPEN, KW_PRIVATE, KW_PROTECTED, KW_INTERNAL)
 
     private fun annotationClass(c: SourceClass, m: Set<Int>) {
         val ast = c.file.ast
-        if (m.any { it !in visibilities && it != KW_ANNOTATION } || c.isLocal || c.superEntries.isNotEmpty() || ast.has(c.node, TYPE_PARAMETER_LIST)) decline("form of an annotation class")
+        if (m.any { it !in visibilities && it != KW_ANNOTATION && it != KW_EXPECT && it != KW_ACTUAL } || c.isLocal || c.superEntries.isNotEmpty() || ast.has(c.node, TYPE_PARAMETER_LIST)) decline("form of an annotation class")
         ast.each(ast.child(c.node, CLASS_BODY)) { if (ast.kind(it) != CLASS && ast.kind(it) != OBJECT_DECLARATION) decline("member of an annotation class") }
         if (c.primaryNode >= 0 && ast.has(c.primaryNode, MODIFIER_LIST) && ast.children(ast.child(c.primaryNode, MODIFIER_LIST), ANNOTATION_ENTRY).isEmpty()) decline("constructor visibility")
         // A parameter hides what else has its name, also in the values of other parameters.
@@ -153,7 +172,7 @@ class Checks(private val module: Module) {
     private fun valueClass(c: SourceClass, m: Set<Int>) {
         val ast = c.file.ast
         // `inline class` is the old way to write a value class. It has no annotation.
-        if (("JvmInline" in module.annotations(ast, c.node)) != (c.value && !c.isInlineClass)) decline("value class without JvmInline")
+        if (("JvmInline" in module.annotations(ast, c.node)) != (c.value && !c.isInlineClass) && !(c.isExpect && c.value)) decline("value class without JvmInline")
         if (!c.value) return
         if (c.kind != ClassKind.CLASS || c.inner || c.isLocal || c.modality != Modality.FINAL || KW_DATA in m) decline("value class modifiers")
         if (c.superEntries.any { ast.kind(it) == SUPER_TYPE_CALL_ENTRY }) decline("supertype of a value class")
@@ -319,7 +338,7 @@ class Checks(private val module: Module) {
         for (t in c.supertypes) names(t.symbol, inherited)
         for (f in c.allDeclaredFunctions) functionOverrides(c, f)
         for (p in c.allDeclaredProperties) propertyOverrides(c, p)
-        val concrete = c.modality != Modality.ABSTRACT && c.modality != Modality.SEALED && !(c.kind == ClassKind.ENUM && c.entries.isNotEmpty() && c.entries.all { it.name in c.entryClasses })
+        val concrete = c.modality != Modality.ABSTRACT && c.modality != Modality.SEALED && !c.isExpect && !(c.kind == ClassKind.ENUM && c.entries.isNotEmpty() && c.entries.all { it.name in c.entryClasses })
         for (name in inherited) {
             val functions = c.allFunctions(name)
             for (m in functions) inheritedMember(c, m, functions, concrete)
@@ -722,7 +741,7 @@ class Checks(private val module: Module) {
         if (a.target.classType?.symbol?.kind == ClassKind.ANNOTATION) decline("alias of an annotation")
     }
 
-    private fun hidden(c: ClassSymbol, file: SourceFile): Boolean = c.visibility == Visibility.PRIVATE && (c as? SourceClass)?.file !== file || c.visibility == Visibility.PROTECTED || c.visibility == Visibility.INTERNAL && !module.isOwn(c) || c.visibility == Visibility.PACKAGE
+    private fun hidden(c: ClassSymbol, file: SourceFile): Boolean = c.visibility == Visibility.PRIVATE && (c as? SourceClass)?.file !== file || c.visibility == Visibility.PROTECTED || c.visibility == Visibility.INTERNAL && !module.isOwn(c) || c.visibility == Visibility.PACKAGE && c.pack != file.pack
 
     private fun import(file: SourceFile, i: Import) {
         val around = module.classifierByPath(if (i.star) i.path else i.path.substringBeforeLast('/', "")) as? ClassSymbol
@@ -745,11 +764,11 @@ class Checks(private val module: Module) {
         if (hidden && around != null) decline("invisible import")
         val callables = module.functions(home, name) + module.properties(home, name)
         if (i.alias != null && callables.any { it is FunctionSymbol && it.isOperator }) decline("operator imported under another name")
-        if (callables.isNotEmpty()) { if (callables.any { file.sees(it) }) known = true else hidden = true }
+        if (callables.isNotEmpty()) { if (callables.any { file.reaches(it) }) known = true else hidden = true }
         if (hidden && !known) decline("invisible import")
         (module.classifierByPath(home) as? ClassSymbol)?.let { c ->
             val members = if (c.isObject) c.allFunctions(name).map { it.symbol } + c.allProperties(name).map { it.symbol } else c.staticFunctions(name) + c.staticProperties(name)
-            if (members.isNotEmpty()) { if (members.any { module.offered(it) || it.visibility == Visibility.PRIVATE && it.file === file }) known = true else decline("invisible import") }
+            if (members.isNotEmpty()) { if (members.any { file.offered(it) || it.visibility == Visibility.PRIVATE && it.file === file }) known = true else decline("invisible import") }
         }
         if (!known) decline("unresolved import")
         val alias = i.alias ?: name
@@ -766,7 +785,8 @@ class Checks(private val module: Module) {
         if (c == null && m.any { it in inheritance || it == KW_OVERRIDE || it == KW_PROTECTED }) decline("top-level modifier")
         member(c, m, f, hasBody)
         if (f.isExternal && (hasBody || f.modality == Modality.ABSTRACT || c?.isInterface == true || c?.value == true || f.isInline || f.isSuspend || f.isTailrec || c?.companionObject == true && f.traits?.static == true && c.outer!!.isInterface)) decline("external")
-        if (!hasBody && f.modality != Modality.ABSTRACT && !f.isExternal) decline("function without a body")
+        if (f.isExpect && (hasBody || f.isExternal || f.isTailrec || f.visibility == Visibility.PRIVATE)) decline("expect function with a body")
+        if (!hasBody && f.modality != Modality.ABSTRACT && !f.isExternal && !f.isExpect) decline("function without a body")
         if (hasBody && KW_ABSTRACT in m) decline("abstract function with a body")
         f.traits?.let { traits(it, f, c) }
         if (f.explicitName) renamed(f, c)
@@ -939,6 +959,9 @@ class Checks(private val module: Module) {
         val shown = ast.child(p.getterNode, TYPE_REFERENCE)
         if (p.getterNode >= 0 && shown >= 0 && module.typeOf(p.file!!, shown, p.scope!!) != p.type) decline("getter of another type")
         val initialized = ast.has(p.node, EQ)
+        if (p.isExpect) {
+            if (initialized || p.customGetter || p.customSetter != null || p.delegated || p.explicitField || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE) decline("expect property with a value")
+        }
         member(c, m, p, p.customGetter)
         if (c?.isInterface == true && (initialized || p.delegated)) decline("interface property initializer")
         if (p.modality == Modality.ABSTRACT) {

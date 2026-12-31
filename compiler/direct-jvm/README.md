@@ -53,6 +53,9 @@ one that it does not follow:
   `-Xjsr305=strict` it declines a library whose annotations have a
   nickname or a default of JSR 305.
 * `-opt-in` and `-Xfriend-paths`.
+* `-Xmulti-platform` with `-Xfragments`, `-Xfragment-sources`,
+  `-Xfragment-refines` and `-Xexpect-actual-classes`, which tell the
+  source sets of a multiplatform module. "Multiplatform modules" has more.
 * `-XXLanguage` and the options that are other names for language
   features, only for what the language has anyway or only warns about.
 * Options that only change warnings. The compiler gives none, so the
@@ -120,6 +123,38 @@ rules:
 * Options are one immutable object for each compilation.
 * The emitter reads the typed tree and does not write to it.
 
+### Multiplatform modules
+
+A Gradle build gives the compiler the common source sets of a module
+together with those for the JVM. K2 resolves common code against the
+`expect` declarations and then replaces them. This compiler resolves the
+module once with each `expect` replaced by its `actual`, and writes the
+classes from that. `ExpectActual.kt` finds the pairs and declines those that
+do not match by the rules of K2.
+
+Common code must also be valid without the platform, and must mean the
+same there. So the files that each common source set sees are resolved a
+second time as a module of their own, without the source sets that refine
+it. `Agreement.kt` then compares both typed trees of every common file. A
+call with another target, another type or another smart cast declines the
+module. This is why valid programs can be refused, for example when common
+code calls a function that has a better overload for the JVM.
+
+A common source set sees the class path of the JVM, as it does with K2
+unless the build asks for separate compilation. The compiler declines the
+options of that. It also declines:
+
+* a default argument in an `actual`, in an `expect` annotation class, or
+  in an `expect` class or for an inherited member that an alias stands for
+* an `expect` class with nested classes whose `actual` is an alias. K2
+  accepts it and the program fails when it runs
+* `expect actual` on one declaration, and an `expect` data object
+
+Annotations such as `JsName`, which the standard library only has for other
+platforms, are fine in common code and leave no trace in the class files.
+
+### Differences from K2
+
 Class files have the declarations, metadata and generic signatures of K2,
 but not its exact bytes. The known differences are:
 
@@ -184,7 +219,8 @@ A build can use the classes where K2's would go, with these limits:
 ## Gradle plugin
 
 `gradle-plugin` has a plugin that lets `core` try each Kotlin/JVM
-compilation of a build first. K2 compiles what it refuses, as if the
+compilation of a build first, and the JVM compilations of a multiplatform
+project. K2 compiles what it refuses, as if the
 plugin were not there, and reports the errors. Run `bash gradle.sh` from
 this directory to build the plugin into the Maven repository
 `build/repository` and to test it on the sample in `testData/gradle`.
@@ -200,8 +236,10 @@ plugins {
 }
 ```
 
+A multiplatform project has `kotlin("multiplatform")` there instead.
+
 Then apply `org.jetbrains.kotlin.direct-jvm` to every project with the
-Kotlin/JVM plugin. A build ends with a line that counts the accepted
+Kotlin/JVM or the multiplatform plugin. A build ends with a line that counts the accepted
 compilations, and `--info` lists why K2 compiled the others. The property
 `-Pdirect.jvm=false` turns the plugin off.
 
@@ -223,7 +261,7 @@ K2 compiles without an attempt:
 
 * with another version of Kotlin than 2.5.0, whose rules the compiler
   follows, or when Gradle runs on Java older than 17
-* a multiplatform project, scripts and the stubs of kapt
+* scripts and the stubs of kapt
 * a module with a compiler plugin, even one that finds nothing to do there.
   KSP is none: it generates sources in a task before the compilation, and
   K2 finds no plugin in the file that KSP adds to the task
@@ -369,7 +407,7 @@ Each test ends in one of five states.
 
 * `PASS`: the compiler accepted every module and `box()` returned `OK`.
 * `DECLINED`: the compiler or the facade refused a module. The facade
-  refuses scripts, multiplatform modules, a specific JDK and the settings
+  refuses scripts, a specific JDK and the settings
   that no option of the compiler stands for. The rest of what a test asks
   for reaches the compiler as options, which declines those it does not know.
 * `SKIPPED`: the test is not for the JVM, upstream mutes it there, or it

@@ -31,6 +31,17 @@ class SourceClass(
     override val visibility: Visibility = if (home != null) Visibility.LOCAL else module.visibility(ast, node)
     override val inner: Boolean = has(KW_INNER)
     override val data: Boolean = has(KW_DATA)
+
+    /** Whether `expect` declares the class or one around it, so that another class stands behind it. */
+    val isExpect: Boolean = has(KW_EXPECT) || (outer as? SourceClass)?.isExpect == true
+    val isActual: Boolean = has(KW_ACTUAL)
+
+    /** The class behind an `expect` class, for one of a source set that sees both. The names of the first mean the second. */
+    val stand: ClassSymbol? by lazy(LazyThreadSafetyMode.NONE) {
+        if (!isExpect) null
+        else if (outer != null) (outer as SourceClass).stand?.let { it.nested(name) ?: decline("expect member without actual") }
+        else module.standing(id)
+    }
     override val value: Boolean = has(KW_VALUE) || has(KW_INLINE)
     val isInlineClass: Boolean = has(KW_INLINE)
     override val companionObject: Boolean = has(KW_COMPANION)
@@ -44,7 +55,7 @@ class SourceClass(
         ast.each(modifiers) {
             when (ast.kind(it)) {
                 KW_INLINE -> if (has(KW_VALUE)) decline("inline value class")
-                KW_EXPECT, KW_ACTUAL -> decline("expect or actual")
+                KW_EXPECT, KW_ACTUAL -> if (module.fragment == null || home != null || has(KW_EXPECT) && has(KW_ACTUAL)) decline("expect or actual")
                 KW_EXTERNAL -> decline("external")
                 ANNOTATION_ENTRY -> Unit
                 ANNOTATION -> decline("annotation list")
@@ -164,7 +175,8 @@ class SourceClass(
             if (!s.isInterface && s.modality == Modality.FINAL) decline("final supertype")
             if (kind == ClassKind.INTERFACE && !s.isInterface) decline("interface with a superclass")
             if (kind == ClassKind.OBJECT && s.inner) decline("supertype kind")
-            if (s.modality == Modality.SEALED && (s !is SourceClass || s.pack != pack || home != null || generateSequence(outer) { it.outer }.any { it.kind == ClassKind.ENUM_ENTRY })) decline("sealed supertype")
+            // An `expect` class extends the `expect` one, which the view of its own source set checks.
+            if (s.modality == Modality.SEALED && !(isExpect && s is SourceClass && s.isActual) && (s !is SourceClass || s.file.fragment !== file.fragment || s.pack != pack || home != null || generateSequence(outer) { it.outer }.any { it.kind == ClassKind.ENUM_ENTRY })) decline("sealed supertype")
             if (s is SourceClass && s.isInterface == isInterface && s.home == null && visibility != Visibility.LOCAL && !seen(s.visibility, s.outer).covers(seen(visibility, outer))) decline("exposed supertype")
         }
     }
@@ -232,7 +244,7 @@ class SourceClass(
         if (kind == ClassKind.INTERFACE) return@lazy emptyList()
         val result = ArrayList<FunctionSymbol>()
         val secondary = ast.children(body, SECONDARY_CONSTRUCTOR)
-        if (primaryNode >= 0 || secondary.isEmpty()) result.add(constructor(primaryNode, primaryParams, true))
+        if (primaryNode >= 0 || secondary.isEmpty() && !(isExpect && kind == ClassKind.CLASS)) result.add(constructor(primaryNode, primaryParams, true))
         for (n in secondary) result.add(constructor(n, ast.children(ast.child(n, VALUE_PARAMETER_LIST), VALUE_PARAMETER), false))
         result
     }
@@ -246,6 +258,9 @@ class SourceClass(
         f.node = n
         f.isConstructor = true
         f.primary = primary
+        f.isExpect = isExpect
+        f.isActual = n >= 0 && ast.modifier(n, KW_ACTUAL)
+        if (f.isActual && module.fragment == null) decline("expect or actual")
         f.jvmOwner = jvmName
         f.result = self
         f.scope = header
@@ -286,6 +301,9 @@ class SourceClass(
             p.type = module.declaredType(file, ast.child(n, TYPE_REFERENCE), if (kind == ClassKind.ENUM) header else ClassScope(this, header, static = true)).let { if (param.vararg == null) it else param.type }
             p.isVar = ast.has(n, KW_VAR)
             p.isOverride = ast.modifier(n, KW_OVERRIDE)
+            p.isExpect = isExpect
+            p.isActual = ast.modifier(n, KW_ACTUAL)
+            if (p.isActual && module.fragment == null) decline("expect or actual")
             p.visibility = module.visibility(ast, n)
             p.hidden = module.hidden(ast, n)
             p.modality = module.modality(ast, n, this, true)

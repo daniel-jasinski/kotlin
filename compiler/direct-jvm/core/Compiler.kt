@@ -37,7 +37,9 @@ class DirectCompiler @JvmOverloads constructor(threads: Int = minOf(Runtime.getR
         val texts = kotlin.map { Files.readString(it).replace("\r\n", "\n").removePrefix("\uFEFF") }
         val trees = crew.map(kotlin.indices.toList(), { texts[it].length }) { parse(kotlin[it].toString(), texts[it]) }
         val declarations = java.map { JavaFile(Files.readString(it).removePrefix("\uFEFF")) }
-        fun module(library: Library) = Module(moduleName, library, options, declarations).also { it.add(trees) }
+        val fragments = options.fragments
+        val homes = if (fragments.isEmpty()) emptyList() else kotlin.map { home(it, fragments) }
+        fun module(library: Library) = Module(moduleName, library, options, declarations, fragments.lastOrNull()).also { it.add(trees, homes) }
         val key = listOf(classpath, options.jdk, options.release, options.target, options.progressive, options.strictJsr305)
         var library = libraries.getOrPut(key) { library(classpath, options) }
         var module = module(library)
@@ -47,10 +49,22 @@ class DirectCompiler @JvmOverloads constructor(threads: Int = minOf(Runtime.getR
             module = module(library)
         }
         module.resolveBodies(crew)
+        // K2 gives common code the meaning that it has without the sources of the platform.
+        for (f in fragments.dropLast(1)) if (f in homes) {
+            val view = Module(moduleName, library, options, emptyList(), f)
+            view.add(trees, homes)
+            view.resolveBodies(crew)
+            Agreement(view, module).check()
+        }
         val classes = ModuleEmitter(module, options.target + CLASS_VERSIONS).emit(crew)
         // Whatever names it in the library means the class there, so that there would be two of them.
         if (module.hiding.any(library::uses)) decline("class that a library has too")
         return classes
+    }
+
+    private fun home(source: Path, fragments: List<Fragment>): Fragment {
+        val key = ClassPath.key(source)
+        return fragments.singleOrNull { key in it.sources } ?: if (fragments.last().name.isEmpty()) fragments.last() else decline("file outside the source sets")
     }
 
     private fun library(classpath: List<Path>, options: Options): Library {

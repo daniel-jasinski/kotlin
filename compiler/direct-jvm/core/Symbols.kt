@@ -15,6 +15,9 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
     abstract val outer: ClassSymbol?
     open val inner: Boolean get() = false
     open val published: Boolean get() = false
+
+    /** Where an annotation that no JVM code has can stand in common code, null for any other class. */
+    open val optionalTargets: Set<String>? get() = null
     open val data: Boolean get() = false
     open val value: Boolean get() = false
 
@@ -273,11 +276,14 @@ private fun sameParam(a: Type, b: Type): Boolean = a == b || when {
 private fun anything(a: Arg, p: TypeParam): Boolean = a.variance == Variance.STAR || a.variance == Variance.OUT && p.bounds.singleOrNull().let { b -> b != null && !recursive(b) && sameParam(a.type, b) }
 
 class Param(
-    val name: String, var type: Type, val default: Boolean = false, val vararg: Type? = null,
+    val name: String, var type: Type, var default: Boolean = false, val vararg: Type? = null,
     val crossinline: Boolean = false, val noinline: Boolean = false,
 ) {
     /** The syntax node, for a parameter of a source declaration. */
     var node = -1
+
+    /** The `expect` function that gives the default, if the parameter is that of the function behind it. */
+    var expected: FunctionSymbol? = null
     var local: Local? = null
     var notes: List<Note> = emptyList()
 
@@ -310,6 +316,10 @@ sealed class CallableSymbol(val name: String) {
     var isStatic = false
     var isOverride = false
     var isExternal = false
+
+    /** Whether the module only says that there is such a declaration, and whether another one says so of this one. */
+    var isExpect = false
+    var isActual = false
     var isInline = false
 
     /** An internal declaration that public inline functions can use. */

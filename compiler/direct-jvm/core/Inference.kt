@@ -317,8 +317,17 @@ class Infer {
             return true
         }
         rollback(m)
-        val c = captured(t)
+        val c = zonk(t).let { if (it is ParamType) bound(it, zonk(wanted)) ?: it else captured(it) }
         return c != t && !(zonk(t).nullable && !zonk(wanted).nullable) && sub(c, wanted)
+    }
+
+    /** The one bound of [t] that has the class of [wanted] as a supertype, with its projections captured. */
+    private fun bound(t: ParamType, wanted: Type): Type? {
+        val c = wanted.classType?.symbol ?: return null
+        val seen = LinkedHashSet<TypeParam>()
+        fun add(p: TypeParam) { if (seen.add(p)) for (b in p.bounds) if (b is ParamType) add(b.param) }
+        add(t.param)
+        return seen.flatMap { it.bounds }.filterIsInstance<ClassType>().singleOrNull { c in it.symbol.ancestry }?.let { captured(it) }
     }
 
     /** Keeps projections of plain arguments instead of capturing them. */

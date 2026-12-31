@@ -9,7 +9,7 @@ private val defaultImports = listOf(
 
 class Import(val path: String, val alias: String?, val star: Boolean, val line: Int)
 
-class SourceFile(val module: Module, val ast: Ast, val number: Int) {
+class SourceFile(val module: Module, val ast: Ast, val number: Int, val fragment: Fragment? = null) {
     val pack: String
     val imports = ArrayList<Import>()
     val stars = ArrayList<String>()
@@ -17,6 +17,9 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int) {
     val properties = ArrayList<PropertySymbol>()
     val classes = ArrayList<SourceClass>()
     val aliases = ArrayList<AliasSymbol>()
+
+    /** The `expect` declarations behind which the module knows others. Nothing else finds them. */
+    val replaced = ArrayList<Any>()
     val scope = FileScope(this)
     val bodies = FileBodies(module, this)
 
@@ -94,7 +97,8 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int) {
                 CLASS, OBJECT_DECLARATION -> {
                     val name = ast.name(n)
                     val id = if (pack.isEmpty()) "/$name" else "$pack/$name"
-                    classes.add(SourceClass(id, this, n, null, scope, (if (pack.isEmpty()) "" else "$pack/") + Parentheses.hide(name)).also { module.add(it) })
+                    val c = SourceClass(id, this, n, null, scope, (if (pack.isEmpty()) "" else "$pack/") + Parentheses.hide(name))
+                    if (c.isExpect && id in module.actual) replaced.add(c) else { classes.add(c); module.add(c) }
                 }
                 TYPEALIAS -> {
                     val alias = module.alias(this, n, "$pack/", scope)
@@ -113,6 +117,9 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int) {
         for (a in aliases) a.target
         allClasses().forEach(SourceClass::settle)
     }
+
+    /** The names of the classes and aliases that are declared as `actual`. */
+    fun actual(): List<String> = (CLASS_LIKE.flatMap { ast.children(0, it) }).filter { ast.modifier(it, KW_ACTUAL) }.map { "$pack/" + ast.name(it) }
 
     fun declareCallables() {
         ast.each(0) { n ->
@@ -187,7 +194,7 @@ class ParamScope(val params: List<TypeParam>, parent: Scope) : Scope(parent) {
 class ClassScope(val symbol: ClassSymbol, parent: Scope, val static: Boolean = false) : Scope(parent) {
     override fun classifier(name: String): Any? {
         if (!static || symbol !is SourceClass) symbol.params.find { it.name == name }?.let { return it }
-        return nestedClass(symbol, name)
+        return nestedClass((symbol as? SourceClass)?.stand ?: symbol, name)
     }
 }
 
@@ -272,11 +279,11 @@ class FileScope(val file: SourceFile) : Scope(null) {
         val explicit = if (file.imports.isEmpty()) emptyList() else file.imports.filter { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name }.flatMap { import ->
             val own = import.path.substringAfterLast('/')
             val home = import.path.substringBeforeLast('/', "")
-            top(home, own) + ((file.module.classifierByPath(home) as? ClassSymbol)?.let { member(it, own) }.orEmpty().filter { file.module.offered(it) })
+            top(home, own) + ((file.module.classifierByPath(home) as? ClassSymbol)?.let { member(it, own) }.orEmpty().filter { file.offered(it) })
         }.distinct()
         val own = if (renamed(file.pack, name)) emptyList() else top(file.pack, name)
         val stars = if (file.imports.none { it.star }) emptyList() else file.imports.filter { it.star && !renamed(it.path, name) }.flatMap { import ->
-            top(import.path, name) + ((file.module.classifierByPath(import.path) as? ClassSymbol)?.let { member(it, name) }.orEmpty().filter { file.module.offered(it) })
+            top(import.path, name) + ((file.module.classifierByPath(import.path) as? ClassSymbol)?.let { member(it, name) }.orEmpty().filter { file.offered(it) })
         }.distinct()
         val others = if (file.imports.none { it.alias != null }) default(name) else defaultImports.flatMap { if (renamed(it, name)) emptyList() else top(it, name) }
         return listOf(explicit, own, stars, others).map { level -> if (level.all { file.sees(it) }) level else level.filter { file.sees(it) } }
@@ -284,17 +291,24 @@ class FileScope(val file: SourceFile) : Scope(null) {
 }
 
 /** Whether an import of the member brings it into sight. The classes that see a private or protected one have it in their own scope. */
-internal fun Module.offered(s: CallableSymbol): Boolean = s.visibility == Visibility.PUBLIC || s.visibility == Visibility.INTERNAL && isOwn(s)
+internal fun SourceFile.offered(s: CallableSymbol): Boolean =
+    s.visibility == Visibility.PUBLIC || s.visibility == Visibility.INTERNAL && module.isOwn(s) || s.visibility == Visibility.PACKAGE && s.owner!!.pack == pack
 
 /** Private to another file, or hidden from sources altogether. */
-internal fun SourceFile.sees(s: CallableSymbol): Boolean = !s.hidden && when (s.visibility) {
+internal fun SourceFile.sees(s: CallableSymbol): Boolean = !s.hidden && reaches(s)
+
+/** Whether the file may name the declaration in an import, which one hidden by its deprecation does not forbid. */
+internal fun SourceFile.reaches(s: CallableSymbol): Boolean = when (s.visibility) {
     Visibility.PRIVATE -> s.owner != null || s.file === this
     Visibility.INTERNAL -> module.isOwn(s) || s.name == "" || s.origin == Origin.KOTLIN && s.inlineOnly
     Visibility.LOCAL -> false
     else -> true
 }
 
-class Module(val name: String, library: Library, val options: Options, javaFiles: List<JavaFile> = emptyList()) {
+private val CLASS_LIKE = listOf(CLASS, OBJECT_DECLARATION, TYPEALIAS)
+
+/** The module as one of its source sets sees it, which is [fragment] unless there is only one. */
+class Module(val name: String, library: Library, val options: Options, javaFiles: List<JavaFile> = emptyList(), val fragment: Fragment? = null) {
     /** The Java sources of the module, null without any. */
     val java: JavaSources? = if (javaFiles.isEmpty()) null else JavaSources(this, library, javaFiles)
     val library: Library = java ?: library
@@ -306,8 +320,19 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
     private val packages = HashSet<String>()
     val localClasses: List<SourceClass> get() = files.flatMap { it.localClasses }
 
-    fun add(sources: List<Ast>) {
-        for ((i, ast) in sources.withIndex()) files.add(SourceFile(this, ast, i))
+    /** The names of the classes and aliases that take the place of an `expect` class. */
+    var actual: Set<String> = emptySet()
+        private set
+
+    /** Whether the platform sees the module like this, so that nothing can be missing. */
+    val complete: Boolean get() = fragment == null || fragment === options.fragments.last()
+
+    fun add(sources: List<Ast>, homes: List<Fragment> = emptyList()) {
+        for ((i, ast) in sources.withIndex()) {
+            val home = homes.getOrNull(i)
+            if (fragment == null || home in fragment.seen) files.add(SourceFile(this, ast, i, home))
+        }
+        if (fragment != null) actual = files.flatMapTo(HashSet()) { it.actual() }
         for (file in files) {
             var pack = file.pack
             while (packages.add(pack) && pack.isNotEmpty()) pack = pack.substringBeforeLast('/', "")
@@ -320,7 +345,19 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             for (f in file.functions) functions.getOrPut(file.pack + "/" + f.name) { ArrayList(2) }.add(f)
             for (p in file.properties) properties.getOrPut(file.pack + "/" + p.name) { ArrayList(1) }.add(p)
         }
+        if (fragment != null) pairs = Pairs(this).also { it.link(functions, properties) }
     }
+
+    /** The class behind the `expect` class [id], null if the source set does not know it. */
+    fun standing(id: String): ClassSymbol? = if (id !in actual) null else when (val c = classes[id] ?: aliases[id]) {
+        is SourceClass -> c
+        is AliasSymbol -> c.target.let { if (it is ClassType && !it.nullable) it.symbol else decline("alias behind an expect class") }
+        else -> decline("expect without actual")
+    }
+
+    /** What stands behind the `expect` declarations. */
+    internal var pairs: Pairs? = null
+        private set
 
     /** The classes of the module that hide one of the library. */
     val hiding: List<String> by lazy(LazyThreadSafetyMode.NONE) {
@@ -361,8 +398,15 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         result
     }
 
-    fun functions(pack: String, name: String): List<FunctionSymbol> = functions["$pack/$name"].orEmpty() + library.packageScope(pack).functions(name)
-    fun properties(pack: String, name: String): List<PropertySymbol> = properties["$pack/$name"].orEmpty() + library.packageScope(pack).properties(name)
+    fun functions(pack: String, name: String): List<FunctionSymbol> = merged(functions["$pack/$name"].orEmpty(), library.packageScope(pack).functions(name)) { own, f ->
+        matches(own, Subst.NONE, f, Subst.NONE) && own.params.indices.all { own.params[it].let { p -> p.name == f.params[it].name && p.default == f.params[it].default && (p.vararg == null) == (f.params[it].vararg == null) } }
+    }
+    fun properties(pack: String, name: String): List<PropertySymbol> = merged(properties["$pack/$name"].orEmpty(), library.packageScope(pack).properties(name)) { own, p -> matchesProperty(own, Subst.NONE, p, Subst.NONE) }
+
+    /** A declaration of the module replaces the same one of a library. */
+    private inline fun <S : CallableSymbol> merged(own: List<S>, others: List<S>, same: (S, S) -> Boolean): List<S> =
+        if (own.isEmpty() || others.isEmpty()) own + others
+        else own + others.filter { o -> own.none { it.visibility == Visibility.PUBLIC && it.hidden == o.hidden && it.contexts == 0 && same(it, o) } }
     fun classifier(pack: String, name: String): Any? {
         val id = "$pack/$name"
         return classes[id] ?: aliases[id] ?: (if (pack.isEmpty()) library.classOrNull(name) else library.classOrNull(id)) ?: library.packageScope(pack).alias(name)
@@ -521,7 +565,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val needed = if (found is AliasSymbol) found.optIn + ArrayList<String>().also { markers(type, it) } else (found as? ClassSymbol)?.optIn.orEmpty()
         if (needed.isNotEmpty()) checkUse(file, n, Needs(emptyList(), needed))
         val c = type.classType?.symbol
-        if (c?.kind == ClassKind.ANNOTATION && (c.id == "kotlin/OptIn" || c.id == "kotlin/RequiresOptIn" || markerLevel(c) != null) && ast.kind(ast.parent(ast.parent(ast.parent(n)))) != ANNOTATION_ENTRY) decline("opt-in marker as a type")
+        if (c?.kind == ClassKind.ANNOTATION && (c.id == "kotlin/OptIn" || c.id == "kotlin/RequiresOptIn" || c.optionalTargets != null || markerLevel(c) != null) && ast.kind(ast.parent(ast.parent(ast.parent(n)))) != ANNOTATION_ENTRY) decline("annotation class that can only annotate")
     }
 
     private fun projection(file: SourceFile, p: Int, scope: Scope): Arg {
@@ -703,7 +747,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             ast.has(m, KW_FINAL) || owner == null -> Modality.FINAL
             ast.has(m, KW_ABSTRACT) -> Modality.ABSTRACT
             ast.has(m, KW_PRIVATE) -> Modality.FINAL
-            owner.kind == ClassKind.INTERFACE -> if (hasBody) Modality.OPEN else Modality.ABSTRACT
+            owner.kind == ClassKind.INTERFACE -> if (hasBody || owner.isExpect && ast.has(m, KW_OPEN)) Modality.OPEN else Modality.ABSTRACT
             ast.has(m, KW_OPEN) || ast.has(m, KW_OVERRIDE) -> Modality.OPEN
             else -> Modality.FINAL
         }
@@ -713,7 +757,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         ast.each(ast.child(n, MODIFIER_LIST)) {
             when (ast.kind(it)) {
                 KW_SUSPEND -> if (ast.kind(n) != FUNCTION) decline("suspend modifier")
-                KW_EXPECT, KW_ACTUAL -> decline("expect or actual")
+                KW_EXPECT -> if (fragment == null || ast.kind(ast.parent(n)) == CLASS_BODY) decline("expect or actual")
+                KW_ACTUAL -> if (fragment == null) decline("expect or actual")
                 KW_EXTERNAL -> if (ast.kind(n) != FUNCTION) decline("external")
                 CONTEXT_PARAMETER_LIST -> if (ast.kind(n) != FUNCTION && ast.kind(n) != PROPERTY) decline("context parameters")
                 CONTEXT_RECEIVER_LIST -> decline("context receivers")
@@ -888,6 +933,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val hasBody = body >= 0 || ast.has(n, EQ)
         if (contractCall(ast, body) >= 0) f.contracted = lazy(LazyThreadSafetyMode.PUBLICATION) { file.bodies.contract(f) }
         f.isOverride = ast.modifier(n, KW_OVERRIDE)
+        f.isExpect = owner?.isExpect ?: ast.modifier(n, KW_EXPECT)
+        f.isActual = ast.modifier(n, KW_ACTUAL)
         f.visibility = visibility(ast, n)
         f.modality = modality(ast, n, owner, hasBody)
         f.isOperator = ast.modifier(n, KW_OPERATOR)
@@ -947,6 +994,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         p.isConst = ast.modifier(n, KW_CONST)
         p.isLateinit = ast.modifier(n, KW_LATEINIT)
         p.isOverride = ast.modifier(n, KW_OVERRIDE)
+        p.isExpect = owner?.isExpect ?: ast.modifier(n, KW_EXPECT)
+        p.isActual = ast.modifier(n, KW_ACTUAL)
         val delegate = ast.child(n, PROPERTY_DELEGATE)
         val accessors = ast.children(n, PROPERTY_ACCESSOR)
         val getter = accessors.find { ast.has(it, KW_GET) } ?: -1
@@ -967,7 +1016,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         p.hidden = hides(ast, notes)
         if ("JvmName" in notes) decline("JVM annotation")
         annotate(p, ast, n)
-        p.hasField = !p.delegated && !p.explicitField && p.modality != Modality.ABSTRACT && owner?.kind != ClassKind.INTERFACE &&
+        p.hasField = !p.isExpect && !p.delegated && !p.explicitField && p.modality != Modality.ABSTRACT && owner?.kind != ClassKind.INTERFACE &&
             (initialized || !p.customGetter || p.isVar && !hasBody(setter) || mentionsField(ast, getter, p.receiver != null) || mentionsField(ast, setter, p.receiver != null))
         if (initialized && p.customGetter && !(p.isVar && !hasBody(setter)) && !mentionsField(ast, getter, p.receiver != null) && !mentionsField(ast, setter, p.receiver != null)) decline("initializer without a field")
         p.getterNode = getter

@@ -41,7 +41,7 @@ build() {
     shift
     GRADLE_USER_HOME=$out/home GRADLE_RO_DEP_CACHE=$cache/caches "$gradle" --no-scan --console=plain --info --configuration-cache --build-cache \
         -Pdirect.repository="$build/repository" -Porg.gradle.java.installations.paths="$jdks" -Dorg.gradle.jvmargs=-Xmx1g -Dkotlin.daemon.jvmargs=-Xmx1g \
-        "${arguments[@]}" "$@" :app:run :lib:runTests :refused:classes > "../$name.log" 2>&1 || status=1
+        "${arguments[@]}" "$@" :app:run :lib:runTests :shared:runTests :refused:classes > "../$name.log" 2>&1 || status=1
     [[ $status == "$expected" ]] || { echo "FAIL $name: Gradle ended with $status, see $out/$name.log"; exit 1; }
     for pattern in "${patterns[@]}"; do
         grep -qE -- "$pattern" "../$name.log" || { echo "FAIL $name: no $pattern in $out/$name.log"; exit 1; }
@@ -54,7 +54,7 @@ main=app/src/main/kotlin/Main.kt
 library=lib/src/main/kotlin/Library.kt
 edit() { sed "$1" "$2" > edited; mv edited "$2"; }
 
-build first '^Direct JVM compiler: 3 of 4 ' '^K2 compiled :refused:compileKotlin: other actions' '^after the compilation' '^Hello, world' '^0!1!2!$' '^12$' '^tests pass' --
+build first '^Direct JVM compiler: 5 of 6 ' '^K2 compiled :refused:compileKotlin: other actions' '^after the compilation' '^Hello, world' '^0!1!2!$' '^12$' '^tests pass' '^JVM: JVM 5$' --
 build unchanged '^Reusing configuration cache' '^> Task :lib:compileKotlin UP-TO-DATE' '^> Task :app:compileKotlin UP-TO-DATE' --
 cp -r lib/build/classes/kotlin/main before
 

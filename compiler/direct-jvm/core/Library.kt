@@ -60,6 +60,9 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
     private val packages = ConcurrentHashMap<String, PackageScope>()
     private val parts = HashMap<String, MutableList<Pair<String, String>>>()
     private val builtins = HashMap<String, ProtoSource>()
+    /** Annotation classes that platforms without one do without. They have no class file here. */
+    private val optional = HashMap<String, Pair<NameResolver, ProtoBuf.Class>>()
+    private val optionalPackages = HashSet<String>()
     private val builtinClasses = HashMap<String, Pair<ProtoSource, ProtoBuf.Class>>()
 
     init {
@@ -69,6 +72,8 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
                 val list = parts.getOrPut(name.replace('.', '/')) { ArrayList() }
                 for (part in found.parts) list.add(part to (found.getMultifileFacadeName(part) ?: part))
             }
+            val names = mapping.moduleData.nameResolver
+            for (c in mapping.moduleData.optionalAnnotations) names.getQualifiedClassName(c.fqName).let { optional[it] = names to c; optionalPackages.add(it.substringBeforeLast('/', "")) }
         }
         for (bytes in path.resources(".kotlin_builtins")) {
             val input = ByteArrayInputStream(bytes)
@@ -93,7 +98,7 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
     /** The library without the sources of a module, whose classes stay the same. */
     open val base: Library get() = this
 
-    open fun hasPackage(name: String): Boolean = path.hasPackage(name) || name in parts || name in builtins || parent != null && parent.hasPackage(name)
+    open fun hasPackage(name: String): Boolean = path.hasPackage(name) || name in parts || name in optionalPackages || name in builtins || parent != null && parent.hasPackage(name)
 
     /** A class of the language itself, which hides one of the same name from a star import. */
     fun builtin(name: String): ClassSymbol? =
@@ -136,6 +141,9 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
         }
         val binary = id.replace('.', '$')
         val pack = binary.substringBeforeLast('/', "")
+        optional[id]?.let { (names, proto) ->
+            if (!hasClass(binary)) return KotlinClass(id, ProtoSource(this, names, TypeTable(proto.typeTable), null, "", Origin.KOTLIN), proto, this, optional = true)
+        }
         if (!path.hasPackage(pack)) return null
         val file = ClassFile(path.read("$binary.class") ?: return null)
         if (file.metadata != null) return compiled(id)

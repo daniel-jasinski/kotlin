@@ -22,6 +22,7 @@ import org.jetbrains.kotlin.test.model.TestFile
 import org.jetbrains.kotlin.test.model.TestModule
 import org.jetbrains.kotlin.test.services.TestServices
 import org.jetbrains.kotlin.test.services.compilerConfigurationProvider
+import org.jetbrains.kotlin.test.services.isLeafModuleInMppGraph
 import org.jetbrains.kotlin.test.services.getKtSourceFilesForSourceFiles
 import org.jetbrains.kotlin.test.services.sourceFileProvider
 import org.jetbrains.kotlin.test.services.toLightTreeShortName
@@ -59,6 +60,8 @@ class DirectJvmFacade(private val testServices: TestServices, private val share:
 
     override fun shouldTransform(module: TestModule): Boolean {
         DirectRun.current.reachedFacade = true
+        // The other source sets of a multiplatform module are part of the one for the JVM.
+        if (!module.isLeafModuleInMppGraph(testServices)) return false
         return share.has(module, testServices)
     }
 

@@ -34,11 +34,11 @@ class Candidate(
 /** A candidate with its arguments matched to parameters and its type parameters replaced by variables. */
 class Applied(
     val candidate: Candidate, val slots: IntArray, val vars: List<InferVar>, val subst: Subst, val paramTypes: List<Type>, val defaults: Boolean,
-    val typeArgs: List<Type>, val contexts: List<Expr>,
+    val typeArgs: List<Type>, val contexts: List<Expr>, private val file: SourceFile,
 ) {
     /** Only the chosen candidate needs its result, which can depend on the very body that has the call. */
     val result: Type by lazy(LazyThreadSafetyMode.NONE) {
-        val type = subst(candidate.fn.result)
+        val type = subst(file.module.pairs?.result(candidate.fn, file) ?: candidate.fn.result)
         val alias = candidate.alias
         // K2 does not say so for an annotation.
         if (alias == null || type !is ClassType || type.symbol.kind == ClassKind.ANNOTATION) type
@@ -616,7 +616,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         if (fn.origin == Origin.JAVA && fn.name == "addAll" && c.owner?.args?.singleOrNull()?.type.let { it != null && !(if (it is FlexType) it.lower else it).nullable } &&
             args.any { a -> infer.zonk(a.expr.type).classType?.args?.singleOrNull()?.type?.nullable == true }) decline("collection of values that can be null")
         val values = (0 until contexts).map { contextValue(paramTypes[it]) ?: return null }
-        return Applied(c, slots, vars, subst, paramTypes, defaults, typeArgs, values)
+        return Applied(c, slots, vars, subst, paramTypes, defaults, typeArgs, values, file)
     }
 
     /** The class file of `Map` in Java takes any key and null, where Kotlin wants a key and a value of the map. */

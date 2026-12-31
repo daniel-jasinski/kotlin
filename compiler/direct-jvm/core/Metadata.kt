@@ -38,6 +38,7 @@ private const val PUBLIC_ABI = 0x80
  */
 internal class MetadataWriter(private val emitter: FileEmitter, private val gen: ClassGen) {
     private val strings = JvmStringTable()
+    private val pairs = gen.file.module.pairs
     private val requirements = MutableVersionRequirementTable()
     private val types = MutableTypeTable()
 
@@ -103,7 +104,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
     }
 
     private fun noted(result: ProtoBuf.Type.Builder, notes: List<TypeAnnotation>) {
-        for (n in notes) n.note?.let { result.addAnnotation(annotation(it)) }
+        for (n in notes) n.note?.let { if (!it.absent) result.addAnnotation(annotation(it)) }
     }
 
     private fun contextual(count: Int): ProtoBuf.Annotation.Builder {
@@ -212,7 +213,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
     /** The descriptor a reader derives from the Kotlin type alone. */
     private fun plainDesc(type: Type): String? {
         val t = settled(type).classType ?: return null
-        return Parentheses.hide(ClassMapperLite.mapClass(if (t.symbol is SourceClass && t.symbol.isLocal) return null else t.symbol.id.removePrefix("/")))
+        return Parentheses.hide(ClassMapperLite.mapClass(if (t.symbol is SourceClass && t.symbol.isLocal) return null else (pairs?.named(t, gen.file) ?: t.symbol.id).removePrefix("/")))
     }
 
     private fun Level.context(p: Param): ProtoBuf.ValueParameter.Builder = valueParam(p, name = if (p.name == "_") "<unused var>" else p.name)
@@ -225,7 +226,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         result.setType(type(p.type))
         p.vararg?.let { result.setVarargElementType(type(it)) }
         p.constant?.let { result.setAnnotationParameterDefaultValue(value(it)) }
-        for (n in p.notes) result.addAnnotation(annotation(n))
+        for (n in p.notes) if (!n.absent) result.addAnnotation(annotation(n))
         return result
     }
 
@@ -259,9 +260,11 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         }
         // K2 loses the name of a native method that a static one stands in for.
         val nameless = f.isExternal && f.traits?.static == true && (f.owner as? SourceClass)?.companionObject == true
-        if (!nameless && (name != f.name || plain != raw(desc))) result.setExtension(JvmProtoBuf.methodSignature, method(name.takeIf { it != f.name }, desc.takeIf { raw(it) != plain }))
+        // It does not know them for the generated ones of a value class in common code either.
+        val unnamed = f.node < 0 && f.owner?.value == true && f.intrinsic != null && gen.file.let { it.fragment !== it.module.fragment }
+        if (!nameless && !unnamed && (name != f.name || plain != raw(desc))) result.setExtension(JvmProtoBuf.methodSignature, method(name.takeIf { it != f.name }, desc.takeIf { raw(it) != plain }))
         if (emitter.module.options.checksParameters && checksFunctions(f)) result.addVersionRequirement(VersionRequirementUtils.writeVersionRequirement(1, 3, 50, ProtoBuf.VersionRequirement.VersionKind.COMPILER_VERSION, requirements))
-        for (n in notes(f)) result.addAnnotation(annotation(n))
+        for (n in notes(f)) if (!n.absent) result.addAnnotation(annotation(n))
         return result
     }
 
@@ -331,7 +334,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         val local = inner(emptyList())
         for (p in f.params) result.addValueParameter(local.valueParam(p))
         if (f.owner!!.kind != ClassKind.ANNOTATION) result.setExtension(JvmProtoBuf.constructorSignature, if (f.owner!!.value) method("constructor-impl", desc) else method("<init>", if (f.isHiddenConstructor && f.owner!!.modality != Modality.SEALED) desc.substringBefore(')') + "Lkotlin/jvm/internal/DefaultConstructorMarker;)V" else desc))
-        for (n in f.notes) result.addAnnotation(annotation(n))
+        for (n in f.notes) if (!n.absent) result.addAnnotation(annotation(n))
         return result
     }
 
@@ -374,19 +377,19 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         p.receiver?.let { result.setReceiverType(local.type(it, upper = false)) }
         if (!isLocal) signature(p)?.let { result.setExtension(JvmProtoBuf.propertySignature, it) }
         if (p.jvmField && (p.owner as? SourceClass)?.let { it.companionObject && it.outer!!.isInterface } == true) result.setExtension(JvmProtoBuf.flags, JvmFlags.getPropertyFlags(true))
-        for (n in p.getterNotes) result.addGetterAnnotation(annotation(n))
-        for (n in p.setterNotes) result.addSetterAnnotation(annotation(n))
-        for (n in notes) result.addAnnotation(annotation(n))
+        for (n in p.getterNotes) if (!n.absent) result.addGetterAnnotation(annotation(n))
+        for (n in p.setterNotes) if (!n.absent) result.addSetterAnnotation(annotation(n))
+        for (n in notes) if (!n.absent) result.addAnnotation(annotation(n))
         if (p.jvmField) result.addBackingFieldAnnotation(annotation(jvmField))
-        for (n in p.fieldNotes) result.addBackingFieldAnnotation(annotation(n))
-        for (n in p.delegateField?.fieldNotes.orEmpty()) result.addDelegateFieldAnnotation(annotation(n))
+        for (n in p.fieldNotes) if (!n.absent) result.addBackingFieldAnnotation(annotation(n))
+        for (n in p.delegateField?.fieldNotes.orEmpty()) if (!n.absent) result.addDelegateFieldAnnotation(annotation(n))
         return result
     }
 
     private fun signature(p: PropertySymbol): JvmProtoBuf.JvmPropertySignature? {
         val result = JvmProtoBuf.JvmPropertySignature.newBuilder()
         val field = p.delegateField ?: p.takeIf { it.hasField }
-        if (p.annotated) result.syntheticMethod = method(annotationsName(p), annotationsDesc(p))
+        if (p.annotated && (p.notes.isEmpty() || p.notes.any { !it.absent })) result.syntheticMethod = method(annotationsName(p), annotationsDesc(p))
         p.getter?.let { result.getter = method(it.name, getterDesc(p)) }
         p.setter?.let { if (p.isVar) result.setter = method(it.name, setterDesc(p)) }
         // The table of strings lists the field last.
@@ -483,7 +486,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         members.addAll(gen.fromDelegates.filterIsInstance<PropertySymbol>().sortedBy { it.name })
         for (m in members) when (m) {
             is FunctionSymbol -> result.addFunction(level.function(m, m.binaryName(), m.desc()))
-            is PropertySymbol -> if (m.enumEntry != null) result.addEnumEntry(ProtoBuf.EnumEntry.newBuilder().setName(id(m.name)).also { e -> for (n in m.notes) e.addAnnotation(annotation(n)) }) else result.addProperty(level.property(m))
+            is PropertySymbol -> if (m.enumEntry != null) result.addEnumEntry(ProtoBuf.EnumEntry.newBuilder().setName(id(m.name)).also { e -> for (n in m.notes) if (!n.absent) e.addAnnotation(annotation(n)) }) else result.addProperty(level.property(m))
         }
         for (n in c.nestedList) result.addNestedClassName(id(n.name))
         for (a in c.aliases.values) result.addTypeAlias(level.aliasProto(a))
@@ -496,7 +499,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
             if (c.properties(c.underlyingName!!).first { it.param != null }.visibility.let { it != Visibility.PUBLIC }) result.setInlineClassUnderlyingType(level.type(c.underlying!!))
             result.addAnnotation(annotation(jvmInline))
         }
-        for (n in c.notes) result.addAnnotation(annotation(n))
+        for (n in c.notes) if (!n.absent) result.addAnnotation(annotation(n))
         if (c.kind == ClassKind.INTERFACE) {
             // Older compilers would look for the bodies in another class.
             if (!emitter.module.options.compatible) result.addVersionRequirement(VersionRequirementUtils.writeVersionRequirement(1, 4, 0, ProtoBuf.VersionRequirement.VersionKind.COMPILER_VERSION, requirements))
@@ -532,7 +535,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         for (p in a.params) result.addTypeParameter(local.param(p))
         result.setUnderlyingType(local.type(a.target, expand = false))
         result.setExpandedType(local.type(a.target))
-        for (n in a.notes) result.addAnnotation(annotation(n))
+        for (n in a.notes) if (!n.absent) result.addAnnotation(annotation(n))
         return result
     }
 

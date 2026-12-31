@@ -6,6 +6,9 @@ import java.lang.annotation.ElementType
 class Note(val id: String, val visible: Boolean, val args: List<Pair<String, Any>>, val symbol: ClassSymbol? = null) {
     /** The JVM name of the annotation class that holds several of them on one declaration. */
     var container: String? = null
+
+    /** No JVM code has the annotation. That there is one shows all the same. */
+    val absent: Boolean get() = symbol?.optionalTargets != null
 }
 
 /** The annotations as Java wants them, which are those that repeat in one of their container. */
@@ -27,7 +30,7 @@ class UnsignedValue(val number: Number)
 /** What the declaration of an annotation class says about its use. */
 class AnnotationRules(val targets: Set<String>, val retention: String, val container: String? = null)
 
-private val defaultTargets = setOf("CLASS", "PROPERTY", "FIELD", "LOCAL_VARIABLE", "VALUE_PARAMETER", "CONSTRUCTOR", "FUNCTION", "PROPERTY_GETTER", "PROPERTY_SETTER")
+internal val defaultTargets = setOf("CLASS", "PROPERTY", "FIELD", "LOCAL_VARIABLE", "VALUE_PARAMETER", "CONSTRUCTOR", "FUNCTION", "PROPERTY_GETTER", "PROPERTY_SETTER")
 
 /** K2 looks for these before it resolves anything else. */
 internal val required = setOf("Target", "SinceKotlin", "WasExperimental", "DeprecatedSinceKotlin", "JvmRecord", "JvmExposeBoxed")
@@ -75,6 +78,7 @@ private val marked = setOf("CLASS", "ANNOTATION_CLASS", "FUNCTION", "CONSTRUCTOR
 
 /** Reads the rules of a compiled annotation class. */
 internal fun Library.annotationRules(c: ClassSymbol): AnnotationRules = rules.getOrPut(c.jvmName) {
+    c.optionalTargets?.let { return@getOrPut AnnotationRules(it, "BINARY") }
     val file = classFile(c.jvmName) ?: decline("annotation class without a class file")
     fun find(id: String) = file.annotations.find { it.desc == "L$id;" }
     if (find("kotlin/OptionalExpectation") != null && c.name !in known) decline("annotation with a meaning")
@@ -364,7 +368,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
             if (name == "OptIn") arguments(file, n, c, scope)
             module.note(ast, name, n)
         } else {
-            allowed(c)
+            if (c.optionalTargets == null) allowed(c) else if (file.fragment.let { it == null || it === module.options.fragments.last() }) decline("annotation for common code only")
             if (c.id == PUBLISHED && !ast.modifier(ast.parent(ast.parent(n)), KW_INTERNAL)) decline("published declaration that is not internal")
             val args = arguments(file, n, c, scope)
             if (rules.retention == "SOURCE") null else Note(c.id, rules.retention == "RUNTIME", args, c)

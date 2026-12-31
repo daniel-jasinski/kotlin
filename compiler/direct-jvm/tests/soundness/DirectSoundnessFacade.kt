@@ -16,6 +16,7 @@ import org.jetbrains.kotlin.test.model.SourcesKind
 import org.jetbrains.kotlin.test.model.TestArtifactKind
 import org.jetbrains.kotlin.test.model.TestModule
 import org.jetbrains.kotlin.test.services.TestServices
+import org.jetbrains.kotlin.test.services.isLeafModuleInMppGraph
 import org.jetbrains.kotlin.test.services.javaFiles
 import org.jetbrains.kotlin.test.services.moduleStructure
 
@@ -73,7 +74,8 @@ internal object K2Reference {
             else if (file.isFile) add(file.name, jars.computeIfAbsent(file) { MessageDigest.getInstance("SHA-256").digest(it.readBytes()) })
         }
         add(compiler)
-        add("flags", (flags + options(input) + input.module.name).joinToString(" ").toByteArray())
+        // The files of source sets are in directories of this run alone.
+        add("flags", (flags + options(input).map { if (it.startsWith("-Xfragment-sources=")) it.substringBefore(':') + ":" + File(it.substringAfter(':')).name else it } + input.module.name).joinToString(" ").toByteArray())
         input.classpath.forEach(::add)
         for (source in input.sources) add(source.name, source.readBytes())
         return hash.digest().joinToString("") { "%02x".format(it) }
@@ -130,7 +132,7 @@ class DirectSoundnessFacade(private val testServices: TestServices) : AbstractTe
 
     /** Tries every module. The framework stops at the first one without an artifact, so it asks for no other. */
     override fun transform(module: TestModule, inputArtifact: ResultingArtifact.Source): BinaryArtifacts.Jvm? {
-        testServices.moduleStructure.modules.forEach(::judge)
+        testServices.moduleStructure.modules.filter { it.isLeafModuleInMppGraph(testServices) }.forEach(::judge)
         return null
     }
 
@@ -150,14 +152,15 @@ class DirectSoundnessFacade(private val testServices: TestServices) : AbstractTe
     /** The module with its libraries, which the upstream tests resolve from source, as classes of K2. */
     private fun input(module: TestModule): DirectInput {
         val input = directInput(testServices, module)
-        if (module.allDependencies.isEmpty()) return input
-        val libraries = module.allDependencies.associateWith { dependency ->
+        val dependencies = module.regularDependencies + module.friendDependencies
+        if (dependencies.isEmpty()) return input
+        val libraries = dependencies.associateWith { dependency ->
             val library = dependency.dependencyModule
-            if (library.allDependencies.isNotEmpty()) throw DirectDeclined("setup", "module dependencies of a dependency")
+            if (library.regularDependencies.isNotEmpty() || library.friendDependencies.isNotEmpty()) throw DirectDeclined("setup", "module dependencies of a dependency")
             if (library.javaFiles.isNotEmpty()) throw DirectDeclined("setup", "Java module dependency")
             K2Reference.library(directInput(testServices, library))
         }
-        return DirectInput(input.module, input.kotlinFiles, input.sources, libraries.values + input.classpath, input.configuration,
+        return DirectInput(input.module, input.kotlinFiles, input.sources, libraries.values + input.classpath, input.configuration, input.fragments,
             libraries.filterKeys { it.relation == DependencyRelation.FriendDependency }.values.toList())
     }
 }

@@ -295,6 +295,7 @@ internal class Header(
 }
 
 internal inline fun write(n: Note, visit: (String, Boolean) -> org.jetbrains.org.objectweb.asm.AnnotationVisitor?) {
+    if (n.absent) return
     val out = visit(descOf(n), n.visible) ?: return
     fill(out, n)
 }

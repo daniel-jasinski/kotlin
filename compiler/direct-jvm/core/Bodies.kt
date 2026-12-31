@@ -47,9 +47,23 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         ahead(f, params)
         for ((i, p) in f.params.withIndex()) {
             val l = into.params[i]
-            if (p.default) into.defaults[l] = convertOrDecline(full(ast.after(p.node, EQ), p.type), p.type)
+            if (p.default) into.defaults[l] = default(p, i)
             params.variables[p.name] = l
         }
+    }
+
+    /** The default value of a parameter, which for that of an `actual` function the `expect` one states. */
+    private fun default(p: Param, i: Int): Expr {
+        val e = p.expected ?: return convertOrDecline(full(ast.after(p.node, EQ), p.type), p.type)
+        val pairs = module.pairs!!
+        val shadow = pairs.shadow(e)
+        val around = generateSequence(scope.parent) { it.parent }.takeWhile { it is ReceiverScope || it is ContextScope }.toList()
+        val outer = around.asReversed().fold(pairs.around(e, shadow)) { s, k -> if (k is ReceiverScope) ReceiverScope(k.local, k.label, s) else ContextScope((k as ContextScope).locals, s) }
+        val r = BodyResolver(module, shadow, LocalScope(outer).also { it.variables.putAll(locals().variables) }, frame)
+        r.root = e.params[i].node
+        r.constructingFrame = constructingFrame
+        r.pending = pending
+        return r.convertOrDecline(r.full(shadow.ast.after(e.params[i].node, EQ), p.type), p.type).also { if (shadow.localClasses.isNotEmpty()) decline("class in the default of an expect function") }
     }
 
     /** A constructor call written as a supertype, an enum entry or a delegation. */
@@ -805,7 +819,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 list.add(l)
                 if (p.default) {
                     if (f.isOverride) decline("default in an override")
-                    val value = full(ast.after(p.node, EQ), p.type).let { convertOrDecline(it, p.type) }
+                    val value = default(p, i)
                     if (l.inlineable && (value.real.let { it !is LambdaExpr && !(it is FunctionRef && it.bound == null) } || l.type.classType?.symbol?.isSuspendFunction == true)) decline("default of an inline parameter")
                     into.defaults[l] = value
                 }
@@ -1455,7 +1469,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         is ThisRef -> e.owner
         is GetProp -> {
             val p = e.prop
-            val fixed = !p.isVar && !p.customGetter && !p.delegated && p.receiver == null && (p.origin != Origin.JAVA && (p.closed || p.owner?.let { it.isObject || it.modality == Modality.FINAL && it.kind != ClassKind.ENUM } == true || e.dispatch != null && p.owner?.isInterface != true && last(infer.zonk(e.dispatch.type))) || p.origin == Origin.JAVA && p.javaGetter == null)
+            val fixed = !p.isExpect && !p.isVar && !p.customGetter && !p.delegated && p.receiver == null && (p.origin != Origin.JAVA && (p.closed || p.owner?.let { it.isObject || it.modality == Modality.FINAL && it.kind != ClassKind.ENUM } == true || e.dispatch != null && p.owner?.isInterface != true && last(infer.zonk(e.dispatch.type))) || p.origin == Origin.JAVA && p.javaGetter == null)
             if (!fixed || !module.isOwn(p)) null
             else if (e.dispatch == null) PropKey(null, p) else key(e.dispatch)?.takeIf { it !is Local || it.raced.isEmpty() }?.let { PropKey(it, p) }
         }
@@ -1658,7 +1672,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun target(c: Any): ClassSymbol = when (c) {
-        is ClassSymbol -> c.also { if (!module.visible(it, scope, file)) decline("invisible class") }
+        is ClassSymbol -> c.also { if (!module.visible(it, scope, file)) decline("invisible class"); if (it.optionalTargets != null) decline("annotation class that can only annotate") }
         is AliasSymbol -> { if (!module.visible(c, scope, file)) decline("invisible alias"); (c.target as? ClassType)?.takeIf { !it.nullable }?.symbol ?: decline("alias qualifier") }
         else -> decline("type parameter as a value")
     }
@@ -2439,6 +2453,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (admitsNull(t) && null !in values && (t !is FlexType || mayBeNull(t))) return false
         fun covers(c: ClassSymbol): Boolean = when {
             c.ancestry.keys.any { it in types } -> true
+            (c as? SourceClass)?.isExpect == true -> false
             c.kind == ClassKind.ENUM && c.entries.isNotEmpty() -> c.entries.all { it in values }
             c.modality == Modality.SEALED -> c.sealedInheritors?.let { it.isNotEmpty() && it.all(::covers) } == true
             c === Builtins.boolean.symbol -> true in values && false in values

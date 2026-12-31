@@ -29,25 +29,27 @@ private const val JAVA = 17
 private const val SERVICES = "META-INF/services/"
 private const val PLUGIN = "org.jetbrains.kotlin.compiler.plugin."
 
-/** Lets the direct compiler try each Kotlin/JVM compilation of a project before K2. */
+/** Lets the direct compiler try each compilation of Kotlin for the JVM before K2. */
 class DirectJvmPlugin : Plugin<Project> {
     override fun apply(project: Project) {
         if (project.providers.gradleProperty("direct.jvm").orNull == "false") return
-        project.pluginManager.withPlugin("org.jetbrains.kotlin.jvm") {
-            val version = project.getKotlinPluginVersion()
-            if (version != KOTLIN) {
-                project.logger.warn("The direct JVM compiler needs Kotlin $KOTLIN, and $project has $version. K2 compiles it.")
-                return@withPlugin
-            }
-            val report = project.gradle.sharedServices.registerIfAbsent("directJvm", Report::class.java) {}
-            val rewritten = project.objects.property(Boolean::class.javaObjectType).convention(false)
-            for (id in listOf("org.jetbrains.kotlinx.atomicfu", "kotlinx-atomicfu")) project.pluginManager.withPlugin(id) { rewritten.set(true) }
-            project.tasks.withType(KotlinCompile::class.java).configureEach {
-                // The task for the stubs of kapt is one of these too, but writes no classes.
-                if (it.javaClass.superclass == KotlinCompile::class.java) {
-                    it.usesService(report)
-                    it.doFirst(DirectAttempt(report, rewritten))
-                }
+        for (id in listOf("org.jetbrains.kotlin.jvm", "org.jetbrains.kotlin.multiplatform")) project.pluginManager.withPlugin(id) { attach(project) }
+    }
+
+    private fun attach(project: Project) {
+        val version = project.getKotlinPluginVersion()
+        if (version != KOTLIN) {
+            project.logger.warn("The direct JVM compiler needs Kotlin $KOTLIN, and $project has $version. K2 compiles it.")
+            return
+        }
+        val report = project.gradle.sharedServices.registerIfAbsent("directJvm", Report::class.java) {}
+        val rewritten = project.objects.property(Boolean::class.javaObjectType).convention(false)
+        for (id in listOf("org.jetbrains.kotlinx.atomicfu", "kotlinx-atomicfu")) project.pluginManager.withPlugin(id) { rewritten.set(true) }
+        project.tasks.withType(KotlinCompile::class.java).configureEach {
+            // The task for the stubs of kapt is one of these too, but writes no classes.
+            if (it.javaClass.superclass == KotlinCompile::class.java) {
+                it.usesService(report)
+                it.doFirst(DirectAttempt(report, rewritten))
             }
         }
     }
@@ -111,7 +113,6 @@ internal class DirectAttempt(private val report: Provider<Report>, private val r
 
     private fun request(task: KotlinCompile, output: File): Request {
         if (Runtime.version().feature() < JAVA) refuse("Gradle runs on Java older than $JAVA")
-        if (task.multiPlatformEnabled.get()) refuse("multiplatform")
         if (!task.scriptSources.isEmpty) refuse("scripts")
         if (rewritten.get()) refuse("atomicfu, which looks for the instructions of K2")
         // They can expect to run after the compilation, and the end of the task would skip them.

@@ -201,7 +201,12 @@ class ProtoSource(
         }
     }
 
-    fun classAnnotations(proto: ProtoBuf.Class): List<AnnotationData> = file?.annotations ?: proto.getExtension(BuiltInSerializerProtocol.classAnnotation).map { data(it) }
+    fun classAnnotations(proto: ProtoBuf.Class): List<AnnotationData> = file?.annotations ?: proto.annotationList.ifEmpty { proto.getExtension(BuiltInSerializerProtocol.classAnnotation) }.map { data(it) }
+
+    /** The targets that an annotation class without a class file names, null for those of a class that names none. */
+    fun targets(proto: ProtoBuf.Class): Set<String>? =
+        proto.annotationList.ifEmpty { proto.getExtension(BuiltInSerializerProtocol.classAnnotation) }.find { names.getQualifiedClassName(it.id) == "kotlin/annotation/Target" }
+            ?.argumentList?.single()?.value?.arrayElementList?.mapTo(HashSet()) { names.getString(it.enumValueId) }
 
     fun scopeMarkers(annotations: List<AnnotationData>): List<String> = annotations.filter { library.isScopeMarker(it.desc) }.map { it.name }
 
@@ -394,7 +399,7 @@ private class AbsentClass(id: String, arity: Int) : ClassSymbol(id, Origin.KOTLI
     override val jvmName: String get() = id.replace('.', '$')
 }
 
-class KotlinClass(id: String, private val source: ProtoSource, private val proto: ProtoBuf.Class, private val library: Library) :
+class KotlinClass(id: String, private val source: ProtoSource, private val proto: ProtoBuf.Class, private val library: Library, optional: Boolean = false) :
     ClassSymbol(id, source.origin) {
     override val outer: ClassSymbol? by lazy(LazyThreadSafetyMode.PUBLICATION) {
         if ('.' in id.substringAfterLast('/')) library.classOrNull(id.substringBeforeLast('.')) else null
@@ -408,6 +413,7 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
         else -> ClassKind.CLASS
     }
     override val companionObject = Flags.CLASS_KIND.get(proto.flags) == ProtoBuf.Class.Kind.COMPANION_OBJECT
+    override val optionalTargets: Set<String>? = if (optional) source.targets(proto) ?: defaultTargets else null
     override val modality = source.modality(proto.flags)
     override val visibility = source.visibility(proto.flags)
     override val inner = Flags.IS_INNER.get(proto.flags)
@@ -424,7 +430,7 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     override val jvmName: String = if (origin == Origin.BUILTIN) {
         val mapped = JavaToKotlinClassMap.mapKotlinToJava(FqNameUnsafe(id.replace('/', '.')))
         mapped?.let { library.idOf(it).replace('.', '$') } ?: id.replace('.', '$')
-    } else source.file!!.name
+    } else source.file?.name ?: id.replace('.', '$')
 
     internal val scope: ProtoSource.Scope by lazy(LazyThreadSafetyMode.PUBLICATION) {
         source.scope(proto.typeParameterList, if (inner) (outer as KotlinClass).scope else null)

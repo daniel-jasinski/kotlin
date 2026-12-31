@@ -8,8 +8,11 @@ internal fun Module.resolveBodies(crew: Crew) {
     for (file in files) file.bodies.headers()
     for (file in files) file.bodies.annotated()
     for (file in files) file.bodies.offers()
-    crew.map(files, { it.ast.size }) { it.bodies.resolve() }
-    crew.map(files, { it.ast.size }) { it.bodies.check() }
+    pairs?.check()
+    // What the source set sees of another one is checked there.
+    val own = if (complete) files else files.filter { it.fragment === fragment }
+    crew.map(own, { it.ast.size }) { it.bodies.resolve() }
+    crew.map(own, { it.ast.size }) { it.bodies.check() }
 }
 
 /** The file whose bodies the thread resolves. No other file may have to resolve anything for it. */
@@ -69,9 +72,24 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
             for (p in file.properties) property(p)
             checks.file(file)
             for (c in file.allClasses()) classBodies(c)
+            for (s in file.replaced) replaced(s)
             annotations.types()
         } finally {
             working.remove()
+        }
+    }
+
+    /** The annotations are all that the code does not have from what stands behind the declaration. */
+    private fun replaced(s: Any) {
+        when (s) {
+            is FunctionSymbol -> annotations.function(s)
+            is PropertySymbol -> annotations.property(s)
+            is SourceClass -> for (c in s.within) {
+                annotations.header(c)
+                for (f in c.constructors) annotations.constructor(c, f)
+                for (e in c.entries) annotations.entry(e, c)
+                (c.allDeclaredFunctions.filter { it.node >= 0 } + c.allDeclaredProperties).forEach(::replaced)
+            }
         }
     }
 
@@ -621,7 +639,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
 
     private fun superCall(c: SourceClass, r: BodyResolver, primary: Boolean): New? {
         val ast = c.file.ast
-        if (c.kind == ClassKind.ENUM) return null
+        if (c.kind == ClassKind.ENUM || c.isExpect) return null
         if (c.kind == ClassKind.ENUM_ENTRY) return r.construct(c.outer as SourceClass, c.outer.self, ast.child(ast.child(c.node, INITIALIZER_LIST), SUPER_TYPE_CALL_ENTRY))
         val parent = c.supertypes.first { !it.symbol.isInterface }
         val entry = c.superEntries.firstOrNull { ast.kind(it) == SUPER_TYPE_CALL_ENTRY }
@@ -650,6 +668,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
         frame.beforeSuper = c
         frame.noReturn = true
         r.defaults(f, frame, scope)
+        if (c.isExpect) { frame.body = Block(emptyList(), Builtins.unit); return }
         val call = ast.child(f.node, CONSTRUCTOR_DELEGATION_CALL)
         val target = ast.child(call, CONSTRUCTOR_DELEGATION_REFERENCE)
         val own = target >= 0 && ast.has(target, KW_THIS)

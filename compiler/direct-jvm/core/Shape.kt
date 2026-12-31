@@ -15,21 +15,21 @@ internal class Shape(private val ast: Ast) {
             FILE_ANNOTATION_LIST -> fileAnnotations(ast).let { all -> if (all.mapTo(HashSet()) { annotationName(ast, it) }.size != all.size) decline("repeated annotation") }
             CATCH -> ast.each(ast.child(n, VALUE_PARAMETER_LIST)) { if (declares(it) || ast.has(it, EQ)) decline("catch parameter") }
             SECONDARY_CONSTRUCTOR -> {
-                modifiers(n, visibilities)
+                modifiers(n, visibilities + KW_ACTUAL)
                 ast.each(ast.child(n, VALUE_PARAMETER_LIST)) {
                     if (declares(it)) decline("val on a constructor parameter")
                     modifiers(it, setOf(KW_VARARG))
                 }
             }
             PRIMARY_CONSTRUCTOR -> {
-                modifiers(n, visibilities)
+                modifiers(n, visibilities + KW_ACTUAL)
                 if (ast.has(n, MODIFIER_LIST) && !ast.has(n, KW_CONSTRUCTOR)) decline("constructor keyword expected")
             }
             LABELED_EXPRESSION -> if (ast.kind(ast.last(n)) == LABELED_EXPRESSION) decline("several labels")
             FUNCTION -> function(n)
             TYPE_PROJECTION -> if (ast.has(n, MUL) && ast.has(n, MODIFIER_LIST)) decline("projected star")
             TYPEALIAS -> {
-                modifiers(n, visibilities)
+                modifiers(n, if (ast.parent(n) == 0) visibilities + KW_ACTUAL else visibilities)
                 ast.each(ast.child(n, TYPE_PARAMETER_LIST)) { if (ast.has(it, TYPE_REFERENCE) || ast.has(it, MODIFIER_LIST)) decline("alias parameter") }
             }
             ENUM_ENTRY -> modifiers(n, emptySet())

@@ -11,6 +11,12 @@ private const val NEWEST = 25
 /** What `assert` compiles to, by the name of the K2 option. */
 enum class Assertions { LEGACY, JVM, ALWAYS_ENABLE, ALWAYS_DISABLE }
 
+/** One of the source sets that a multiplatform module is made of. It sees the declarations of its [parents] and of theirs. */
+class Fragment(val name: String, val sources: Set<Path>, val parents: List<Fragment>) {
+    /** The fragment and all that it sees. */
+    val seen: Set<Fragment> by lazy(LazyThreadSafetyMode.NONE) { parents.flatMapTo(linkedSetOf(this)) { it.seen } }
+}
+
 /**
  * How to compile a module, read from the [arguments] of the K2 command line.
  * An option that this compiler does not follow is declined, and so is a
@@ -62,6 +68,9 @@ class Options(arguments: List<String> = emptyList()) {
     val checksResults: Boolean
     val checksReceivers: Boolean
 
+    /** The source sets of a multiplatform module, each after those that it sees, so that the last is that of the JVM. Empty for any other module. */
+    val fragments: List<Fragment>
+
     init {
         val progressive = "-progressive" in arguments
         val markers = HashSet<String>()
@@ -81,6 +90,11 @@ class Options(arguments: List<String> = emptyList()) {
         var parameters = true
         var results = true
         var receivers = true
+        var multiplatform = false
+        val names = ArrayList<String>()
+        val homes = ArrayList<String>()
+        val edges = ArrayList<String>()
+        val common = ArrayList<String>()
         for (argument in arguments) {
             val value = argument.substringAfter('=', "")
             when (val name = argument.substringBefore('=')) {
@@ -104,6 +118,11 @@ class Options(arguments: List<String> = emptyList()) {
                 "-Xno-call-assertions" -> results = false
                 "-Xno-receiver-assertions" -> receivers = false
                 "-Xwarning-level" -> if (!value.endsWith(":warning") && !value.endsWith(":disabled")) decline("option $argument")
+                "-Xmulti-platform" -> multiplatform = true
+                "-Xfragments" -> names.addAll(value.split(','))
+                "-Xfragment-sources" -> homes.addAll(value.split(','))
+                "-Xfragment-refines" -> edges.addAll(value.split(','))
+                "-Xcommon-sources" -> common.addAll(value.split(','))
                 "-XXLanguage" -> decline("option $argument")
                 else -> {
                     val features = byOption[argument]
@@ -131,6 +150,36 @@ class Options(arguments: List<String> = emptyList()) {
         this.checksParameters = parameters
         this.checksResults = results
         this.checksReceivers = receivers
+        this.fragments = if (multiplatform) fragments(names, homes, edges, common) else emptyList()
+        if (!multiplatform && names.size + homes.size + edges.size + common.size > 0) decline("source sets of a module for one platform")
+    }
+
+    /** Puts the source sets in order. Of all that is unusual about them, K2 has something to say. */
+    private fun fragments(names: List<String>, homes: List<String>, edges: List<String>, common: List<String>): List<Fragment> {
+        // Without names there are the sources of all platforms and those of this one, which are the ones that no option mentions.
+        if (names.isEmpty()) {
+            if (homes.isNotEmpty() || edges.isNotEmpty()) decline("source sets without names")
+            val shared = Fragment("common", common.mapTo(HashSet()) { ClassPath.key(Path.of(it)) }, emptyList())
+            return listOf(shared, Fragment("", emptySet(), listOf(shared)))
+        }
+        if (names.toSet().size != names.size) decline("source sets of one name")
+        fun pair(text: String): Pair<String, String> {
+            val at = text.indexOf(':')
+            if (at < 0 || text.substring(0, at) !in names) decline("source set $text")
+            return text.substring(0, at) to text.substring(at + 1)
+        }
+        val sources = homes.map(::pair).groupBy({ it.first }) { ClassPath.key(Path.of(it.second)) }
+        if (sources.values.sumOf { it.size } != sources.values.flatten().toSet().size) decline("file in two source sets")
+        val above = edges.map(::pair).groupBy({ it.first }) { it.second }
+        val made = LinkedHashMap<String, Fragment>()
+        val open = HashSet<String>()
+        fun make(name: String): Fragment = made[name] ?: run {
+            if (name !in names || !open.add(name)) decline("order of the source sets")
+            Fragment(name, sources[name].orEmpty().toSet(), above[name].orEmpty().map(::make)).also { made[name] = it }
+        }
+        names.forEach(::make)
+        val leaf = made.values.singleOrNull { f -> made.values.none { f in it.parents } } ?: decline("several source sets for the platform")
+        return (made.values - leaf) + leaf
     }
 
     private fun java(value: String): Int = value.toIntOrNull()?.takeIf { it in OLDEST..NEWEST } ?: decline("JVM target $value")
