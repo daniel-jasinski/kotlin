@@ -84,9 +84,10 @@ The steps are:
    and Java. `Copies.kt` copies the classes in the body of a library's
    inline function, and drops the null checks of a lambda that the call
    leaves out. `Suspend.kt` marks the suspension points of a
-   coroutine as K2 does and gives the method to the transformer of K2,
-   which makes the state machine. A reference to a suspend function has
-   none: it hands its continuation over and returns what it gets.
+   coroutine as K2 does. `CodeFlow.kt` finds what the code needs at each
+   of them, and `StateMachine.kt` splits it there into the state machine
+   that K2 makes. A reference to a suspend function has none: it hands
+   its continuation over and returns what it gets.
 
 A new construct needs a rule for each way K2 can reject it. Without the
 rule, decline. A type that depends on inference can be open until the
@@ -425,18 +426,22 @@ that reason
   list or an empty collection. There each has a class of its own, and a call
   on a list that can be of many classes goes through a search in a table,
 * a `KindSet` holds kinds of nodes and tokens as bits,
-* a `Library` keeps the class files that it has read, and
+* a `Library` keeps the class files that it has read,
 * `ClassOut` writes the class files and `Frames` computes their frames in
   one loop over the finished code of a method, where the `ClassWriter` of
-  ASM follows each instruction as it comes and merges frames later.
+  ASM follows each instruction as it comes and merges frames later, and
+* `CodeFlow` follows the code of a coroutine with numbers in arrays, and
+  `StateMachine` writes it to the class file in one pass, where K2 changes
+  a list of instructions in many steps. K2's way took more than half of
+  the time for a module full of coroutines.
 
 `Parser` leaves a file with a syntax error or a rare form, such as
 `$$"text"` or a name with letters outside ASCII, to K2's parser, which
 reports the error. Of the files of the surveyed projects 1 in 90 goes
 there. See "Parser check".
 
-ASM still reads class files, and the coroutine transformer of K2 needs its
-trees. `ClassOut` declines what the compiler never writes. When a jump of a
+ASM still reads class files and holds the code of inline functions and
+coroutines until it is written. `ClassOut` declines what the compiler never writes. When a jump of a
 method is too far for two bytes, it writes the code again with `goto_w`.
 
 `perf stat` with the events `instructions` and `cycles` for the thread

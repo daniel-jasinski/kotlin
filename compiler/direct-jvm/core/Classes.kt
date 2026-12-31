@@ -887,9 +887,8 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         if (late) initializer = copy
         if (copy != null && (inline || travels)) copied.add(copy)
         var mv: MethodVisitor = copy ?: cw.visitMethod(flags, name, raw(desc), header?.signature, header?.throws)
-        var inMonitor = false
-        if (split != null) mv = Coroutines.split(mv, flags, name, raw(desc), header?.signature, this, split) { inMonitor = true }
         header?.write(mv)
+        val whole = if (split == null) null else mv.also { mv = MethodNode(Opcodes.API_VERSION, flags, name, raw(desc), null, null) }
         if (code != null) {
             mv.visitCode()
             val static = access and STATIC != 0
@@ -904,8 +903,8 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             )
             mv.visitMaxs(0, 0)
         }
+        if (whole != null) { StateMachine(mv as MethodNode, this, split!!).write(whole); mv = whole }
         mv.visitEnd()
-        if (inMonitor) decline("suspend call in a monitor")
         return copy
     }
 

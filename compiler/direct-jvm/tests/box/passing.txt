@@ -333,6 +333,7 @@ compiler/direct-jvm/testData/box/scopeMarkers.kt
 compiler/direct-jvm/testData/box/serializableLambdas.kt
 compiler/direct-jvm/testData/box/smartCastsAndClosures.kt
 compiler/direct-jvm/testData/box/starImportsAndLanguageClasses.kt
+compiler/direct-jvm/testData/box/statesOfCoroutines.kt
 compiler/direct-jvm/testData/box/subclassesOfJavaMaps.kt
 compiler/direct-jvm/testData/box/superAmongSeveralParents.kt
 compiler/direct-jvm/testData/box/suspendFunctionTypes.kt

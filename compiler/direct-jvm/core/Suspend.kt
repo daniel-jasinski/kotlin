@@ -1,14 +1,7 @@
 package org.jetbrains.kotlin.direct
 
-import org.jetbrains.kotlin.codegen.AbstractClassBuilder
-import org.jetbrains.kotlin.codegen.coroutines.CoroutineTransformerMethodVisitor
-import org.jetbrains.kotlin.codegen.state.JvmBackendConfig
-import org.jetbrains.kotlin.config.CompilerConfiguration
-import org.jetbrains.org.objectweb.asm.MethodVisitor
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type as AsmType
-import org.jetbrains.org.objectweb.asm.tree.AbstractInsnNode
-import org.jetbrains.org.objectweb.asm.tree.MethodNode
 
 internal const val CONTINUATION = "Lkotlin/coroutines/Continuation;"
 
@@ -55,40 +48,6 @@ internal class Suspension(private val frame: Frame?) {
         fun isOwn(e: Expr): Boolean = e.real.let { it is GetLocal && it.local === own || it is ThisRef && !frame.isLambda && it.owner === frame.symbol?.owner }
         for (r in receivers) if (restricts(r.type) && !isOwn(r)) decline("restricted suspend call")
         if (own != null && restricts(own.type) && receivers.none { r -> r.real.let { it is GetLocal && it.local === own } && restricts(r.type) }) decline("restricted suspend call")
-    }
-}
-
-/**
- * Splits a method at its suspension points. That is the transformer of K2
- * itself: the emitter marks the points as K2 does and the transformer turns
- * the method into a state machine, or leaves it if every point is a tail call.
- */
-internal object Coroutines {
-    /** The defaults of K2. Only what they say about coroutines has a use here. */
-    @OptIn(CompilerConfiguration.Internals::class)
-    private val config by lazy(LazyThreadSafetyMode.PUBLICATION) { JvmBackendConfig(CompilerConfiguration()) }
-
-    fun split(to: MethodVisitor, access: Int, name: String, desc: String, signature: String?, owner: ClassGen, split: Splitting, inMonitor: () -> Unit): MethodVisitor =
-        CoroutineTransformerMethodVisitor(
-            Tidy(to, access, name, desc, signature), access, name, desc, signature, null, owner.name,
-            obtainClassBuilderForCoroutineState = { split.state().let { gen -> object : AbstractClassBuilder.Concrete(gen.cw) { override fun getThisName() = gen.name } } },
-            isForNamedFunction = split.function,
-            reportSuspensionPointInsideMonitor = { inMonitor() },
-            lineNumber = split.line,
-            sourceFile = java.io.File(owner.file.ast.file).name,
-            config = config,
-            needDispatchReceiver = split.instance,
-            internalNameForDispatchReceiver = owner.name,
-            initialVarsCountByType = split.fields,
-        )
-}
-
-/** The transformer removes dead code and leaves the ranges of handlers around it, which can be empty then. The JVM accepts none of these. */
-private class Tidy(private val to: MethodVisitor, access: Int, name: String, desc: String, signature: String?) : MethodNode(Opcodes.API_VERSION, access, name, desc, signature, null) {
-    override fun visitEnd() {
-        super.visitEnd()
-        tryCatchBlocks.removeIf { b -> generateSequence(b.start as AbstractInsnNode?) { it.next }.takeWhile { it !== b.end }.none { it.opcode >= 0 } }
-        accept(to)
     }
 }
 
