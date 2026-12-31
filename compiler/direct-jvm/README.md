@@ -197,12 +197,31 @@ but not its exact bytes. The known differences are:
   type, or have only the type where K2 names the alias.
 * Metadata leaves out the JVM signature of a function where its types already
   give the same one, which K2 sometimes writes for an inferred alias.
+* Metadata names the alias of a parameter type in the underlying type of an
+  alias for a function type that suspends. K2 has the type itself there.
+* Metadata says of fewer properties that a constant initializes them.
+* The metadata of an override can ask callers to use its result where K2 sees
+  only the parents of an `expect` interface, which do not ask for that.
+* The field for a protected companion object is public.
 * The synthetic method for the defaults of a local function can have another
   number in its name.
 * An inline function that makes a class of its own is called when no lambda
   has to be expanded, so its library decides whether assertions are on.
 * A null that an unchecked cast hides in the type of a primitive can fail
   where K2 passes it on, or be passed on where K2 fails.
+
+K2 2.5.0 compiles a few programs into code that fails or that mixes up a
+value and its box. There is no right behavior to follow, so the compiler
+declines them:
+
+* An array of a type parameter bounded by a value class, and an inlined
+  lambda that takes or returns such a type. In a string template and in the
+  `toString` of a data class K2 shows the wrapped value of such a type,
+  which the compiler does as well.
+* A lambda that suspends and has 22 or more parameters.
+
+A lambda with more than 22 parameters works, but a cast of it to its own type
+or a check for that type throws an `AbstractMethodError`, as with K2.
 
 A build can use the classes where K2's would go, with these limits:
 

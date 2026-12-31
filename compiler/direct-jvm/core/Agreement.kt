@@ -111,6 +111,7 @@ internal class Agreement(private val there: Module, private val here: Module) {
         is Note -> b is Note && same(a, b)
         is EntryValue -> b is EntryValue && a.name == b.name && same(a.enum, b.enum)
         is ClassValue -> b is ClassValue && same(a.type, b.type)
+        is ClassName -> b is ClassName && a.name == b.name
         is UnsignedValue -> b is UnsignedValue && a.number == b.number
         is List<*> -> b is List<*> && a.size == b.size && a.indices.all { value(a[it], b[it]) }
         else -> a == b

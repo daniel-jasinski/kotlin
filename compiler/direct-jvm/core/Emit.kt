@@ -759,11 +759,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (p.jvmOwner == "kotlin/jvm/JvmClassMappingKt") mappedClass(e)?.let { return it }
         p.javaGetter?.let { return invoke(it, e.dispatch, null, emptyArray(), null, e.viaSuper, emptyList(), null) }
         checkInlined(p)
-        if (p.isEntryList) {
-            val (holder, field) = out.entryList(p.owner!!, cls)
-            mv.visitFieldInsn(Opcodes.GETSTATIC, holder, field, ENTRY_LIST)
-            return ENTRY_LIST
-        }
+        if (p.isEntryList) return entryList(p.owner!!, called = false)
         val owner = p.owner
         if (owner != null && (owner.id == "kotlin/Array" || owner.id in primitiveArrays) && p.name == "size") {
             gen(e.dispatch!!, desc(e.dispatch.type))
@@ -852,6 +848,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             else through(by.jvmName, by.isInterface, Access(opcode, holder, name, desc, if (opcode == Opcodes.INVOKESTATIC) desc else "(L${by.jvmName};" + desc.substring(1), itf))
         }
         if (static != null) return call(Opcodes.INVOKESTATIC, static.jvmName, static.isInterface, caller)
+        if (owner is FunctionClass && owner.packs) {
+            pack(owner.inputs)
+            return iface(owner.functions("invoke").single().jvmOwner, name, PACKED)
+        }
         if (dispatch == null || owner == null || s.onValue) return call(Opcodes.INVOKESTATIC, holder, owner?.isInterface == true, caller)
         if (viaSuper) {
             val parent = (dispatch as SuperRef).parent.symbol
@@ -867,6 +867,15 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         } else if (owner.id == "kotlin/Cloneable") call(Opcodes.INVOKEVIRTUAL, "java/lang/Object", false, caller)
         else if (owner.id == "kotlin/Array" || owner.id in primitiveArrays) call(Opcodes.INVOKEVIRTUAL, "java/lang/Object", false, caller)
         else (if (caller != null) owner else receiverClass(dispatch, owner)).let { c -> call(if (c.isInterface) Opcodes.INVOKEINTERFACE else Opcodes.INVOKEVIRTUAL, c.jvmName, c.isInterface, caller) }
+    }
+
+    /** Puts the [count] objects on the stack into an array. */
+    private fun pack(count: Int) {
+        val slots = IntArray(count)
+        for (i in slots.indices.reversed()) { slots[i] = alloc(OBJECT); store(OBJECT, slots[i]) }
+        int(count)
+        type(Opcodes.ANEWARRAY, "java/lang/Object")
+        for (i in slots.indices) { op(Opcodes.DUP); int(i); load(OBJECT, slots[i]); op(Opcodes.AASTORE) }
     }
 
     /** Changes the arguments on the stack from the types of one method to those of another. */
@@ -1206,7 +1215,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (a != null) return arg(a, type ?: p.type, desc, p.type)
         if (p.vararg != null && !p.default) {
             int(0)
-            newArray(raw(type?.let { desc(it) } ?: desc).substring(1))
+            newArrayOf(type ?: p.type, type?.let { desc(it) } ?: desc)
         } else default(desc)
     }
 
@@ -1502,11 +1511,22 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun arrayStore(element: String) = op(when (element) { "Z", "B" -> Opcodes.BASTORE; "C" -> Opcodes.CASTORE; "S" -> Opcodes.SASTORE; "I" -> Opcodes.IASTORE; "J" -> Opcodes.LASTORE; "F" -> Opcodes.FASTORE; "D" -> Opcodes.DASTORE; else -> Opcodes.AASTORE })
     private fun arrayLoad(element: String) = op(when (element) { "Z", "B" -> Opcodes.BALOAD; "C" -> Opcodes.CALOAD; "S" -> Opcodes.SALOAD; "I" -> Opcodes.IALOAD; "J" -> Opcodes.LALOAD; "F" -> Opcodes.FALOAD; "D" -> Opcodes.DALOAD; else -> Opcodes.AALOAD })
 
+    /** Marks a new array with the elements [t] if a reified parameter of the function being written decides what they are. */
+    private fun markElement(t: Type) {
+        var inner = settled(t)
+        var depth = 0
+        while (inner is ClassType && inner.symbol.id == "kotlin/Array") {
+            inner = settled(inner.args[0].takeIf { it.variance != Variance.STAR }?.type ?: return)
+            depth++
+        }
+        if (inner is ParamType && inner.param.reified) marker(0, "[".repeat(depth) + inner.param.name + if (settled(t).nullable) "?" else "")
+    }
+
     /** A new array whose element type can be a reified parameter of the function being written. */
     private fun newArrayOf(array: Type, desc: String) {
         val t = given(array)
         val element = t.classType?.args?.singleOrNull()?.type
-        if (element is ParamType && element.param.reified) marker(0, element)
+        if (element != null) markElement(element)
         newArray(raw(if (t === settled(array)) desc else desc(t)).substring(1))
     }
 
@@ -1516,10 +1536,12 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (isPrimitive(d)) mv.visitFieldInsn(Opcodes.GETSTATIC, boxOf(d), "TYPE", "Ljava/lang/Class;") else mv.visitLdcInsn(AsmType.getType(d))
     }
 
-    fun marker(kind: Int, t: ParamType) {
+    fun marker(kind: Int, t: ParamType) = marker(kind, t.param.name + if (t.nullable) "?" else "")
+
+    private fun marker(kind: Int, name: String) {
         if (cls.travels) cls.reifies = true
         int(kind)
-        mv.visitLdcInsn(t.param.name + if (t.nullable) "?" else "")
+        mv.visitLdcInsn(name)
         intrinsics("reifiedOperationMarker", "(ILjava/lang/String;)V")
     }
 
@@ -1538,6 +1560,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val element = raw(d).substring(1)
         // The items of an array of unsigned numbers are stored without their boxes.
         val item = if (isMarked(d)) desc(e.element) else element
+        // K2 stores them without their boxes.
+        if (isGenericValue(e.element)) decline("array of a type parameter bounded by a value class")
         if (e.spread.none { it }) {
             int(e.items.size)
             newArrayOf(e.type, d)
@@ -1833,9 +1857,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             if (x is Cast && isMarked(desc(x.value.type))) decline("cast of a value class in a string")
             flush()
             val t = settled(x.type)
-            val own = if (isUnit(t)) UNIT else physical(x)
+            // K2 shows what the value wraps, as if there were no class.
+            val bare = isGenericValue(t) && valueType(t)?.symbol?.id !in unsignedIntegers
+            if (bare && t !is ParamType) decline("type parameter bounded by a value class in a string")
+            val own = if (isUnit(t)) UNIT else physical(x).let { if (bare) raw(it) else it }
+            if (bare) gen(x, desc(t))
             var d = if (isPrimitive(own) || own == "Ljava/lang/String;") own else OBJECT
-            if (d == OBJECT && unboxedOf(own) != null) gen(x, own) else gen(x, d)
+            if (bare) Unit else if (d == OBJECT && unboxedOf(own) != null) gen(x, own) else gen(x, d)
             // The text of a value class comes from a function of the class, which runs at once.
             if (isMarked(own) && t.classType?.symbol?.id !in unsignedIntegers) { static("java/lang/String", "valueOf", "($OBJECT)Ljava/lang/String;"); d = "Ljava/lang/String;" }
             params.append(d)
@@ -1861,7 +1889,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         when {
             x is Concat -> for (p in x.parts) flatten(p, into)
             x is Call && isStringPlus(x) -> { flatten(x.dispatch ?: x.receiver!!, into); flatten(x.args[0]!!, into) }
-            x is Call && isToString(x) -> flatten(x.dispatch ?: x.receiver!!, into)
+            x is Call && isToString(x) && !isGenericValue((x.dispatch ?: x.receiver!!).type) -> flatten(x.dispatch ?: x.receiver!!, into)
             else -> into.add(x)
         }
     }
@@ -2323,8 +2351,9 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         // The interface passes an object where its own type is a type parameter. A value class arrives in its box.
         val own = params.indices.map { i -> descOf(params[i].type).let { if (isMarked(it) && !isMarked(erasedParams[i])) boxed(it) else it } }
         val heavy = e.sam == null && out.module.options.lambdaClasses
-        if (suspends && (travels || symbol.unboxedResult() != null)) decline("suspend functional interface")
-        if (suspends || travels || heavy || e.sam != null && out.module.options.samClasses) {
+        val packs = (target.symbol as? FunctionClass)?.packs == true
+        if (suspends && symbol.unboxedResult() != null) decline("suspend functional interface")
+        if (suspends || travels || heavy || packs || e.sam != null && out.module.options.samClasses) {
             val spec = "(${own.joinToString("")}" + (if (suspends) CONTINUATION else "") + ")" + if (suspends) back else if (isUnit(result)) NONE else if (e.sam == null) { if (result.isClass("kotlin/Nothing")) VOID else boxed(back) } else back
             val outer = if (body.usesThis) body.cls ?: env.self!!.cls else null
             val fields = body.captures.map { travel(it) }
@@ -2524,6 +2553,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
      * may be inlined, so K2 has to know the lambda of every such parameter.
      */
     private fun checkHanded(e: Call, plan: Plan, captured: (Int) -> Boolean) {
+        for ((i, a) in e.args.withIndex()) if (plan.inlined[i]) {
+            val l = a?.real as? LambdaExpr ?: continue
+            // K2 mixes up such a value and its box where it puts the lambda into the code around it.
+            if (settled(l.type).classType!!.args.any { isGenericValue(it.type) }) decline("inlined lambda with a type parameter bounded by a value class")
+        }
         if (!travels || !e.args.any { a -> (a?.real as? GetLocal)?.local.let { it != null && it.inlineable && env.lambda(it) == null } }) return
         for ((i, p) in e.fn.params.withIndex()) {
             if (plan.inlined[i] || p.noinline || p.type.classType?.symbol?.isSuspendFunction != true || !captured(i)) continue
@@ -2618,6 +2652,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             types.add(e.paramTypes.getOrNull(i) ?: f.params[i].type)
         }
         if (e.receiver != null && before == f.params.size) { arguments.add(e.receiver); types.add(e.receiverType ?: f.receiver) }
+        // K2 takes the boxes in the array for what they wrap.
+        for (t in types) if (t != null && (settled(t) as? ClassType)?.let { it.symbol.id == "kotlin/Array" && isGenericValue(it.args[0].type) } == true) decline("array of a type parameter bounded by a value class")
         val inlined = BooleanArray(arguments.size) { it >= shift && plan.inlined[it - shift] }
         val defaults = f.params.indices.any { e.args[it] == null && f.params[it].default }
         if (f.isSuspend) {
@@ -2809,8 +2845,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                                 if (insn.name == "reifiedOperationMarker") {
                                     val name = node.instructions[i - 1].constant as? String ?: decline("reified marker")
                                     kind = node.instructions[i - 2].constant as? Int ?: decline("reified marker")
-                                    val t = reified[name.removeSuffix("?")] ?: decline("reified marker")
-                                    pending = if (name.endsWith("?")) t.with(true) else t
+                                    pending = out.module.library.marked(name, kind, reified) ?: decline("reified marker")
                                     op(Opcodes.POP2)
                                     continue
                                 }
@@ -2818,6 +2853,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                                 if (isParameterCheck(insn) && gone(top(1))) { op(Opcodes.POP); continue }
                             }
                             if (insn.name == "invoke" && insn.owner.startsWith("kotlin/jvm/functions/Function")) {
+                                if (insn.desc == PACKED) decline("large function type")
                                 val arity = AsmType.getArgumentCount(insn.desc)
                                 val callee = top(arity)
                                 if (gone(callee)) {
@@ -2873,7 +2909,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             return if (opcode == Opcodes.LDC) mv.visitLdcInsn(AsmType.getObjectType(name)) else type(opcode, name)
         }
         when (kind) {
-            0 -> newArray(reference(t))
+            0 -> { markElement(t); newArray(reference(t)) }
             1 -> {
                 if (!admitsNull(t)) {
                     op(Opcodes.DUP)
@@ -2986,6 +3022,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 instanceOf(ClassType(out.module.library.classOrNull("kotlin/Array")!!, listOf(Arg(Variance.INV, e.typeArgs[0])), false))
                 return "Z"
             }
+            if (f.isEnumEntries) {
+                val c = (given(e.typeArgs[0]) as? ClassType)?.symbol?.takeIf { it.kind == ClassKind.ENUM } ?: decline("intrinsic enumEntries")
+                val all = c.staticProperties("entries").singleOrNull() ?: decline("intrinsic enumEntries")
+                return if (all.isEntryList) entryList(c, called = true) else getProp(GetProp(all, null, null, e.type))
+            }
             val name = f.intrinsic ?: return null
             return topLevel(e, name)
         }
@@ -2996,6 +3037,13 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             return concat(e)
         }
         return null
+    }
+
+    /** Pushes the list of the constants of an enum class that has none itself. */
+    private fun entryList(c: ClassSymbol, called: Boolean): String {
+        val (holder, field) = out.entryList(c, cls, called)
+        mv.visitFieldInsn(Opcodes.GETSTATIC, holder, field, ENTRY_LIST)
+        return ENTRY_LIST
     }
 
     private fun topLevel(e: Call, name: String): String {

@@ -192,6 +192,7 @@ compiler/direct-jvm/testData/box/realCode/shapes95.kt
 compiler/direct-jvm/testData/box/realCode/shapes97.kt
 compiler/direct-jvm/testData/box/realCode/shapes99.kt
 compiler/direct-jvm/testData/box/reifiedCasts.kt
+compiler/direct-jvm/testData/box/reifiedElementsAcrossModules.kt
 compiler/direct-jvm/testData/box/reifiedValues.kt
 compiler/direct-jvm/testData/box/repeatedAnnotations.kt
 compiler/direct-jvm/testData/box/serializableLambdas.kt
@@ -246,6 +247,7 @@ compiler/testData/codegen/box/callableReference/adaptedReferences/suspendConvers
 compiler/testData/codegen/box/callableReference/arrayConstructor.kt
 compiler/testData/codegen/box/callableReference/bound/genericBoundPropertyAsCrossinline.kt
 compiler/testData/codegen/box/callableReference/bound/kt44636_localExtension.kt
+compiler/testData/codegen/box/callableReference/funInterfaceConstructor/funInterfaceConstructorEquality.kt
 compiler/testData/codegen/box/callableReference/function/genericCallableReferencesWithOverload.kt
 compiler/testData/codegen/box/callableReference/inlineArrayConstructors.kt
 compiler/testData/codegen/box/callableReference/kt46902.kt
@@ -290,6 +292,7 @@ compiler/testData/codegen/box/closures/subclosuresWithinInitializers.kt
 compiler/testData/codegen/box/collections/clashWithInternalMapMethod.kt
 compiler/testData/codegen/box/companion/delegatedPropertyOnCompanion.kt
 compiler/testData/codegen/box/companion/inlineFunctionCompanionPropertyAccess.kt
+compiler/testData/codegen/box/companion/protectedConstValFromSuperCompanion.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/adaptedSuspendFunctionReference.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/classInObject.kt
 compiler/testData/codegen/box/compileKotlinAgainstKotlin/companionObjectInEnum.kt
@@ -702,6 +705,8 @@ compiler/testData/codegen/box/inlineClasses/anonymousObjectAsDefaultParam.kt
 compiler/testData/codegen/box/inlineClasses/anonymousObjectAsDefaultParamFull.kt
 compiler/testData/codegen/box/inlineClasses/anonymousObjectAsDefaultParamSingleFile.kt
 compiler/testData/codegen/box/inlineClasses/boundCallableReferencePassedToInlineFunction.kt
+compiler/testData/codegen/box/inlineClasses/boundCallableReferencePassedToInlineFunctionGeneric.kt
+compiler/testData/codegen/box/inlineClasses/boundCallableReferencePassedToInlineFunctionGeneric2.kt
 compiler/testData/codegen/box/inlineClasses/boxUnboxOfInlineClassForCapturedVars.kt
 compiler/testData/codegen/box/inlineClasses/boxUnboxOfInlineClassForCapturedVarsGeneric.kt
 compiler/testData/codegen/box/inlineClasses/checkBoxUnboxOfArgumentsOnInlinedFunctions.kt
@@ -1155,6 +1160,8 @@ compiler/testData/codegen/box/regressions/kt2470.kt
 compiler/testData/codegen/box/regressions/kt39088.kt
 compiler/testData/codegen/box/regressions/kt68727.kt
 compiler/testData/codegen/box/regressions/noCapturingForTypesWithTypeVariables.kt
+compiler/testData/codegen/box/reified/arraysReification/jaggedArray.kt
+compiler/testData/codegen/box/reified/arraysReification/jaggedDeep.kt
 compiler/testData/codegen/box/reified/callChain.kt
 compiler/testData/codegen/box/reified/capture.kt
 compiler/testData/codegen/box/reified/checkcast.kt
@@ -1218,6 +1225,7 @@ compiler/testData/codegen/box/syntheticAccessors/accessorForAbstractProtected.kt
 compiler/testData/codegen/box/syntheticAccessors/accessorForGenericMethod.kt
 compiler/testData/codegen/box/syntheticAccessors/accessorForGenericMethodWithDefaults.kt
 compiler/testData/codegen/box/syntheticAccessors/accessorForProtected.kt
+compiler/testData/codegen/box/syntheticAccessors/accessorForProtectedInvokeVirtual.kt
 compiler/testData/codegen/box/syntheticAccessors/accessorForProtectedPropertyReference.kt
 compiler/testData/codegen/box/syntheticAccessors/functionsWithDefaultValues/extensionFunction.kt
 compiler/testData/codegen/box/syntheticAccessors/functionsWithDefaultValues/extensionFunctionCrossModuleCase.kt
@@ -1776,10 +1784,12 @@ compiler/testData/codegen/boxInline/noInline/noInlineLambdaChain.kt
 compiler/testData/codegen/boxInline/noInline/noInlineLambdaChainWithCapturedInline.kt
 compiler/testData/codegen/boxInline/noInline/withoutInline.kt
 compiler/testData/codegen/boxInline/nonLocalReturns/fromArrayGenerator.kt
+compiler/testData/codegen/boxInline/nonLocalReturns/fromArrayGeneratorCatch.kt
 compiler/testData/codegen/boxInline/nonLocalReturns/fromArrayGeneratorNested.kt
 compiler/testData/codegen/boxInline/nonLocalReturns/fromArrayGeneratorWithCapture.kt
 compiler/testData/codegen/boxInline/nonLocalReturns/fromArrayGeneratorWithCatch.kt
 compiler/testData/codegen/boxInline/nonLocalReturns/fromArrayGeneratorWithFinally.kt
+compiler/testData/codegen/boxInline/nonLocalReturns/fromArrayGeneratorWithFinallyX2.kt
 compiler/testData/codegen/boxInline/nonLocalReturns/fromArrayGeneratorWithFinallyX2_2.kt
 compiler/testData/codegen/boxInline/nonLocalReturns/fromInterfaceDefaultGetter.kt
 compiler/testData/codegen/boxInline/nonLocalReturns/kt5199.kt

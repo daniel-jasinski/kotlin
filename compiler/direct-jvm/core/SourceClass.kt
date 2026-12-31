@@ -42,6 +42,9 @@ class SourceClass(
         else if (outer != null) (outer as SourceClass).stand?.let { it.nested(name) ?: decline("expect member without actual") }
         else module.standing(id)
     }
+
+    /** The JVM knows the class as a record. */
+    val record: Boolean by lazy(LazyThreadSafetyMode.NONE) { data && ast.children(ast.child(node, MODIFIER_LIST), ANNOTATION_ENTRY).any { annotationName(ast, it) == "JvmRecord" } }
     override val value: Boolean = has(KW_VALUE) || has(KW_INLINE)
     val isInlineClass: Boolean = has(KW_INLINE)
     override val companionObject: Boolean = has(KW_COMPANION)
@@ -79,7 +82,7 @@ class SourceClass(
         if (holding) decline("value class that holds itself")
         holding = true
         val t = primary?.params?.singleOrNull()?.type ?: decline("value class with several fields")
-        t.classType?.symbol?.underlying
+        valueType(t)?.symbol?.underlying
         holding = false
         t
     }
@@ -146,8 +149,10 @@ class SourceClass(
             if (type !is ClassType || type.nullable || type.args.any { it.variance != Variance.INV }) decline("supertype")
             if (type.symbol.isInterface && ast.kind(entry) == SUPER_TYPE_CALL_ENTRY) decline("constructor call of an interface")
             if (type.symbol is FunctionClass && (type.ext || type.contexts > 0)) decline("extension function supertype")
+            if (type.symbol.id == RECORD) decline("record as a supertype")
             list.add(type)
         }
+        if (record) list.add(0, (module.library.classOrNull(RECORD) ?: decline("record without its superclass")).plain(false))
         resolving = false
         checkSupertypes(list)
         if (list.none { !it.symbol.isInterface }) { implicitAny = true; list.add(0, Builtins.any) }

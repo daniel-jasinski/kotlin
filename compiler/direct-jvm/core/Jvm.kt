@@ -93,6 +93,20 @@ internal fun classesOf(t: Type): List<ClassSymbol> = when (t) {
     is LitType, is VarType -> emptyList()
 }
 
+/** The bound that says what the JVM knows of a type parameter. */
+private fun erasure(p: TypeParam): Type = p.bounds.firstOrNull { it is ClassType && !it.symbol.isInterface || it is ParamType } ?: p.bounds.firstOrNull() ?: Builtins.anyOrNull
+
+/** The value class that a value of the type is of, also if the type is a parameter that has one as its bound. */
+internal fun valueType(type: Type): ClassType? = when (val t = settled(type)) {
+    is ClassType -> t.takeIf { it.symbol.value }
+    is FlexType -> valueType(t.lower)
+    is ParamType -> valueType(erasure(t.param))?.let { if (t.nullable) it.with(true) as ClassType else it }
+    else -> null
+}
+
+/** Whether only the bound of a type parameter says that a value of the type is of a value class and has no box. */
+internal fun isGenericValue(type: Type): Boolean = settled(type).classType == null && isMarked(descOf(type))
+
 /** The JVM type of a value. */
 internal fun descOf(type: Type): String = type.desc ?: jvmDesc(settled(type)).also { if (!type.mentionsVar()) type.desc = it }
 
@@ -100,10 +114,9 @@ private fun jvmDesc(t: Type): String {
     return when (t) {
         is ClassType -> classDesc(t)
         is ParamType -> {
-            val bound = t.param.bounds.firstOrNull { it.let { b -> b is ClassType && !b.symbol.isInterface || b is ParamType } } ?: t.param.bounds.firstOrNull() ?: Builtins.anyOrNull
-            val desc = descOf(bound)
-            if (bound.classType?.symbol?.value == true) decline("type parameter bounded by a value class")
-            if (t.nullable) boxed(desc) else desc
+            // One that can only be of a value class is held as that.
+            val value = if (t.nullable) valueType(t) else null
+            if (value != null) descOf(value) else descOf(erasure(t.param)).let { if (t.nullable) boxed(it) else it }
         }
         is FlexType -> boxed(descOf(t.lower))
         is LitType -> descOf(t.default())
@@ -136,7 +149,7 @@ private fun classDesc(t: ClassType): String {
 internal fun heldDesc(c: ClassSymbol): String = raw(descOf(c.underlying ?: decline("value class without a field")))
 
 /** Whether null can be a value of the field of a value class. */
-internal fun holdsNull(c: ClassSymbol): Boolean = c.underlying!!.let { t -> admitsNull(t) || t.classType?.symbol?.takeIf { it.value }?.let { holdsNull(it) } == true }
+internal fun holdsNull(c: ClassSymbol): Boolean = c.underlying!!.let { t -> admitsNull(t) || valueType(t)?.let { holdsNull(it.symbol) } == true }
 
 /** `this` in the members of a value class. */
 internal fun selfDesc(c: ClassSymbol): String = "$MARK${c.jvmName};${heldDesc(c)}"
@@ -272,12 +285,11 @@ internal fun accessor(p: PropertySymbol, base: String, setter: Boolean): Accesso
  * `Result`, or the [result] of a member.
  */
 internal fun hash(params: List<Type>, result: Type?, suspends: Boolean = false): String? {
-    fun valueOf(t: Type): ClassType? = settled(t).classType?.takeIf { it.symbol.value }
-    val back = result?.let(::valueOf)
-    if (back == null && params.none { p -> valueOf(p)?.let { it.symbol.id != "kotlin/Result" } == true }) return null
+    val back = result?.let(::valueType)
+    if (back == null && params.none { p -> valueType(p)?.let { it.symbol.id != "kotlin/Result" } == true }) return null
     val text = StringBuilder()
     fun add(t: ClassType?) { if (t == null) text.append('_') else text.append('L').append(t.symbol.id.removePrefix("/").replace('/', '.')).append(if (t.nullable) "?" else "").append(';') }
-    for (p in params) add(valueOf(p))
+    for (p in params) add(valueType(p))
     if (suspends) add(null)
     if (back != null) { text.append(':'); add(back) }
     val digest = java.security.MessageDigest.getInstance("MD5").digest(text.toString().toByteArray()).copyOfRange(0, 5)
@@ -286,17 +298,16 @@ internal fun hash(params: List<Type>, result: Type?, suspends: Boolean = false):
 
 /** Whether Java must not see the constructor, because a call could confuse the value classes of its parameters. */
 internal val FunctionSymbol.isHiddenConstructor: Boolean get() =
-    isConstructor && origin != Origin.JAVA && !owner!!.value && visibility != Visibility.PRIVATE && params.any { p -> settled(p.type).classType?.symbol?.let { it.value && it.id != "kotlin/Result" } == true }
+    isConstructor && origin != Origin.JAVA && !owner!!.value && visibility != Visibility.PRIVATE && params.any { p -> valueType(p.type)?.let { it.symbol.id != "kotlin/Result" } == true }
 
 /** Marks what a descriptor from a class file says about value classes only by its Kotlin types. */
 private fun marked(desc: String, types: List<Type>, result: Type?): String {
     fun mark(d: String, t: Type): String {
-        val c = settled(t).classType ?: return d
-        if (!c.symbol.value) return d
+        val c = valueType(t) ?: return d
         val m = descOf(c)
         return if (raw(m) == d && isMarked(m)) m else if (d == boxed(m)) d else decline("shape of a value class")
     }
-    if (types.none { settled(it).classType?.symbol?.value == true } && result?.let { settled(it).classType?.symbol?.value } != true) return desc
+    if (types.none { valueType(it) != null } && result?.let(::valueType) == null) return desc
     val back = desc.substringAfter(')')
     return paramDescs(desc).withIndex().joinToString("", "(", ")") { (i, d) -> types.getOrNull(i)?.let { mark(d, it) } ?: d } + if (result == null) back else mark(back, result)
 }
@@ -365,14 +376,15 @@ internal fun annotationDesc(t: Type): String? {
 /** The method that carries the annotations of a property. */
 internal fun annotationsName(p: PropertySymbol): String {
     val part = if (p.visibility == Visibility.PRIVATE) p.partSuffix else ""
-    return (p.getter?.name?.removeSuffix(part) ?: org.jetbrains.kotlin.load.java.JvmAbi.getterName(p.name)) + "\$annotations" + part
+    // The end that a value class gives to the names of its members is not for this one.
+    return (p.getter?.name?.removeSuffix(part)?.let { if (p.onValue) it.removeSuffix("-impl") else it } ?: org.jetbrains.kotlin.load.java.JvmAbi.getterName(p.name)) + "\$annotations" + part
 }
 
 /** What the name of a private member has at its end where several files share a class. */
 internal val CallableSymbol.partSuffix: String get() = file?.takeIf { it.multifile != null && owner == null }?.let { "$" + it.facade.substringAfterLast('/') } ?: ""
 internal fun annotationsDesc(p: PropertySymbol) = "(" + p.inputs.joinToString("") { descOf(it) } + ")V"
 internal fun setterDesc(p: PropertySymbol): String = p.setter?.desc?.let { d -> if (p.origin == Origin.KOTLIN) marked(d, listOfNotNull(if (p.onValue) p.owner!!.self else null) + p.inputs + p.type, null) else d } ?: ("(" + (if (p.onValue) selfDesc(p.owner!!) else "") + p.inputs.joinToString("") { descOf(it) } + descOf(p.type) + ")V")
-internal fun fieldDesc(p: PropertySymbol): String = p.fieldDesc?.let { d -> if (p.origin == Origin.KOTLIN && settled(p.type).classType?.symbol?.value == true) marked("()$d", emptyList(), p.type).substring(2) else d } ?: descOf(p.type)
+internal fun fieldDesc(p: PropertySymbol): String = p.fieldDesc?.let { d -> if (p.origin == Origin.KOTLIN && valueType(p.type) != null) marked("()$d", emptyList(), p.type).substring(2) else d } ?: descOf(p.type)
 
 private const val DESCRIPTORS = 1 shl 16
 private val split = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
@@ -442,4 +454,14 @@ internal class Hierarchy(private val module: Module) {
             library.classFile(name)?.let { Node(it.superName, it.interfaces, it.access and 0x200 != 0) } ?: Unit
         } as? Node
     }
+}
+
+/** The type behind the [name] in the mark of a reified operation, where each `[` stands for an array and [types] has the arguments of the call. */
+internal fun Library.marked(name: String, kind: Int, types: Map<String, Type>): Type? {
+    val depth = name.indexOfFirst { it != '[' }
+    // K2 marks arrays of a parameter where it makes an array of them, and hides their elements elsewhere.
+    if (depth > 0 && kind != 0) decline("mark for an array of a type parameter")
+    var t = types[name.substring(depth).removeSuffix("?")] ?: return null
+    repeat(depth) { t = ClassType(classOrNull("kotlin/Array")!!, listOf(Arg(Variance.INV, t)), false) }
+    return if (name.endsWith("?")) t.with(true) else t
 }

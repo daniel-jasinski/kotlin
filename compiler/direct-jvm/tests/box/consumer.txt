@@ -104,6 +104,7 @@ compiler/direct-jvm/testData/box/realCode/shapes95.kt
 compiler/direct-jvm/testData/box/realCode/shapes97.kt
 compiler/direct-jvm/testData/box/realCode/shapes99.kt
 compiler/direct-jvm/testData/box/reifiedCasts.kt
+compiler/direct-jvm/testData/box/reifiedElementsAcrossModules.kt
 compiler/direct-jvm/testData/box/reifiedValues.kt
 compiler/direct-jvm/testData/box/repeatedAnnotations.kt
 compiler/direct-jvm/testData/box/suspendInterfaces.kt
@@ -161,6 +162,7 @@ compiler/testData/codegen/box/callableReference/bound/companionObjectReceiverInh
 compiler/testData/codegen/box/callableReference/bound/genericBoundPropertyAsCrossinline.kt
 compiler/testData/codegen/box/callableReference/bound/kt44636_localExtension.kt
 compiler/testData/codegen/box/callableReference/equality/conversionCombinations.kt
+compiler/testData/codegen/box/callableReference/funInterfaceConstructor/funInterfaceConstructorEquality.kt
 compiler/testData/codegen/box/callableReference/function/genericCallableReferencesWithNullableTypes.kt
 compiler/testData/codegen/box/callableReference/function/genericCallableReferencesWithOverload.kt
 compiler/testData/codegen/box/callableReference/inlineArrayConstructors.kt
@@ -326,6 +328,7 @@ compiler/testData/codegen/box/coroutines/epam.kt
 compiler/testData/codegen/box/coroutines/featureIntersection/callableReference/function/genericCallableReferencesWithNullableTypes.kt
 compiler/testData/codegen/box/coroutines/featureIntersection/callableReference/longArgs.kt
 compiler/testData/codegen/box/coroutines/featureIntersection/funInterface/kt47549.kt
+compiler/testData/codegen/box/coroutines/featureIntersection/funInterface/kt49294.kt
 compiler/testData/codegen/box/coroutines/featureIntersection/funInterface/kt50950.kt
 compiler/testData/codegen/box/coroutines/featureIntersection/inlineSuspendFinally.kt
 compiler/testData/codegen/box/coroutines/featureIntersection/suspendFunctionIsAs.kt
@@ -347,6 +350,7 @@ compiler/testData/codegen/box/coroutines/kt24135.kt
 compiler/testData/codegen/box/coroutines/kt30858.kt
 compiler/testData/codegen/box/coroutines/kt45377.kt
 compiler/testData/codegen/box/coroutines/kt49317.kt
+compiler/testData/codegen/box/coroutines/kt51530.kt
 compiler/testData/codegen/box/coroutines/kt55494.kt
 compiler/testData/codegen/box/coroutines/multiModule/inheritFromAnotherModule.kt
 compiler/testData/codegen/box/coroutines/multiModule/inlineCrossModule.kt
@@ -373,6 +377,7 @@ compiler/testData/codegen/box/coroutines/suspendLambdaWithArgumentRearrangement.
 compiler/testData/codegen/box/coroutines/tailCallOptimizations/crossinline.kt
 compiler/testData/codegen/box/coroutines/tailCallOptimizations/innerObjectRetransformation.kt
 compiler/testData/codegen/box/coroutines/tryFinallyInsideInlineLambda.kt
+compiler/testData/codegen/box/coroutines/unsafeTransform.kt
 compiler/testData/codegen/box/coroutines/varSpilling/fakeInlinerVariables.kt
 compiler/testData/codegen/box/coroutines/varSpilling/refinedIntTypesAnalysis.kt
 compiler/testData/codegen/box/dataClasses/fromOtherModule.kt
@@ -620,6 +625,7 @@ compiler/testData/codegen/box/inlineClasses/anonymousObjectAsDefaultParamFull.kt
 compiler/testData/codegen/box/inlineClasses/anonymousObjectAsDefaultParamSingleFile.kt
 compiler/testData/codegen/box/inlineClasses/boundCallableReferencePassedToInlineFunction.kt
 compiler/testData/codegen/box/inlineClasses/boundCallableReferencePassedToInlineFunctionGeneric.kt
+compiler/testData/codegen/box/inlineClasses/boundCallableReferencePassedToInlineFunctionGeneric2.kt
 compiler/testData/codegen/box/inlineClasses/boxUnboxOfInlineClassForCapturedVars.kt
 compiler/testData/codegen/box/inlineClasses/boxUnboxOfInlineClassForCapturedVarsGeneric.kt
 compiler/testData/codegen/box/inlineClasses/checkBoxUnboxOfArgumentsOnInlinedFunctions.kt
@@ -960,6 +966,8 @@ compiler/testData/codegen/box/regressions/kt2470.kt
 compiler/testData/codegen/box/regressions/kt39088.kt
 compiler/testData/codegen/box/regressions/kt68727.kt
 compiler/testData/codegen/box/regressions/noCapturingForTypesWithTypeVariables.kt
+compiler/testData/codegen/box/reified/arraysReification/jaggedArray.kt
+compiler/testData/codegen/box/reified/arraysReification/jaggedDeep.kt
 compiler/testData/codegen/box/reified/callChain.kt
 compiler/testData/codegen/box/reified/callableReferenceInlinedFun.kt
 compiler/testData/codegen/box/reified/callableReferenceInlinedFunFromOtherModule.kt
@@ -1264,6 +1272,7 @@ compiler/testData/codegen/boxInline/argumentOrder/lambdaMigrationInClass.kt
 compiler/testData/codegen/boxInline/argumentOrder/simple.kt
 compiler/testData/codegen/boxInline/argumentOrder/simpleInClass.kt
 compiler/testData/codegen/boxInline/argumentOrder/varargAndDefaultParametersWithCorrectOrder.kt
+compiler/testData/codegen/boxInline/arrayConstructors/nonLocalReturns.kt
 compiler/testData/codegen/boxInline/arrayConvention/simpleAccess.kt
 compiler/testData/codegen/boxInline/arrayConvention/simpleAccessInClass.kt
 compiler/testData/codegen/boxInline/arrayConvention/simpleAccessWithDefault.kt
@@ -1678,6 +1687,7 @@ compiler/testData/codegen/boxInline/property/kt22649.kt
 compiler/testData/codegen/boxInline/property/property.kt
 compiler/testData/codegen/boxInline/property/simple.kt
 compiler/testData/codegen/boxInline/property/simpleExtension.kt
+compiler/testData/codegen/boxInline/reified/arrayConstructor.kt
 compiler/testData/codegen/boxInline/reified/arrayOf.kt
 compiler/testData/codegen/boxInline/reified/capturedLambda.kt
 compiler/testData/codegen/boxInline/reified/capturedLambda2.kt

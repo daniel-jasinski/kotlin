@@ -247,9 +247,10 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
     }
 
     /** An initializer that is resolved ahead must not matter for which properties have a value where. */
-    private fun settled(r: BodyResolver, before: Set<Any>) {
+    private fun settled(r: BodyResolver, frame: Frame, before: Set<Any>) {
         val touched = r.currentFlow.touched - before
-        if (r.currentFlow.dead || touched.any { it !is PropertySymbol || !it.isVar || !it.initialized() }) decline("initializer with side effects on values")
+        // No other property of a file depends on whether an initializer ever gives a value.
+        if (r.currentFlow.dead && frame.owner != null || touched.any { it !is PropertySymbol || !it.isVar || !it.initialized() }) decline("initializer with side effects on values")
     }
 
     /** Resolves an initializer ahead of the constructor it is part of, or outside any class. */
@@ -264,7 +265,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
         val reads = HashSet<PropertySymbol>()
         if (owner != null) r.ahead = reads
         val e = r.full(ast.after(p.node, EQ), p.declaredType)
-        settled(r, before)
+        settled(r, frame, before)
         if (reads.isNotEmpty()) readAhead[p] = reads
         p.initial = e
         return r to e
@@ -405,7 +406,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
         val typeNode = ast.child(node, TYPE_REFERENCE)
         val written = if (typeNode >= 0) module.typeOf(p.file!!, typeNode, p.scope!!) else null
         val e = r.full(value, written ?: p.type)
-        settled(r, before)
+        settled(r, frame, before)
         val type = written ?: r.inferredType(r.convertOrDecline(e, p.type))
         r.convertOrDecline(e, type)
         val field = PropertySymbol(p.name)
@@ -467,7 +468,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
         fun self(): Expr = if (owner == null) Const(null, Builtins.nothingOrNull) else ThisRef(owner, owner.self)
         val before = r.currentFlow.touched
         val (holder, _) = r.delegate(ast.last(ast.child(p.node, PROPERTY_DELEGATE)), p, self(), p.declaredType, p.receiver ?: self().type)
-        settled(r, before)
+        settled(r, frame, before)
         if (p.typeParams.isNotEmpty()) shared(ast, p, r.inferredType(holder))
         place(field, p, r.inferredType(holder), holder)
         val get = Frame(null, owner, p.name)
@@ -644,6 +645,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
         val parent = c.supertypes.first { !it.symbol.isInterface }
         val entry = c.superEntries.firstOrNull { ast.kind(it) == SUPER_TYPE_CALL_ENTRY }
         if (c.implicitAny && entry == null || !primary) return null
+        if (c.record) return r.construct(parent.symbol, parent, -1)
         if (entry == null) decline("superclass is not initialized")
         return r.construct(parent.symbol, parent, entry)
     }

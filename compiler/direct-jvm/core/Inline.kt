@@ -126,6 +126,7 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
                 val count = AsmType.getArgumentCount(insn.desc)
                 val self = if (insn.opcode == Opcodes.INVOKESTATIC) 0 else 1
                 val invoked = insn.name == "invoke" && insn.owner.startsWith("kotlin/jvm/functions/Function")
+                if (invoked && insn.desc == PACKED) decline("large function type")
                 val checked = isParameterCheck(insn)
                 for (i in 0 until count + self) {
                     val v = top(i)
@@ -186,7 +187,7 @@ internal fun isParameterCheck(call: MethodInsnNode): Boolean = call.owner == "ko
 internal fun isParameterCheck(name: String): Boolean = name == "checkNotNullParameter" || name == "checkParameterIsNotNull"
 
 /** The library functions whose bodies only say that the compiler replaces them. */
-private val replaced = setOf("isInitialized", "typeOf", "enumEntries", "startCoroutineUninterceptedOrReturn", "contract")
+private val replaced = setOf("isInitialized", "typeOf", "startCoroutineUninterceptedOrReturn", "contract")
 
 internal class InlinePlans(private val module: Module) {
     private val analyzed = HashMap<Frame, Boolean>()
@@ -198,6 +199,7 @@ internal class InlinePlans(private val module: Module) {
         if (f.origin == Origin.SOURCE) return source(e, f)
         if (f.origin != Origin.KOTLIN) return null
         if (f.isTypeOf) return null
+        if (f.isEnumEntries) return null
         if (f.isIntercepted) return if (e.args[0]?.real is LambdaExpr) Plan(BooleanArray(1) { true }, null) else null
         if (f.name in replaced && f.pack.startsWith("kotlin")) decline("intrinsic ${f.name}")
         val lambdas = BooleanArray(f.params.size) { i -> candidate(f.params[i], e.args[i]) }
@@ -378,7 +380,9 @@ internal class InlinePlans(private val module: Module) {
             is DeclareClass -> classBodies(e.symbol)
             is New -> {
                 (e.ctor.owner as? SourceClass)?.let { if (it.anonymous) classBodies(it) }
-                below(e, nested)
+                // The code for the elements of an array stands in the loop that fills it.
+                val init = e.args.getOrNull(1)?.real
+                if (init is LambdaExpr && isArray(e.ctor.owner!!)) { visit(e.args[0]!!, nested); below(init.frame, nested) } else below(e, nested)
             }
             is Call -> {
                 val plan = plan(e)
@@ -429,7 +433,7 @@ internal fun carried(descs: List<String>, at: Int, f: FunctionSymbol): List<Stri
     val p = f.params.getOrNull(i - at)
     when {
         p == null || !p.default -> d
-        isMarked(d) && !marksNull(d) && !isPrimitive(raw(d)) && holdsNull(p.type.classType!!.symbol) -> boxed(d)
+        isMarked(d) && !marksNull(d) && !isPrimitive(raw(d)) && holdsNull(valueType(p.type)!!.symbol) -> boxed(d)
         p.type is ParamType && isPrimitive(d) -> "L${boxOf(d)};"
         else -> d
     }

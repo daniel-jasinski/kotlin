@@ -171,10 +171,10 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
         return KotlinClass(id, ProtoSource(this, names, TypeTable(proto.typeTable), file, file.name, Origin.KOTLIN), proto, this)
     }
 
-    /** Whether [id] is a function type that the JVM would need an array of arguments for. */
+    /** Whether [id] is a function type with more parameters than the compiler supports. */
     fun isLargeFunction(id: String): Boolean {
-        val (prefix, kind) = functionFamily(id) ?: return false
-        return id.removePrefix(prefix).toIntOrNull()?.let { it > (if (kind >= 2) 21 else 22) } == true
+        val (prefix, _) = functionFamily(id) ?: return false
+        return id.removePrefix(prefix).toIntOrNull()?.let { it > MOST_INPUTS } == true
     }
 
     private fun functionFamily(id: String): Pair<String, Int>? {

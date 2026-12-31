@@ -556,6 +556,9 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     override val underlyingName: String? get() = held?.name
 }
 
+/** The most parameters of a function type. The arguments of a call have to leave room for the receiver. */
+internal const val MOST_INPUTS = 250
+
 /** `FunctionN`, `KFunctionN`, `SuspendFunctionN` and `KSuspendFunctionN`, which have no declaration. */
 class FunctionClass(id: String, val arity: Int, private val family: Int, private val library: Library) : ClassSymbol(id, Origin.BUILTIN) {
     val suspends get() = family >= 2
@@ -565,6 +568,10 @@ class FunctionClass(id: String, val arity: Int, private val family: Int, private
 
     /** How many parameters the JVM method has. */
     val inputs get() = if (suspends) arity + 1 else arity
+
+    /** The JVM has one interface for all function types with more parameters than this. Its method takes them in an array. */
+    val packs get() = inputs > 22
+    private val plainName get() = "kotlin/jvm/functions/Function" + if (packs) "N" else "$inputs"
     override val kind get() = ClassKind.INTERFACE
     override val modality get() = Modality.ABSTRACT
     override val visibility get() = Visibility.PUBLIC
@@ -595,7 +602,7 @@ class FunctionClass(id: String, val arity: Int, private val family: Int, private
 
     init {
         for (p in params) p.bounds = listOf(Builtins.anyOrNull)
-        invoke.jvmOwner = "kotlin/jvm/functions/Function$inputs"
+        invoke.jvmOwner = plainName
     }
 
     /** The same function type without what only a reference has. */
@@ -612,7 +619,7 @@ class FunctionClass(id: String, val arity: Int, private val family: Int, private
     override fun nested(name: String): ClassSymbol? = null
     override val companion: ClassSymbol? get() = null
     override val memberNames: Set<String> get() = setOf("invoke")
-    override val jvmName: String get() = if (reflective) "kotlin/reflect/KFunction" else "kotlin/jvm/functions/Function$inputs"
+    override val jvmName: String get() = if (reflective) "kotlin/reflect/KFunction" else plainName
 }
 
 /** The property `entries` of the enum class [c]. */

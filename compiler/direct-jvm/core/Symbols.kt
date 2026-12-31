@@ -7,6 +7,9 @@ enum class Modality { FINAL, OPEN, ABSTRACT, SEALED }
 enum class Visibility { PRIVATE, PROTECTED, INTERNAL, PUBLIC, PACKAGE, LOCAL }
 enum class Origin { SOURCE, KOTLIN, JAVA, BUILTIN }
 
+/** The superclass of every record. */
+internal const val RECORD = "java/lang/Record"
+
 /** A class id is `package/path/Outer.Nested`. Members are those the class itself declares. */
 abstract class ClassSymbol(val id: String, val origin: Origin) {
     abstract val kind: ClassKind

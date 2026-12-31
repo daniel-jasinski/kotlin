@@ -10,6 +10,7 @@ private const val PROJECTION = "Lkotlin/reflect/KTypeProjection;"
 private const val VARIANCE = "Lkotlin/reflect/KVariance;"
 private const val JAVA_CLASS = "Ljava/lang/Class;"
 
+internal val FunctionSymbol.isEnumEntries: Boolean get() = name == "enumEntries" && pack == "kotlin/enums" && origin == Origin.KOTLIN && owner == null && params.isEmpty()
 internal val FunctionSymbol.isTypeOf: Boolean get() = name == "typeOf" && pack == "kotlin/reflect" && origin == Origin.KOTLIN && owner == null
 
 /** Writes the code that builds the `KType` of a type at run time. */

@@ -492,7 +492,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
                 val receiver = ast.child(n, FUNCTION_TYPE_RECEIVER)
                 if (receiver >= 0) inputs.add(Arg(Variance.INV, typeOf(file, ast.child(receiver, TYPE_REFERENCE), scope)))
                 ast.each(ast.child(n, VALUE_PARAMETER_LIST)) { inputs.add(Arg(Variance.INV, typeOf(file, ast.child(it, TYPE_REFERENCE), scope), ast.name(it).ifEmpty { null })) }
-                if (inputs.size > (if (suspends) 21 else 22)) decline("large function type")
+                if (inputs.size > MOST_INPUTS) decline("large function type")
                 val named = ast.children(ast.child(n, VALUE_PARAMETER_LIST), VALUE_PARAMETER).map { ast.name(it) }.filter { it.isNotEmpty() }
                 if (named.toSet().size != named.size) decline("parameter names of a function type")
                 val result = typeOf(file, ast.last(n), scope)
@@ -710,9 +710,8 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         if (nodes.isEmpty()) return emptyList()
         val params = nodes.map {
             val variance = if (ast.modifier(it, KW_IN)) Variance.IN else if (ast.modifier(it, KW_OUT)) Variance.OUT else Variance.INV
-            if (ast.has(ast.child(it, MODIFIER_LIST), ANNOTATION_ENTRY)) decline("type parameter annotation")
             var modifiers = 0
-            ast.each(ast.child(it, MODIFIER_LIST)) { m -> if (++modifiers > 1 || ast.kind(m) != (if (ast.kind(n) == CLASS) KW_IN else KW_REIFIED) && (ast.kind(n) != CLASS || ast.kind(m) != KW_OUT)) decline("type parameter modifier") }
+            ast.each(ast.child(it, MODIFIER_LIST)) { m -> if (ast.kind(m) == ANNOTATION_ENTRY) { if (annotationName(ast, m) != "Suppress") decline("type parameter annotation") } else if (++modifiers > 1 || ast.kind(m) != (if (ast.kind(n) == CLASS) KW_IN else KW_REIFIED) && (ast.kind(n) != CLASS || ast.kind(m) != KW_OUT)) decline("type parameter modifier") }
             if (ast.name(it).let { name -> (name in required || name in known) && ast.annotations.any { a -> annotationName(ast, a) == name } }) decline("annotation name taken")
             TypeParam(ast.name(it), variance, ast.modifier(it, KW_REIFIED))
         }
@@ -1085,7 +1084,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val plain = !p.customGetter && p.visibility == Visibility.PRIVATE && !p.delegated && p.hasField
         if (!p.isConst && !p.jvmField) {
             // Only Java could call the getter of what a value class holds.
-            if (!plain && !(p.onValue && p.param != null && p.visibility != Visibility.PUBLIC)) p.getter = method(special ?: (JvmAbi.getterName(p.name) + suffix), setter = false)
+            if (!plain && !(p.onValue && p.param != null && p.visibility != Visibility.PUBLIC)) p.getter = method(special ?: if (owner?.record == true) p.name else JvmAbi.getterName(p.name) + suffix, setter = false)
             val setterSuffix = if (p.setterVisibility == Visibility.INTERNAL && owner != null && !p.published) "\$" + sanitize(name) else ""
             if (p.isVar && !(p.setterVisibility == Visibility.PRIVATE && p.setterNode.let { it < 0 || !(p.file!!.ast.has(it, BLOCK) || p.file!!.ast.has(it, EQ)) } && !p.delegated))
                 p.setter = method(JvmAbi.setterName(p.name) + setterSuffix, setter = true)
@@ -1103,7 +1102,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
 private val named = KindSet(VALUE_PARAMETER, PROPERTY, DESTRUCTURING_DECLARATION_ENTRY, FUNCTION, CLASS, OBJECT_DECLARATION)
 private val selections = KindSet(DOT_QUALIFIED_EXPRESSION, SAFE_ACCESS_EXPRESSION, CALLABLE_REFERENCE_EXPRESSION)
 private val ignoredAnnotations = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated")
-private val jvmAnnotations = setOf("JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline", "JvmSynthetic", "JvmMultifileClass")
+private val jvmAnnotations = setOf("JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline", "JvmRecord", "JvmSynthetic", "JvmMultifileClass")
 
 private val atomicNames = mapOf("load" to "get", "store" to "set", "exchange" to "getAndSet", "compareAndSet" to "compareAndSet", "fetchAndAdd" to "getAndAdd", "addAndFetch" to "addAndGet")
 
@@ -1149,7 +1148,7 @@ internal fun Module.typeWithout(file: SourceFile, n: Int, scope: Scope): ClassSy
         is AliasSymbol -> found.target.let { t -> if (t is ClassType && !t.nullable && t.args.isNotEmpty() && t.args == found.params.map { Arg(Variance.INV, it.type) }) t.symbol else return null }
         else -> return null
     }
-    if (c.params.isEmpty() || c.inner) return null
+    if (c.params.isEmpty() || c.inner && c.outer!!.params.isNotEmpty()) return null
     if (!visible(c, scope, file)) decline("invisible type")
     checkUse(file, n, Needs(emptyList(), c.optIn))
     return c

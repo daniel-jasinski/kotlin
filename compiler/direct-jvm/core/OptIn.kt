@@ -125,7 +125,7 @@ internal fun Module.annotationClass(file: SourceFile, a: Int, scope: Scope): Cla
 }
 
 /** Common annotations that need no look at their class. Another class of such a name is refused elsewhere. */
-private val harmless = setOf("Suppress", "OptIn", "Deprecated", "JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "JvmInline")
+private val harmless = setOf("Suppress", "OptIn", "Deprecated", "JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "JvmInline", "JvmRecord")
 
 /** `ERROR` or `WARNING` for the class of an opt-in marker, null for any other class. */
 internal fun Module.markerLevel(c: ClassSymbol): String? {

@@ -285,7 +285,7 @@ class ClassFile(bytes: ByteArray) : ClassVisitor(Opcodes.API_VERSION), ClassInfo
         this.signature = signature
         this.superName = superName
         this.interfaces = interfaces?.toList().orEmpty()
-        if (superName == "java/lang/Record") components = ArrayList()
+        if (superName == RECORD) components = ArrayList()
     }
 
     override fun visitOuterClass(owner: String, name: String?, descriptor: String?) { isLocal = true }

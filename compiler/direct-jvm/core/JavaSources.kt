@@ -340,7 +340,7 @@ class JavaShape(private val d: JavaDeclaration, private val sources: JavaSources
         }
         val implied = when (d.kind) {
             JavaDeclaration.Kind.ENUM -> "java/lang/Enum"
-            JavaDeclaration.Kind.RECORD -> "java/lang/Record"
+            JavaDeclaration.Kind.RECORD -> RECORD
             else -> "java/lang/Object"
         }
         val superName = d.superclass?.let(::name) ?: implied

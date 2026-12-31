@@ -384,9 +384,20 @@ class Infer {
         val some = v.uppers.any { u -> zonk(u).let { it is ClassType && !it.nullable } }
         val real = uppers.filter { it != Builtins.anyOrNull }.map { if (some && it is ClassType) it.with(false) else if (some && it is ParamType) definite(it) else it }
         if (real.isEmpty()) return Builtins.anyOrNull
-        if (real.any { it is CapturedType }) decline("nothing but a captured type to infer from")
+        val captured = real.filterIsInstance<CapturedType>()
+        if (captured.isNotEmpty()) {
+            // K2 takes the largest type that is certain to be below them.
+            // What the declaration asks for decides nothing alone, and another variable above can know more than this one.
+            val declared = v.uppers.take(v.bounds).map { zonk(it) }
+            if (v.param.reified || captured.any { c -> c.nullable || c in declared } || v.uppers.any { u -> zonk(u).let { it.mentionsVar() && !(it is VarType && it.v.below(captured)) } }) decline("nothing but a captured type to infer from")
+            if (captured.any { it.lower == null }) return Builtins.nothing
+            return captured[0].lower.takeIf { l -> captured.size == real.size && captured.all { it.lower == l } } ?: decline("nothing but a captured type to infer from")
+        }
         return real.firstOrNull { u -> real.all { it === u || check { sub(u, it) } } } ?: if (real.count { it is ClassType && !it.symbol.isInterface } > 1) null else InterType(real)
     }
+
+    /** Whether all that is known of the variable is that it is below one of the [captured] types. */
+    private fun InferVar.below(captured: List<CapturedType>): Boolean = equals.isEmpty() && lowers.all { zonk(it) is VarType } && uppers.any { zonk(it) in captured }
 
     /** Nothing but null went into a flexible type. K2 keeps it as it is. */
     private fun ofNull(t: Type): Type = if (t is FlexType && t.lower.isClass("kotlin/Nothing")) Builtins.nothingOrNull else t

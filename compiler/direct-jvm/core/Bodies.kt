@@ -529,7 +529,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             l.node = n
             l.uninitialized = true
             l.lateinit = ast.modifier(n, KW_LATEINIT)
-            if (l.lateinit && (!isVar || admitsNull(l.type) || l.type.classType?.symbol.let { it != null && (it.id in primitives || it.value) })) decline("lateinit variable")
+            if (l.lateinit && (!isVar || admitsNull(l.type) || l.type.classType?.symbol?.id in primitives || valueType(l.type) != null)) decline("lateinit variable")
             define(l)
             return SetLocal(l, Const(Undefined, l.type), declares = true)
         }
@@ -967,10 +967,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         fun local(name: String, type: Type) = Local(name, type, true).also { it.owner = frame }
         fun get(l: Local) = GetLocal(l, l.type)
         val bounds = bounds(range)
-        val counted = bounds?.takeIf { (a, b, _) -> a.type == b.type && a.type.symbol!!.id in counters }
+        val counted = bounds?.takeIf { it.source == null && it.first.type == it.last.type && it.first.type.symbol!!.id in counters }
         val source = when {
             counted != null -> null
-            bounds != null -> settle(tryOperator("rangeTo", bounds.first, listOf(bounds.second)) ?: decline("missing operator"))
+            bounds != null -> bounds.source ?: settle(tryOperator("rangeTo", bounds.first, listOf(bounds.last)) ?: decline("missing operator"))
             else -> receiver(full(range, null))
         }
         val changed = assignedNames(ast, n)
@@ -978,12 +978,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         loop.frame = frame
         val element: Expr
         if (counted != null) {
-            val (first, last, step) = counted
-            val type = first.type
+            val step = counted.step
+            val type = counted.first.type
             val i = local("\$i", type)
             val end = Local("\$end", type, false).also { it.owner = frame }
-            out.add(SetLocal(i, first, declares = true))
-            out.add(SetLocal(end, last, declares = true))
+            out.add(SetLocal(i, counted.first, declares = true))
+            out.add(SetLocal(end, counted.last, declares = true))
             element = get(i)
             loop.step = Block(listOf(
                 If(Equals(get(i), get(end), false, false), Jump(loop, false), null, Builtins.unit),
@@ -1019,7 +1019,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val inside = ArrayList<Expr>()
             val names = ast.child(parameter, DESTRUCTURING_DECLARATION)
             val typeNode = ast.child(parameter, TYPE_REFERENCE)
-            if (ast.has(parameter, MODIFIER_LIST)) decline("loop parameter modifier")
+            ast.each(ast.child(parameter, MODIFIER_LIST)) { if (ast.kind(it) != ANNOTATION_ENTRY || annotationName(ast, it) != "Suppress") decline("loop parameter modifier") }
             if (names >= 0) {
                 val holder = Local("\$destruct", inferredType(element), false).also { it.owner = frame }
                 inside.add(SetLocal(holder, element, declares = true))
@@ -1042,25 +1042,31 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     /** Bounds and direction of a loop that needs no range object. */
-    private fun bounds(n: Int): Triple<Expr, Expr, Int>? {
+    private fun bounds(n: Int): Bounds? {
         if (ast.kind(n) != BINARY_EXPRESSION) return null
         val op = ast.child(n, OPERATION_REFERENCE)
         val name = ast.name(op)
         val kind = ast.kind(ast.first(op))
         val down = kind == IDENTIFIER && name == "downTo"
         if (kind != RANGE && !down) return null
-        if (down && scopeDefines("downTo")) decline("shadowed downTo")
         val a = full(ast.first(n), null)
         val b = full(ast.last(n), null)
         val left = inferredType(a)
         val right = inferredType(b)
-        if (down && (left != right || left.symbol?.id !in counters)) decline("mixed range")
+        if (down) {
+            // Only the function of the library for two numbers of one kind is known to need no object.
+            val args = listOf(CallArg(null, false, b))
+            val levels = levels(name, a)
+            val applied = choose(Levels { take -> levels.each { level -> give(level.filter { it.fn.isInfix && !it.invoke }, take) } }, args, null, null) ?: decline("unresolved downTo")
+            if (applied.candidate.fn.pack != "kotlin/ranges" || left != right || left.symbol?.id !in counters) return Bounds(a, b, -1, settle(finish(applied, args, null, false, open.size, postponed.size, null)))
+        }
         a.type = left
         b.type = right
-        return Triple(a, b, if (down) -1 else 1)
+        return Bounds(a, b, if (down) -1 else 1, null)
     }
 
-    private fun scopeDefines(name: String): Boolean = module.functions(file.pack, name).isNotEmpty() && file.pack != "kotlin/ranges"
+    /** What a loop counts from, to and by, or the object that it goes through. */
+    private class Bounds(val first: Expr, val last: Expr, val step: Int, val source: Expr?)
 
     private fun jump(n: Int): Expr {
         val next = ast.kind(n) == CONTINUE
@@ -1301,9 +1307,15 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 return placeOf(found, out)
             }
             DOT_QUALIFIED_EXPRESSION -> {
-                val left = resolve(ast.first(n), null, false)
                 val selector = ast.last(n)
                 if (ast.kind(selector) != REFERENCE_EXPRESSION) return value(n)
+                if (ast.kind(ast.first(n)) == SUPER_EXPRESSION) {
+                    assigning = true
+                    val e = superSelect(ast.first(n), selector, null, false)
+                    assigning = false
+                    return placeOf(e, out)
+                }
+                val left = resolve(ast.first(n), null, false)
                 val base = if (left is Qualifier) null else temp(settle(left), out)
                 assigning = true
                 val e = if (base == null) qualified(left as Qualifier, selector, true) else selectName(base, ast.name(selector), true)
@@ -1613,7 +1625,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     /** K2 looks for the annotation of the property here, and not for those of its accessors. */
-    private fun staticMember(s: CallableSymbol): Boolean = s.traits(false)?.static == true && (s !is PropertySymbol || (!s.isVar || s.traits(true)?.static == true) && (s.file == null || s.file!!.ast.let { of ->
+    private fun staticMember(s: CallableSymbol): Boolean = s is PropertySymbol && (s.isConst || s.jvmField) || s.traits(false)?.static == true && (s !is PropertySymbol || (!s.isVar || s.traits(true)?.static == true) && (s.file == null || s.file!!.ast.let { of ->
         of.children(of.child(s.node, MODIFIER_LIST), ANNOTATION_ENTRY).any { annotationName(of, it) == "JvmStatic" && !of.has(it, ANNOTATION_TARGET) }
     }))
 
@@ -2916,6 +2928,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 val suspended = suspended(e, wanted, if (p.vararg != null && !arg.spreads(p)) p.vararg else p.type)
                 if (suspended != null) {
                     arg.expr = SuspendWrap(e, suspended, frame.conversions++)
+                    infer.zonk(wanted).classType!!.let { c -> if (c.symbol !is FunctionClass) {
+                        if (p.vararg != null || admitsNull(e.type)) decline("functional interface vararg")
+                        arg.expr = SamWrap(arg.expr, ClassType(c.symbol, c.args.map { Arg(Variance.INV, it.type) }, false))
+                    } }
                     if (p.vararg == null) values[slot] = arg.expr
                     continue
                 }
@@ -3710,6 +3726,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (fits.isEmpty()) continue
             val best = fits.entries.singleOrNull { a -> fits.all { b -> a.key === b.key || narrower(a, b) } }?.key ?: decline("ambiguous reference")
             checkUse(best.symbol)
+            (best.symbol as? FunctionSymbol)?.takeIf { it.intrinsic == "sam" }?.result?.classType?.symbol?.let { c ->
+                if (c.origin == Origin.JAVA) decline("reference to a functional interface constructor of Java")
+                if (!module.visible(c, scope, file)) decline("invisible class")
+                checkUse(c)
+                checkUse(single(c)!!.symbol)
+            }
             if (best.bound?.let { building(it.type) } == true) decline("reference in builder inference")
             reached(best.symbol, best.bound, best.bound.takeIf { best.symbol.receiver != null })
             val found = referenceTo(best, wanted, open)!!
@@ -3804,8 +3826,22 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
     }
 
+    /** The class with the name in the class that the node [around] names, or in scope if that is -1. */
+    private fun written(around: Int, name: String): ClassSymbol? {
+        if (around < 0) return module.classifier(name, scope) as? ClassSymbol
+        val outer = when (ast.kind(around)) {
+            REFERENCE_EXPRESSION -> ast.name(around).let { n -> if (tower().any { it is LocalStep && (it.scope as? LocalScope)?.variables?.containsKey(n) == true }) null else written(-1, n) }
+            DOT_QUALIFIED_EXPRESSION -> ast.last(around).let { if (ast.kind(it) == REFERENCE_EXPRESSION) written(ast.first(around), ast.name(it)) else null }
+            else -> null
+        }
+        if (outer != null && !module.visible(outer, scope, file)) decline("invisible class")
+        return outer?.nested(name)
+    }
+
     private fun namedOn(left: Int, nullable: Boolean, name: String, wanted: Type?): Sequence<List<Named>> {
-        val generic = ast.kind(left) == CALL_EXPRESSION && ast.has(left, TYPE_ARGUMENT_LIST) && !ast.has(left, VALUE_ARGUMENT_LIST)
+        // The class with type arguments, which can be a nested one.
+        val named = if (ast.kind(left) == DOT_QUALIFIED_EXPRESSION) ast.last(left) else left
+        val generic = ast.kind(named) == CALL_EXPRESSION && ast.has(named, TYPE_ARGUMENT_LIST) && !ast.has(named, VALUE_ARGUMENT_LIST) && !ast.has(named, LAMBDA_ARGUMENT)
         val e = if (generic) null else resolve(left, null, false)
         ((e as? Deferred)?.actual ?: e)?.real?.let { if (it is FunctionRef && it.fn.typeParams.any { p -> it.fn.receiver?.let { r -> mentions(r, p) } != true }) decline("reference to a reference with a type of its own") }
         if (e != null && e !is Qualifier) {
@@ -3830,8 +3866,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             type = target?.with(target.nullable || nullable) as ClassType? ?: c.plain(nullable)
             checkStars(c, type.args)
         } else {
-            c = module.classifier(calleeText(left), scope) as? ClassSymbol ?: decline("generic class reference")
-            val args = ast.children(ast.child(left, TYPE_ARGUMENT_LIST), TYPE_PROJECTION).map {
+            c = written(if (named == left) -1 else ast.first(left), calleeText(named)) ?: decline("generic class reference")
+            if (!module.visible(c, scope, file)) decline("invisible class")
+            val args = ast.children(ast.child(named, TYPE_ARGUMENT_LIST), TYPE_PROJECTION).map {
                 if (ast.has(it, MODIFIER_LIST)) decline("projected type argument")
                 if (ast.has(it, MUL)) Arg(Variance.STAR, Builtins.anyOrNull) else Arg(Variance.INV, typeAt(ast.child(it, TYPE_REFERENCE)))
             }
@@ -3911,7 +3948,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 (found.target as? ClassType)?.takeIf { t -> found.params.isEmpty() && t.args.all { it.variance == Variance.INV } }?.also { view = it }?.symbol ?: decline("constructor through an alias")
             else -> return emptyList()
         }
-        if (c.isInterface) { if (c.functional) decline("reference to a functional interface constructor"); return emptyList() }
+        if (c.isInterface) return if (c.functional) listOf(Named(samConstructor(c), null, null, null)) else emptyList()
         if (c.inner) decline("inner constructor reference")
         if (!module.visible(c, scope, file)) decline("invisible class")
         return c.constructors.filter { !c.isObject && canSee(it, null) }.map { Named(it, view, null, null, aliased = view != null) }
@@ -3956,7 +3993,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun functionReference(f: FunctionSymbol, r: Named, subst: Subst, typeArgs: List<Type>, wanted: Type?): Expr? {
         if (f.contexts > 0) decline("reference to a function with context parameters")
-        if (f.intrinsic != null && f.origin != Origin.SOURCE && f.owner == null && f.intrinsic != "toString" && f.intrinsic != "enumValueOf") decline("reference to an intrinsic")
+        if (f.intrinsic != null && f.origin != Origin.SOURCE && f.owner == null && f.intrinsic != "toString" && f.intrinsic != "enumValueOf" && f.intrinsic != "sam") decline("reference to an intrinsic")
         if (f.isConstructor && f.owner!!.modality.let { it == Modality.ABSTRACT || it == Modality.SEALED }) decline("instance of an abstract class")
         val self = listOfNotNull(r.self)
         val target = wanted?.let { functionType(infer.zonk(it), null) }
@@ -4016,7 +4053,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (adapted && reflective) decline("adapted reference as a KFunction")
         }
         val suspends = f.isSuspend || converted
-        if (inputs.size > (if (suspends) 21 else 22)) decline("large function type")
+        if (inputs.size > MOST_INPUTS) decline("large function type")
         val plain = ClassType(library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + inputs.size)!!, (inputs + if (unit) Builtins.unit else result).map { Arg(Variance.INV, it) }, false)
         val t = if (adapted) plain else ClassType(library.classOrNull((if (suspends) "kotlin/reflect/KSuspendFunction" else "kotlin/reflect/KFunction") + inputs.size)!!, plain.args, false, ext = f.receiver != null && r.self != null)
         val sam = target != null && wanted.classType!!.symbol !is FunctionClass
@@ -4024,7 +4061,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val bound = r.bound?.let { Local("receiver", taken(it, f.receiver?.let(subst::invoke)), false) }
         val from = receiver ?: bound?.let { GetLocal(it, it.type) }
         val types = f.params.map { subst(it.type) }
-        val call: Expr = if (f.isConstructor) New(f, from, values, result).also { it.paramTypes = types }
+        val creates = f.intrinsic == "sam"
+        if (creates && (adapted || sam)) decline("adapted reference to a functional interface constructor")
+        val call: Expr = if (creates) SamWrap(values[0]!!, result) else if (f.isConstructor) New(f, from, values, result).also { it.paramTypes = types }
         else Call(called(f, values), if (f.owner != null && !f.isStatic) from else null, if (f.receiver != null) from else null, values, result, typeArgs).also {
             it.paramTypes = types
             it.receiverType = f.receiver?.let { x -> subst(x) }

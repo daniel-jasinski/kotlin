@@ -47,6 +47,8 @@ internal class ClassOut(common: (String, String) -> String) : ClassVisitor(API) 
     private val known = HashSet<String>(0)
     private val members = Bytes(0)
     private val permitted = Bytes(0)
+    private val components = Bytes(0)
+    private var componentCount = 0
     private val spare = ArrayList<Bytes>()
 
     override fun visit(version: Int, access: Int, name: String, signature: String?, superName: String?, interfaces: Array<out String>?) {
@@ -88,7 +90,13 @@ internal class ClassOut(common: (String, String) -> String) : ClassVisitor(API) 
     override fun visitTypeAnnotation(typeRef: Int, typePath: TypePath?, descriptor: String, visible: Boolean) = unsupported("annotation of a type")
     override fun visitAttribute(attribute: Attribute) = unsupported("attribute")
     override fun visitModule(name: String, access: Int, version: String?): ModuleVisitor = unsupported("module")
-    override fun visitRecordComponent(name: String, descriptor: String, signature: String?): RecordComponentVisitor = unsupported("record component")
+    override fun visitRecordComponent(name: String, descriptor: String, signature: String?): RecordComponentVisitor? {
+        componentCount++
+        components.short(pool.text(name))
+        components.short(pool.text(descriptor))
+        Attributes(pool).also { it.signature(signature) }.write(0, components)
+        return null
+    }
 
     /** Room for the code of a method, which [recycle] gives back. */
     fun room(): Bytes = spare.removeLastOrNull() ?: Bytes(512)
@@ -107,6 +115,7 @@ internal class ClassOut(common: (String, String) -> String) : ClassVisitor(API) 
         list("InnerClasses", innerClasses, 8)
         list("NestMembers", members, 2)
         list("PermittedSubclasses", permitted, 2)
+        if (componentCount > 0) attributes.start("Record", components.size + 2).run { short(componentCount); add(components) }
         if (pool.bootstrapCount > 0) attributes.start("BootstrapMethods", pool.bootstraps.size + 2).run { short(pool.bootstrapCount); add(pool.bootstraps) }
         attributes.write(access, body)
         val head = 24 + 2 * interfaces.size - 6

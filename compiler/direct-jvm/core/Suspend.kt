@@ -90,6 +90,8 @@ internal fun ClassGen.continuationClass(instance: String?, annotated: Boolean, r
 internal fun ClassGen.suspendLambda(e: LambdaExpr, b: Body, outer: ClassSymbol?, from: Env) {
     val f = e.frame
     val params = f.inputs
+    // K2 leaves out the method that takes the arguments in an array.
+    if (params.size >= 22) decline("suspend lambda with many parameters")
     val parent = suspendLambdaParent(f)
     val captured = capturedFields(b, outer)
     for ((n, d) in captured) cw.visitField(Opcodes.ACC_FINAL or Opcodes.ACC_SYNTHETIC, n, d, null, null).visitEnd()

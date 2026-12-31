@@ -96,6 +96,7 @@ class Checks(private val module: Module) {
         if (!c.nameless) for (f in c.constructors) { val level = effective(f); for (p in f.params) exposure(p.type, level, "parameter", c) }
         if (c.constructors.any { f -> f.params.any { it.vararg?.classType?.symbol === Builtins.nothing.symbol } }) decline("vararg of Nothing")
         for (t in c.supertypes) {
+            if (t.symbol.ancestry.keys.any { it is FunctionClass && it.packs }) decline("class for a large function type")
             if (t.symbol.subclassOptIn.isNotEmpty()) {
                 // A class can pass on to its own subclasses what it would have to opt in to.
                 val passed = generateSequence(c) { it.outer as? SourceClass }.flatMap { it.subclassOptIn }.toSet()
@@ -143,18 +144,32 @@ class Checks(private val module: Module) {
         }
     }
 
+    /** K2 allows little in a record. More than a property that everybody sees as it is would need other methods. */
+    private fun record(c: SourceClass) {
+        if (!c.record || c.isExpect || c.isLocal || c.inner || module.options.target < 16) decline("form of a record")
+        if (c.primaryParams.isEmpty() || c.delegated.isNotEmpty()) decline("form of a record")
+        // K2 gives the record two getters for a property of an interface.
+        if (c.ancestry.keys.any { a -> a !== c && a.memberNames.any { a.properties(it).isNotEmpty() } }) decline("property of a record")
+        for (p in c.allDeclaredProperties) {
+            if (p.param == null && (p.hasField || p.delegated)) decline("field in a record")
+            if (p.isVar || p.isOverride || p.visibility != Visibility.PUBLIC || p.jvmField || module.givenName(p, setter = false) != null || isMarked(fieldDesc(p))) decline("property of a record")
+        }
+    }
+
     private val annotationParameter = KindSet(KW_OVERRIDE, KW_OPEN, KW_PRIVATE, KW_PROTECTED, KW_INTERNAL)
 
     private fun annotationClass(c: SourceClass, m: KindSet) {
         val ast = c.file.ast
-        if (m.any { it !in visibilities && it != KW_ANNOTATION && it != KW_EXPECT && it != KW_ACTUAL } || c.isLocal || c.superEntries.isNotEmpty() || ast.has(c.node, TYPE_PARAMETER_LIST)) decline("form of an annotation class")
+        if (m.any { it !in visibilities && it != KW_ANNOTATION && it != KW_EXPECT && it != KW_ACTUAL } || c.isLocal || c.superEntries.isNotEmpty()) decline("form of an annotation class")
         ast.each(ast.child(c.node, CLASS_BODY)) { if (ast.kind(it) != CLASS && ast.kind(it) != OBJECT_DECLARATION) decline("member of an annotation class") }
         if (c.primaryNode >= 0 && ast.has(c.primaryNode, MODIFIER_LIST) && ast.children(ast.child(c.primaryNode, MODIFIER_LIST), ANNOTATION_ENTRY).isEmpty()) decline("constructor visibility")
         // A parameter hides what else has its name, also in the values of other parameters.
         val names = c.primary!!.params.map { it.name }
         for (p in c.primaryParams) if (ast.has(p, EQ)) for (i in ast.last(p) until ast.next(p)) {
             val parent = ast.parent(i)
-            if (ast.kind(i) == REFERENCE_EXPRESSION && ast.name(i) in names && !(ast.kind(parent) == DOT_QUALIFIED_EXPRESSION && ast.first(parent) != i)) decline("value with the name of a parameter")
+            // Nobody can call an annotation, so the name of a call means the class.
+            fun isCalled() = ast.kind(parent) == CALL_EXPRESSION && ast.first(parent) == i && c.primary!!.params.first { it.name == ast.name(i) }.type.classType?.symbol?.kind == ClassKind.ANNOTATION
+            if (ast.kind(i) == REFERENCE_EXPRESSION && ast.name(i) in names && !(ast.kind(parent) == DOT_QUALIFIED_EXPRESSION && ast.first(parent) != i) && !isCalled()) decline("value with the name of a parameter")
         }
         for ((i, p) in c.primary!!.params.withIndex()) {
             if (!ast.has(c.primaryParams[i], KW_VAL) || annotationParameter.any { ast.has(ast.child(c.primaryParams[i], MODIFIER_LIST), it) }) decline("parameter of an annotation class")
@@ -176,6 +191,7 @@ class Checks(private val module: Module) {
     private fun valueClass(c: SourceClass, m: KindSet) {
         val ast = c.file.ast
         // `inline class` is the old way to write a value class. It has no annotation.
+        if ("JvmRecord" in module.annotations(ast, c.node)) record(c)
         if (("JvmInline" in module.annotations(ast, c.node)) != (c.value && !c.isInlineClass) && !(c.isExpect && c.value)) decline("value class without JvmInline")
         if (!c.value) return
         if (c.kind != ClassKind.CLASS || c.inner || c.isLocal || c.modality != Modality.FINAL || KW_DATA in m) decline("value class modifiers")
@@ -186,7 +202,6 @@ class Checks(private val module: Module) {
         if (!ast.has(p, KW_VAL) || ast.modifier(p, KW_VARARG) || ast.modifier(p, KW_OPEN)) decline("field of a value class")
         val held = c.underlying!!
         if (held.classType?.symbol.let { it === Builtins.unit.symbol || it === Builtins.nothing.symbol }) decline("field of a value class")
-        for (t in c.params) if (t.bounds.any { b -> b.classType?.symbol?.value == true }) decline("type parameter bounded by a value class")
         if (c.nestedList.any { it.inner }) decline("inner class of a value class")
     }
 
@@ -804,6 +819,7 @@ class Checks(private val module: Module) {
         if (f.isInline) {
             if (!f.isSuspend && f.params.any { !it.noinline && !it.crossinline && it.type.classType?.symbol?.isSuspendFunction == true }) decline("inline suspend parameter")
             if (c != null && !f.closed) decline("open inline function")
+            if (f.params.any { !it.noinline && (it.type.classType?.symbol as? FunctionClass)?.packs == true }) decline("inline parameter of a large function type")
         }
         for (n in ast.children(ast.child(f.node, VALUE_PARAMETER_LIST), VALUE_PARAMETER)) {
             val pm = modifiers(ast, n, parameterModifiers)
@@ -847,7 +863,6 @@ class Checks(private val module: Module) {
     }
 
     private fun suspend(f: FunctionSymbol) {
-        if (f.owner?.value == true) decline("suspend function of a value class")
         if (f.notes.any { it.id == "kotlin/test/Test" }) decline("suspend test")
     }
 
@@ -925,7 +940,7 @@ class Checks(private val module: Module) {
         val f = s as FunctionSymbol
         if (c != null && (c.isInterface || c.home != null || c.value) || f.modality == Modality.ABSTRACT || f.visibility == Visibility.PRIVATE || f.params.none { it.default }) decline("overloads for Java")
         if (f.typeParams.any { it.reified } || f.isConstructor && (c!!.kind != ClassKind.CLASS || c.inner || c.modality == Modality.SEALED)) decline("overloads for Java")
-        if ((listOfNotNull(f.receiver, f.result) + f.params.map { it.type }).any { it.classType?.symbol?.value == true }) decline("overloads for Java with a value class")
+        if ((listOfNotNull(f.receiver, f.result) + f.params.map { it.type }).any { valueType(it) != null }) decline("overloads for Java with a value class")
     }
 
     private fun shared(s: CallableSymbol, c: SourceClass?, visibility: Visibility) {
@@ -997,9 +1012,9 @@ class Checks(private val module: Module) {
             if (p.type !is ClassType || p.type.nullable || (p.type as ClassType).symbol.id.let { it !in primitives && it !in unsignedIntegers && it != "kotlin/String" }) decline("const type")
         }
         if (p.isLateinit) {
-            if (!p.isVar || initialized || p.customGetter || p.setterNode >= 0 && p.setterFrame != null || p.delegated || p.receiver != null || admitsNull(p.type) || p.type.classType?.symbol.let { it != null && (it.id in primitives || it.value) }) decline("lateinit property")
+            if (!p.isVar || initialized || p.customGetter || p.setterNode >= 0 && p.setterFrame != null || p.delegated || p.receiver != null || admitsNull(p.type) || p.type.classType?.symbol?.id in primitives || valueType(p.type) != null) decline("lateinit property")
         }
-        if (p.jvmField && (c == null && p.file?.multifile != null || p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true && (c.anonymous || c.companionObject && c.outer!!.isInterface && !c.movesFields) || p.type.classType?.symbol?.value == true)) decline("JvmField")
+        if (p.jvmField && (c == null && p.file?.multifile != null || p.customGetter || p.setterFrame != null || !p.closed || p.isOverride || p.delegated || p.isLateinit || p.isConst || p.visibility == Visibility.PRIVATE || c?.isObject == true && (c.anonymous || c.companionObject && c.outer!!.isInterface && !c.movesFields) || valueType(p.type) != null)) decline("JvmField")
         if (p.setterNode >= 0 && ast.modifier(p.setterNode, KW_PROTECTED) && (c == null || c.isObject || c.kind == ClassKind.ENUM_ENTRY)) decline("setter visibility")
         if (p.isVar && (rank(p.setterVisibility) > rank(p.visibility) || setOf(p.setterVisibility, p.visibility) == setOf(Visibility.PROTECTED, Visibility.INTERNAL))) decline("setter visibility")
         if (c?.isInterface == true && p.setterVisibility != p.visibility && p.modality == Modality.ABSTRACT) decline("setter visibility")

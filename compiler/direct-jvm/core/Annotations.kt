@@ -36,7 +36,7 @@ internal val defaultTargets = setOf("CLASS", "PROPERTY", "FIELD", "LOCAL_VARIABL
 internal val required = setOf("Target", "SinceKotlin", "WasExperimental", "DeprecatedSinceKotlin", "JvmRecord", "JvmExposeBoxed")
 
 /** Annotations the compiler gives a meaning to, or that say nothing about the output. Their arguments are checked by name. */
-internal val known = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated", "JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline", "JvmSynthetic")
+internal val known = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated", "JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline", "JvmRecord", "JvmSynthetic")
 
 /** Those of an annotation class that say how to use it. */
 private val meta = setOf("kotlin/annotation/Target", "kotlin/annotation/Retention", "kotlin/annotation/MustBeDocumented", REPEATABLE, "kotlin/RequiresOptIn", "kotlin/DslMarker")
@@ -235,6 +235,8 @@ internal class Annotations(private val module: Module, private val resolver: (So
         // Those without a site of their own come behind the others.
         val moved = ArrayList<Applied>(0)
         val field = p.hasField && owner?.kind != ClassKind.ANNOTATION
+        // An annotation for the accessor that a private property does without is lost.
+        val unseen = p.visibility == Visibility.PRIVATE && !p.jvmField && !p.isConst && !p.delegated
         for (a in applied(file, p.node, scope)) when (a.site) {
             null -> {
                 if (a.marker && param != null) decline("annotation target")
@@ -248,8 +250,8 @@ internal class Annotations(private val module: Module, private val resolver: (So
             "property" -> if (a.fits("PROPERTY")) add("property", a) else decline("annotation target")
             "field" -> if (a.fits("FIELD") && field) add("field", a) else decline("annotation target")
             "delegate" -> if (a.fits("FIELD") && p.delegated && a.symbol.id != "kotlin/jvm/JvmSynthetic") add("delegate", a) else decline("annotation target")
-            "get" -> if (a.fits("PROPERTY_GETTER") && (p.getter != null || a.note == null)) add("get", a) else decline("annotation target")
-            "set" -> if (a.fits("PROPERTY_SETTER") && p.isVar && (p.setter != null || a.note == null)) add("set", a) else decline("annotation target")
+            "get" -> if (a.fits("PROPERTY_GETTER") && (p.getter != null || a.note == null || unseen)) add("get", a) else decline("annotation target")
+            "set" -> if (a.fits("PROPERTY_SETTER") && p.isVar && (p.setter != null || a.note == null || unseen)) add("set", a) else decline("annotation target")
             "all" -> {
                 if (p.delegated || a.marker || owner?.kind == ClassKind.ANNOTATION || !a.fits("PROPERTY") || a.symbol.pack.startsWith("kotlin") && a.symbol.id != "kotlin/Deprecated") decline("annotation target all")
                 if (param != null && a.fits("VALUE_PARAMETER")) add("param", a)
@@ -464,10 +466,17 @@ internal class Annotations(private val module: Module, private val resolver: (So
         if (c.kind == ClassKind.ANNOTATION) {
             // The class can be a nested one, as in `Outer.Inner("…")`.
             val call = if (ast.kind(n) == DOT_QUALIFIED_EXPRESSION) ast.last(n) else n
-            if (ast.kind(call) != CALL_EXPRESSION || ast.has(call, TYPE_ARGUMENT_LIST) || ast.has(call, LAMBDA_ARGUMENT)) decline("annotation argument")
+            if (ast.kind(call) != CALL_EXPRESSION || ast.has(call, LAMBDA_ARGUMENT)) decline("annotation argument")
             val path = (if (call == n) emptyList() else file.path(ast.first(n))) + file.path(ast.first(call))
             val found = path.drop(1).fold(module.classifier(path.firstOrNull() ?: decline("annotation argument"), scope)) { of, name -> (of as? ClassSymbol)?.nested(name) }
             if (found !== c || taken(file, n, path[0])) decline("annotation argument")
+            // Nothing keeps the type arguments.
+            val given = ast.children(ast.child(call, TYPE_ARGUMENT_LIST), TYPE_PROJECTION).map {
+                if (ast.has(it, MUL) || ast.has(it, MODIFIER_LIST) || ast.raw(ast.child(it, TYPE_REFERENCE)) == "_") decline("projected type argument")
+                module.typeOf(file, ast.child(it, TYPE_REFERENCE), scope).also { t -> file.bodies.checkBounds(t) }
+            }
+            if (given.size != c.params.size) decline("type argument count")
+            if (given.isNotEmpty()) file.bodies.checkBounds(ClassType(c, given.map { Arg(Variance.INV, it) }, false))
             if (c.id != "kotlin/ReplaceWith") allowed(c)
             return Note(c.id, true, arguments(file, call, c, scope), c)
         }
@@ -509,11 +518,11 @@ internal class Annotations(private val module: Module, private val resolver: (So
     /** Whether the code at [n] could mean something else by the name of a function. */
     private fun taken(file: SourceFile, n: Int, name: String): Boolean = name in module.callables && inReach(file, n, name) || file.imports.any { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name && module.classifierByPath(it.path) !is ClassSymbol }
 
-    /** Whether some declaration of the module with the name is in the file or its package, imported with a star or possibly inherited. */
+    /** Whether some declaration of the module with the name is in the file or its package, imported with a star or possibly inherited. Nobody can call the parameter of an annotation. */
     private fun inReach(file: SourceFile, n: Int, name: String): Boolean {
         val ast = file.ast
         fun has(pack: String) = module.ownFunctions(pack, name).isNotEmpty() || module.ownProperties(pack, name).isNotEmpty()
-        return name in file.callables || file.allClasses().any { name in it.memberNames } || has(file.pack) || file.imports.any { it.star && (has(it.path) || module.classifierByPath(it.path) != null) } ||
+        return name in file.callables || file.allClasses().any { it.kind != ClassKind.ANNOTATION && name in it.memberNames } || has(file.pack) || file.imports.any { it.star && (has(it.path) || module.classifierByPath(it.path) != null) } ||
             generateSequence(n) { ast.parent(it) }.takeWhile { it >= 0 }.any { ast.has(it, SUPER_TYPE_LIST) }
     }
 
