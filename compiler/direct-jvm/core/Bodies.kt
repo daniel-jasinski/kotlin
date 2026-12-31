@@ -77,7 +77,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             else -> c.constructors.filter { canSee(it, null) || !it.hidden && it.visibility == Visibility.PROTECTED && it.origin != Origin.SOURCE }.map { Candidate(it, null, null, null, true) }
         }
         val types = type.args.take(c.params.size - if (c.inner) c.outer!!.params.size else 0).map { it.type }.ifEmpty { null }
-        val applied = choose(sequenceOf(list.map { Candidate(it.fn, it.owner, it.dispatch, null, true) }), args, types, null) ?: decline("unresolved constructor")
+        val applied = choose(only(list.map { Candidate(it.fn, it.owner, it.dispatch, null, true) }), args, types, null) ?: decline("unresolved constructor")
         val e = finish(applied, args, null, false, vars, lambdas, types)
         e.line = if (n < 0) 0 else ast.line(ast.start(n))
         if (c.inner && e.type != type) decline("inner superclass")
@@ -1181,7 +1181,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val lambdas = postponed.size
         val value = argument(right)
         // The first operator that takes the value decides what is still open in it.
-        val both = place.writable && (value is Deferred || open.size > vars) && operators(name + "Assign", old).any { it.isNotEmpty() } && operatorFits(name, old, value)
+        val both = place.writable && (value is Deferred || open.size > vars) && operators(name + "Assign", old).each { true } && operatorFits(name, old, value)
         val direct = tryOperator(name + "Assign", old, listOf(value), vars, lambdas)
         if (direct != null) {
             if (both || place.writable && operatorFits(name, old, value)) decline("ambiguous compound assignment")
@@ -2635,7 +2635,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if ((e.prop.javaGetter?.modality ?: e.prop.modality) == Modality.ABSTRACT && !hasJavaBody(parent.symbol, e.prop)) decline("abstract super member")
             return GetProp(e.prop, self, null, e.type, true).also { it.declared = e.declared; it.owner = e.owner }
         }
-        return callWith(right, sequenceOf(memberFunctions(self, name, true)), expected, dependent)
+        return callWith(right, only(memberFunctions(self, name, true)), expected, dependent)
     }
 
     private fun arguments(n: Int): List<CallArg> {
@@ -2658,42 +2658,41 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (ast.kind(callee) != REFERENCE_EXPRESSION) {
             val value = full(callee, null).let { if (it is Qualifier) instance(it) else it }
             if (receiver is Qualifier) decline("call of an expression on a class")
-            return callWith(n, if (receiver == null) sequenceOf(invokeOn(value, null)) + outerInvokes(value) + tower().asSequence().filterIsInstance<SelfStep>().map { invokeOn(value, valueOf(it)) } else sequenceOf(invokeOn(value, receiver)), expected, dependent)
+            return callWith(n, if (receiver == null) Levels { take -> give(invokeOn(value, null), take) || outer(value, take) || tower().any { it is SelfStep && give(invokeOn(value, valueOf(it)), take) } } else only(invokeOn(value, receiver)), expected, dependent)
         }
         val name = ast.name(callee)
         if (!ast.has(n, VALUE_ARGUMENT_LIST) && !ast.has(n, LAMBDA_ARGUMENT)) decline("type arguments without a call")
-        val e = callWith(n, if (receiver is Qualifier) qualifiedLevels(receiver, name) else levels(name, receiver), expected, dependent)
+        val e = callWith(n, if (receiver is Qualifier) Levels { qualified(receiver, name, it) } else levels(name, receiver), expected, dependent)
         // `2.unaryMinus()` is an `Int`, other than `-2`.
         if (name == "unaryMinus" || name == "unaryPlus") (e.type as? LitType)?.let { e.type = it.default() }
         return e
     }
 
-    private fun qualifiedLevels(q: Qualifier, name: String): Sequence<List<Candidate>> = sequence {
+    private fun qualified(q: Qualifier, name: String, take: Take): Boolean {
         val c = q.symbol
         if (c == null) {
             val found = module.classifier(q.pack!!, name)
-            yield(module.functions(q.pack, name).filter { it.receiver == null && file.sees(it) }.map { Candidate(it, null, null, null) } + constructors(found))
+            if (give(module.functions(q.pack, name).filter { it.receiver == null && file.sees(it) }.map { Candidate(it, null, null, null) } + constructors(found), take)) return true
             val values = module.properties(q.pack, name).filter { it.receiver == null && file.sees(it) }.map { readProperty(it, null, null, null) }
-            yield(values.flatMap { invokeOn(it, null) })
-            for (v in values) yieldAll(outerInvokes(v))
-            yieldAll(invokeObject(found))
-            return@sequence
+            if (give(values.flatMap { invokeOn(it, null) }, take)) return true
+            for (v in values) if (outer(v, take)) return true
+            return invokeObject(found, take)
         }
         if (q.aliased && (c.nested(name) != null || c.alias(name) != null)) decline("nested class by an alias of the outer one")
         if (c.origin == Origin.JAVA && c.nested(name) != null && staticFunctions(c, name).isNotEmpty()) decline("method and class of one name")
-        yield(staticFunctions(c, name).map { Candidate(it, null, null, null) })
-        c.nested(name)?.let { if (!it.inner) yield(constructors(it.also { k -> if (!module.visible(k, scope, file)) decline("invisible class") })) }
-        c.alias(name)?.let { yield(constructors(it)) }
-        for (p in staticProperties(c, name)) readProperty(p, null, null, null).let { yield(invokeOn(it, null)); yieldAll(outerInvokes(it)) }
-        yieldAll(invokeObject(c.nested(name)?.takeIf { !it.inner }))
+        if (give(staticFunctions(c, name).map { Candidate(it, null, null, null) }, take)) return true
+        c.nested(name)?.let { if (!it.inner) if (give(constructors(it.also { k -> if (!module.visible(k, scope, file)) decline("invisible class") }), take)) return true }
+        c.alias(name)?.let { if (give(constructors(it), take)) return true }
+        for (p in staticProperties(c, name)) readProperty(p, null, null, null).let { if (give(invokeOn(it, null), take)) return true; if (outer(it, take)) return true }
+        if (invokeObject(c.nested(name)?.takeIf { !it.inner }, take)) return true
         val self = if (c.isObject) c else c.companion
         if (self != null && privateTo(self)) decline("invisible companion")
-        if (self != null) yieldAll(levels(name, ObjectRef(self)))
+        return self != null && levels(name, ObjectRef(self)).each(take)
     }
 
     private fun calleeText(n: Int) = ast.first(n).let { if (ast.kind(it) == REFERENCE_EXPRESSION) ast.name(it) else kindNames[ast.kind(it)] }
 
-    private fun callWith(n: Int, levels: Sequence<List<Candidate>>, expected: Type?, dependent: Boolean): Expr {
+    private fun callWith(n: Int, levels: Levels, expected: Type?, dependent: Boolean): Expr {
         val vars = open.size
         val lambdas = postponed.size
         val before = flow
@@ -3136,7 +3135,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     // ---- operators ----
 
     /** Operator candidates. A receiver that can be null only has extensions. */
-    private fun operators(name: String, receiver: Expr): Sequence<List<Candidate>> = levels(name, receiver).map { level -> level.filter { it.fn.isOperator && !it.invoke } }
+    private fun operators(name: String, receiver: Expr): Levels = levels(name, receiver).let { all -> Levels { take -> all.each { level -> give(level.filter { it.fn.isOperator && !it.invoke }, take) } } }
 
     /** The caller passes the marks it took before it resolved arguments that depend on the operator. */
     private fun tryOperator(name: String, receiver: Expr, args: List<Expr>, vars: Int = open.size, lambdas: Int = postponed.size, expected: Type? = null): Expr? {
@@ -3202,7 +3201,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val lambdas = postponed.size
         val a = receiver(settle((if (branches(left)) full(left, null) else resolve(left, null, false)).let { if (it is Qualifier) instance(it) else if (it is Deferred) full(left, null) else it }))
         val arg = CallArg(null, false, argument(right))
-        val levels = if (kind == IDENTIFIER) levels(ast.name(token), a).map { l -> l.filter { it.fn.isInfix }.onEach { if (it.invoke) decline("infix invoke of a value") } } else operators(binaryNames[kind] ?: decline("operator ${kindNames[kind]}"), a)
+        val levels = if (kind == IDENTIFIER) levels(ast.name(token), a).let { all -> Levels { take -> all.each { l -> give(l.filter { it.fn.isInfix }.onEach { if (it.invoke) decline("infix invoke of a value") }, take) } } } else operators(binaryNames[kind] ?: decline("operator ${kindNames[kind]}"), a)
         val applied = choose(levels, listOf(arg), null, expected) ?: decline("missing operator")
         return finish(applied, listOf(arg), expected, dependent, vars, lambdas, null)
     }

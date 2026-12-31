@@ -291,7 +291,8 @@ class Param(
     var constant: Any? = null
 }
 
-sealed class CallableSymbol(val name: String) {
+sealed class CallableSymbol(name: String) {
+    val name: String = Names.of(name)
     var owner: ClassSymbol? = null
     var pack: String = ""
     var origin = Origin.SOURCE

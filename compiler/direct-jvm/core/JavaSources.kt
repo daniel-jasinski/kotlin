@@ -324,13 +324,16 @@ class JavaShape(private val d: JavaDeclaration, private val sources: JavaSources
     /** The header of a class does not see the members of the class. */
     private val header = JavaScope(sources, d.file, d.outer, chain)
     private val inside = JavaScope(sources, d.file, d, chain)
-    private var resolving = false
+
+    /** The thread that finds the supertypes. Several can do so at a time, but none of them inside its own search. */
+    @Volatile
+    private var resolver: Thread? = null
 
     private class Parents(val superName: String, val interfaces: List<String>, val signature: String?)
 
     private val parents: Parents by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        if (resolving) decline("cyclic Java hierarchy")
-        resolving = true
+        if (resolver === Thread.currentThread()) decline("cyclic Java hierarchy")
+        resolver = Thread.currentThread()
         fun name(t: JavaType): String {
             if (t !is JavaNamed || t.parts.size == 1 && header.param(t.parts[0].name) != null) decline("Java supertype")
             return header.resolve(t.parts.map { it.name }) ?: decline("unresolved Java type ${t.parts.joinToString(".") { it.name }}")

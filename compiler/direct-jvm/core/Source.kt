@@ -7,7 +7,10 @@ private val defaultImports = listOf(
     "kotlin", "kotlin/annotation", "kotlin/collections", "kotlin/comparisons", "kotlin/io", "kotlin/ranges", "kotlin/sequences", "kotlin/text", "kotlin/jvm",
 )
 
-class Import(val path: String, val alias: String?, val star: Boolean, val line: Int)
+class Import(val path: String, val alias: String?, val star: Boolean, val line: Int) {
+    /** What the imported declaration is called in the file. */
+    val name: String = alias ?: path.substringAfterLast('/')
+}
 
 class SourceFile(val module: Module, val ast: Ast, val number: Int, val fragment: Fragment? = null) {
     val pack: String
@@ -217,6 +220,13 @@ internal fun nestedClass(symbol: ClassSymbol, name: String): Any? {
 internal const val STARS = 2
 
 class FileScope(val file: SourceFile) : Scope(null) {
+    private val explicit: Map<String, List<Import>> by lazy(LazyThreadSafetyMode.PUBLICATION) { file.imports.filter { !it.star }.groupBy { it.name } }
+    internal val stars: List<Import> by lazy(LazyThreadSafetyMode.PUBLICATION) { file.imports.filter { it.star } }
+    private val aliased: List<Import> by lazy(LazyThreadSafetyMode.PUBLICATION) { file.imports.filter { it.alias != null } }
+
+    /** The imports of one declaration that call it [name]. */
+    internal fun named(name: String): List<Import> = explicit[name].orEmpty()
+
     /** Whether a class of the language hides one from a star import, whose constructors are still there. */
     fun hides(name: String): Boolean = file.module.library.builtin(name).let { c -> c != null && c === classifier(name) && file.imports.any { it.star && file.module.classifier(it.path, name).let { found -> found != null && found !== c } } }
 
@@ -230,13 +240,13 @@ class FileScope(val file: SourceFile) : Scope(null) {
 
     private fun find(name: String): Any? {
         val module = file.module
-        val explicit = file.imports.filter { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name }
+        val explicit = named(name)
             .mapNotNull { module.classifierByPath(it.path) }.distinct()
         if (explicit.size > 1) decline("ambiguous import")
         explicit.singleOrNull()?.let { return it }
         if (!renamed(file.pack, name)) module.classifier(file.pack, name)?.let { return it }
         module.library.builtin(name)?.let { if (!renamed(it.id.substringBeforeLast('/'), name)) return it }
-        val stars = file.imports.filter { it.star && !renamed(it.path, name) }.mapNotNull { import ->
+        val stars = stars.filter { !renamed(it.path, name) }.mapNotNull { import ->
             module.classifier(import.path, name) ?: (module.classifierByPath(import.path) as? ClassSymbol)?.classifier(name)
         }.distinct()
         if (stars.size > 1) decline("ambiguous star import")
@@ -247,9 +257,9 @@ class FileScope(val file: SourceFile) : Scope(null) {
 
     /** A declaration imported under another name is out of sight under its own, unless it is imported under that too. */
     private fun renamed(pack: String, name: String): Boolean {
-        if (file.imports.none { it.alias != null }) return false
+        if (aliased.isEmpty()) return false
         val path = if (pack.isEmpty()) name else "$pack/$name"
-        return file.imports.any { it.path == path && it.alias != null && it.alias != name }
+        return aliased.any { it.path == path && it.alias != name }
     }
 
     private val functions = ConcurrentHashMap<String, List<List<FunctionSymbol>>>()
@@ -276,16 +286,16 @@ class FileScope(val file: SourceFile) : Scope(null) {
     private inline fun <S : CallableSymbol> levels(
         name: String, top: (String, String) -> List<S>, default: (String) -> List<S>, member: (ClassSymbol, String) -> List<S>,
     ): List<List<S>> {
-        val explicit = if (file.imports.isEmpty()) emptyList() else file.imports.filter { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name }.flatMap { import ->
+        val explicit = named(name).flatMap { import ->
             val own = import.path.substringAfterLast('/')
             val home = import.path.substringBeforeLast('/', "")
             top(home, own) + ((file.module.classifierByPath(home) as? ClassSymbol)?.let { member(it, own) }.orEmpty().filter { file.offered(it) })
         }.distinct()
         val own = if (renamed(file.pack, name)) emptyList() else top(file.pack, name)
-        val stars = if (file.imports.none { it.star }) emptyList() else file.imports.filter { it.star && !renamed(it.path, name) }.flatMap { import ->
+        val stars = if (stars.isEmpty()) emptyList() else stars.filter { !renamed(it.path, name) }.flatMap { import ->
             top(import.path, name) + ((file.module.classifierByPath(import.path) as? ClassSymbol)?.let { member(it, name) }.orEmpty().filter { file.offered(it) })
         }.distinct()
-        val others = if (file.imports.none { it.alias != null }) default(name) else defaultImports.flatMap { if (renamed(it, name)) emptyList() else top(it, name) }
+        val others = if (aliased.isEmpty()) default(name) else defaultImports.flatMap { if (renamed(it, name)) emptyList() else top(it, name) }
         return listOf(explicit, own, stars, others).map { level -> if (level.all { file.sees(it) }) level else level.filter { file.sees(it) } }
     }
 }

@@ -107,6 +107,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     }
 
     protected fun <S : CallableSymbol> members(t: Type, name: String, find: (ClassSymbol, String) -> List<Member<S>>): List<Pair<S, ClassType>> {
+        if (t is ClassType && find(t.symbol, name).isEmpty()) return emptyList()
         val types = memberTypes(t)
         val result = ArrayList<Pair<S, ClassType>>()
         fun out(type: ClassType) = type.symbol.origin == Origin.JAVA && !module.visible(type.symbol, scope, file)
@@ -178,6 +179,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     protected class StaticStep(val owner: ClassSymbol) : Step()
     protected class FileStep(val scope: FileScope) : Step()
 
+    private val getters = HashMap<String, String>()
     private var towerScope: Scope? = null
     private var towerSteps: List<Step> = emptyList()
 
@@ -272,42 +274,54 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     private fun takesReceiver(value: Expr): Boolean = infer.zonk(value.type).let { t -> t !is VarType && memberTypes(t).any { it.ext } }
 
-    /** Candidates in the order the language tries them. The first list with an applicable one decides. */
-    protected fun levels(name: String, receiver: Expr?): Sequence<List<Candidate>> = if (receiver != null) explicitLevels(name, receiver) else sequence {
+    /** Gives the levels in the order the language tries them, until one is taken. Never gives an empty one. */
+    protected fun interface Levels { fun each(take: Take): Boolean }
+    protected fun interface Take { fun take(level: List<Candidate>): Boolean }
+
+    protected fun levels(name: String, receiver: Expr?): Levels = if (receiver != null) Levels { explicit(name, receiver, it) } else Levels { implicit(name, it) }
+    protected fun only(level: List<Candidate>): Levels = Levels { level.isNotEmpty() && it.take(level) }
+
+    private fun calls(found: List<Expr>, values: ArrayList<Expr>, selves: List<Expr>, take: Take): Boolean {
+        if (found.isEmpty()) return false
+        if (give(invokes(found), take)) return true
+        for (v in found) if (takesReceiver(v)) {
+            for (self in selves) if (give(invokeOn(v, self), take)) return true
+            values.add(v)
+        }
+        for (v in found) if (outer(v, take)) return true
+        return false
+    }
+
+    protected fun give(level: List<Candidate>, take: Take): Boolean = level.isNotEmpty() && take.take(level)
+
+    private fun implicit(name: String, take: Take): Boolean {
         val steps = tower()
         // Values of function types with receiver, and the instances that can be that receiver.
-        val values = ArrayList<Expr>()
-        val selves = ArrayList<Expr>()
-        suspend fun SequenceScope<List<Candidate>>.call(found: List<Expr>) {
-            yield(invokes(found))
-            for (v in found) if (takesReceiver(v)) {
-                for (self in selves) yield(invokeOn(v, self))
-                values.add(v)
-            }
-            for (v in found) yieldAll(outerInvokes(v))
-        }
+        val values = ArrayList<Expr>(0)
+        val selves = ArrayList<Expr>(4)
         for (step in steps) when (step) {
             is LocalStep -> (step.scope as? LocalScope)?.let { s ->
-                yield(s.functions[name].orEmpty().filter { it.receiver == null }.map { Candidate(it, null, null, null) } + constructors(s.classes[name]))
-                s.variables[name]?.let { call(listOf(callee(it))) }
+                val f = s.functions[name]
+                val c = s.classes[name]
+                if (f != null || c != null) if (give(f.orEmpty().filter { it.receiver == null }.map { Candidate(it, null, null, null) } + constructors(c), take)) return true
+                s.variables[name]?.let { if (calls(listOf(callee(it)), values, selves, take)) return true }
             }
             is SelfStep -> {
                 val self = valueOf(step)
-                yieldAll(hidingLevels(name, self))
-                yield(ownFunctions(self, name))
+                if (hiding(name, self, take)) return true
+                if (give(ownFunctions(self, name), take)) return true
                 val own = memberProperties(self, name, called = true)
-                yield(invokes(own))
-                own.filterTo(values) { takesReceiver(it) }
-                for (v in values) yield(invokeOn(v, self))
-                for (v in own) yieldAll(outerInvokes(v))
+                if (own.isNotEmpty()) { if (give(invokes(own), take)) return true; own.filterTo(values) { takesReceiver(it) } }
+                for (v in values) if (give(invokeOn(v, self), take)) return true
+                for (v in own) if (outer(v, take)) return true
                 selves.add(self)
-                yieldAll(extensionLevels(name, self))
+                if (extensions(name, self, take)) return true
             }
             is StaticStep -> {
                 val c = step.owner
-                yield(staticFunctions(c, name).map { Candidate(it, null, null, null) } + constructors(c.nested(name)?.takeIf { !it.inner } ?: c.alias(name)))
-                call(staticProperties(c, name).map { readProperty(it, null, null, null) })
-                yieldAll(invokeObject(c.nested(name)))
+                if (give(staticFunctions(c, name).map { Candidate(it, null, null, null) } + constructors(c.nested(name)?.takeIf { !it.inner } ?: c.alias(name)), take)) return true
+                if (calls(staticProperties(c, name).map { readProperty(it, null, null, null) }, values, selves, take)) return true
+                if (invokeObject(c.nested(name), take)) return true
             }
             is FileStep -> {
                 val s = step.scope
@@ -316,58 +330,69 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 val properties = s.propertyLevels(name)
                 var i = 0
                 for (level in s.functionLevels(name)) {
-                    if (i == STARS && s.hides(name)) { yield(constructors(found)); decline("class hidden by one of the language") }
-                    yield(level.filter { it.receiver == null }.map { extension(it, null) } + if (i == at) constructors(found) else emptyList())
-                    call(properties[i].filter { it.receiver == null && supplied(it, null) && !file.bodies.isInferring(it) }.map { topProperty(it) })
-                    if (i == at) yieldAll(invokeObject(found))
+                    if (i == STARS && s.hides(name)) { if (give(constructors(found), take)) return true; decline("class hidden by one of the language") }
+                    if (level.isNotEmpty() || i == at) if (give(level.filter { it.receiver == null }.map { extension(it, null) } + if (i == at) constructors(found) else emptyList(), take)) return true
+                    if (properties[i].isNotEmpty()) if (calls(properties[i].filter { it.receiver == null && supplied(it, null) && !file.bodies.isInferring(it) }.map { topProperty(it) }, values, selves, take)) return true
+                    if (i == at) if (invokeObject(found, take)) return true
                     i++
                 }
-                if (at >= i) { yield(constructors(found)); yieldAll(invokeObject(found)) }
+                if (at >= i) { if (give(constructors(found), take)) return true; if (invokeObject(found, take)) return true }
             }
         }
+        return false
     }
 
-    private fun explicitLevels(name: String, receiver: Expr): Sequence<List<Candidate>> = sequence {
-        yieldAll(hidingLevels(name, receiver))
-        yield(ownFunctions(receiver, name))
+    private fun explicit(name: String, receiver: Expr, take: Take): Boolean {
+        if (hiding(name, receiver, take)) return true
+        if (give(ownFunctions(receiver, name), take)) return true
         val own = memberProperties(receiver, name, called = true)
-        yield(invokes(own))
-        for (v in own) yieldAll(outerInvokes(v))
-        yieldAll(extensionLevels(name, receiver))
+        if (own.isNotEmpty()) {
+            if (give(invokes(own), take)) return true
+            for (v in own) if (outer(v, take)) return true
+        }
+        return extensions(name, receiver, take)
     }
 
     /** The library has extensions that win over the members Java gave its collections later. The language knows them by these names alone. */
-    private fun hidingLevels(name: String, receiver: Expr): Sequence<List<Candidate>> =
-        if (name != "forEach" && name != "addSuppressed") emptySequence()
-        else tower().asSequence().filterIsInstance<FileStep>().flatMap { it.scope.functionLevels(name) }
-            .map { level -> level.filter { it.hidesMembers && it.receiver != null }.map { extension(it, receiver) } }
+    private fun hiding(name: String, receiver: Expr, take: Take): Boolean {
+        if (name != "forEach" && name != "addSuppressed") return false
+        for (s in tower()) if (s is FileStep) for (level in s.scope.functionLevels(name)) if (give(level.filter { it.hidesMembers && it.receiver != null }.map { extension(it, receiver) }, take)) return true
+        return false
+    }
+
+    protected fun extensionLevels(name: String, receiver: Expr): List<List<Candidate>> = ArrayList<List<Candidate>>().also { all -> extensions(name, receiver) { all.add(it); false } }
 
     /** What can follow a dot after [receiver] without being its member. */
-    protected fun extensionLevels(name: String, receiver: Expr): Sequence<List<Candidate>> = sequence {
+    protected fun extensions(name: String, receiver: Expr, take: Take): Boolean {
         val given = infer.zonk(receiver.type).let { if (it is LitType) it.default() else it }
         for (step in tower()) when (step) {
             is LocalStep -> (step.scope as? LocalScope)?.let { s ->
-                yield(s.functions[name].orEmpty().filter { it.receiver != null }.map { Candidate(it, null, null, receiver) })
-                s.variables[name]?.let { v -> yield(invokeOn(callee(v), receiver)) }
+                s.functions[name]?.let { f -> if (give(f.filter { it.receiver != null }.map { Candidate(it, null, null, receiver) }, take)) return true }
+                s.variables[name]?.let { v -> if (give(invokeOn(callee(v), receiver), take)) return true }
             }
             is SelfStep -> {
                 val self = valueOf(step)
                 if (admitsNull(infer.zonk(self.type))) continue
-                yield(extensionsIn(self, name, receiver))
-                yield(memberProperties(self, name, called = true).flatMap { invokeOn(it, receiver) })
+                if (give(extensionsIn(self, name, receiver), take)) return true
+                val own = memberProperties(self, name, called = true)
+                if (own.isNotEmpty()) if (give(own.flatMap { invokeOn(it, receiver) }, take)) return true
             }
-            is StaticStep -> yield(staticProperties(step.owner, name).flatMap { invokeOn(readProperty(it, null, null, null), receiver) })
+            is StaticStep -> { val p = staticProperties(step.owner, name); if (p.isNotEmpty()) if (give(p.flatMap { invokeOn(readProperty(it, null, null, null), receiver) }, take)) return true }
             is FileStep -> {
                 val properties = step.scope.propertyLevels(name)
-                for ((i, level) in step.scope.functionLevels(name).withIndex()) {
-                    yield(level.filter { it.receiver?.let { r -> mayBe(given, r) } == true }.map { extension(it, receiver) })
+                val functions = step.scope.functionLevels(name)
+                for (i in functions.indices) {
+                    val level = functions[i]
+                    if (level.isNotEmpty()) if (give(level.filter { it.receiver?.let { r -> mayBe(given, r) } == true }.map { extension(it, receiver) }, take)) return true
+                    if (properties[i].isEmpty()) continue
                     val values = properties[i].filter { it.receiver != null && !file.bodies.isInferring(it) }.mapNotNull { extensionValue(it, receiver) }
-                    yield(invokes(values))
-                    for (v in values) yieldAll(outerInvokes(v))
-                    yield(properties[i].filter { it.receiver == null && !file.bodies.isInferring(it) }.flatMap { invokeOn(topProperty(it), receiver) })
+                    if (give(invokes(values), take)) return true
+                    for (v in values) if (outer(v, take)) return true
+                    if (give(properties[i].filter { it.receiver == null && !file.bodies.isInferring(it) }.flatMap { invokeOn(topProperty(it), receiver) }, take)) return true
                 }
             }
         }
+        return false
     }
 
     /** Whether a value of type [t] can be a receiver of type [wanted], judged by the classes alone. */
@@ -378,23 +403,23 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     }
 
     /** Calls the `invoke` of an object or companion named like a function. */
-    protected fun invokeObject(found: Any?): Sequence<List<Candidate>> {
+    protected fun invokeObject(found: Any?, take: Take): Boolean {
         if (found is SourceClass && !module.visible(found, scope, file)) decline("invisible class")
-        val c = found as? ClassSymbol ?: return emptySequence()
-        val value = objectRef((if (c.isObject) c else c.companion) ?: return emptySequence())
-        return sequenceOf(invokeOn(value, null)) + outerInvokes(value)
+        val c = found as? ClassSymbol ?: return false
+        val value = objectRef((if (c.isObject) c else c.companion) ?: return false)
+        return give(invokeOn(value, null), take) || outer(value, take)
     }
 
     /** Calls through an operator `invoke` that is an extension of the value. */
-    protected fun outerInvokes(value: Expr): Sequence<List<Candidate>> =
-        if (infer.zonk(value.type).let { it is VarType || it.classType?.symbol is FunctionClass }) emptySequence()
-        else extensionLevels("invoke", value).map { level ->
-            level.filter { it.fn.isOperator && !it.invoke }.map { Candidate(it.fn, it.owner, it.dispatch, it.receiver, invoke = true, outer = true) }
+    protected fun outer(value: Expr, take: Take): Boolean =
+        if (infer.zonk(value.type).let { it is VarType || it.classType?.symbol is FunctionClass }) false
+        else extensions("invoke", value) { level ->
+            give(level.filter { it.fn.isOperator && !it.invoke }.map { Candidate(it.fn, it.owner, it.dispatch, it.receiver, invoke = true, outer = true) }, take)
         }
 
     /** Declines a call through an extension `invoke` when a function further out takes the call as well, or could. */
-    protected fun checkOuterInvoke(chosen: Candidate, levels: Sequence<List<Candidate>>) {
-        if (chosen.outer && levels.any { level -> level.any { !it.invoke } }) decline("extension invoke beside a function")
+    protected fun checkOuterInvoke(chosen: Candidate, levels: Levels) {
+        if (chosen.outer && levels.each { level -> level.any { !it.invoke } }) decline("extension invoke beside a function")
     }
 
     /** A property of a file, or one imported from an object. */
@@ -437,7 +462,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val t = infer.zonk(receiver.type)
         if (mayBeNull(t)) return emptyList()
         // A getter that overrides one of Java is a property to a call as well, so that its result takes part.
-        if (called && name.isNotEmpty() && name[0] !in 'A'..'Z' && members(t, "get" + name.replaceFirstChar { it.uppercaseChar() }) { c, n -> c.allFunctions(n) }.any { (f, _) -> f.implicit && f.isOverride && f.params.isEmpty() }) decline("call beside an inferred getter")
+        if (called && name.isNotEmpty() && name[0] !in 'A'..'Z' && members(t, getters.getOrPut(name) { "get" + name.replaceFirstChar { it.uppercaseChar() } }) { c, n -> c.allFunctions(n) }.any { (f, _) -> f.implicit && f.isOverride && f.params.isEmpty() }) decline("call beside an inferred getter")
         return membersOf(receiver, t, name) { c, n -> c.allProperties(n) }.filter { (p, owner) -> p.receiver == null && canSee(p, receiver) && supplied(p, owner) && !(called && file.bodies.isInferring(p)) }
             .map { (p, owner) -> readProperty(p, owner, receiver, null, called) }
     }
@@ -750,15 +775,20 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     }
 
     /** Tries each level in turn and commits the constraints of the chosen candidate. */
-    protected fun choose(levels: Sequence<List<Candidate>>, args: List<CallArg>, types: List<Type>?, expected: Type?): Applied? {
+    protected fun choose(levels: Levels, args: List<CallArg>, types: List<Type>?, expected: Type?): Applied? {
         val refers = args.any(::isReference)
-        for (level in levels) {
-            if (level.isEmpty()) continue
+        var chosen: Applied? = null
+        levels.each { level -> pick(level, refers, args, types).also { chosen = it } != null }
+        return chosen
+    }
+
+    private fun pick(level: List<Candidate>, refers: Boolean, args: List<CallArg>, types: List<Type>?): Applied? {
+        run {
             if (level.size == 1 && !refers) {
                 val m = infer.mark()
                 apply(level[0], args, types)?.let { return it }
                 infer.rollback(m)
-                continue
+                return null
             }
             val fitting = ArrayList<Applied>()
             for (c in level) {
@@ -767,14 +797,13 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 infer.rollback(m)
             }
             // A reference that no candidate can take sends the call to the next level.
-            if (fitting.isEmpty() || refers && fitting.none { takesReferences(it, args, types) }) continue
+            if (fitting.isEmpty() || refers && fitting.none { takesReferences(it, args, types) }) return null
             if (fitting.size > 1 && builders.isNotEmpty() && args.indices.any { i -> builders.any { mentions(infer.zonk(args[i].expr.type), it) } && !fitting.all { takesAll(it, it.slots[i]) } }) decline("overload in builder inference")
             if (fitting.size > 1 && fitting.any { f -> args.indices.any { i -> args[i].expr !is Deferred && f.candidate.fn.params[f.slots[i]].let { it.vararg ?: it.type }.classType?.symbol?.isSuspendFunction == true && !isSuspend(args[i].expr.type) } }) decline("overload on a suspend conversion")
             val normal = fitting.filter { !it.candidate.fn.lowPriority }
             val best = specific(normal.ifEmpty { fitting }, args, types)
             return apply(best.candidate, args, types)!!
         }
-        return null
     }
 
     private fun takesReferences(a: Applied, args: List<CallArg>, types: List<Type>?): Boolean {
@@ -1020,6 +1049,11 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
      * inputs are known, because its result can determine other variables.
      */
     protected fun complete(firstVar: Int, firstLambda: Int) {
+        if (open.size > firstVar || postponed.size > firstLambda) settle(firstVar, firstLambda)
+        if (open.isEmpty() && afterwards.isNotEmpty()) { val checks = ArrayList(afterwards); afterwards.clear(); for (check in checks) check() }
+    }
+
+    private fun settle(firstVar: Int, firstLambda: Int) {
         while (true) {
             val ready = (firstLambda until postponed.size).firstOrNull { i -> inputsKnown(postponed[i]) }
             if (ready != null) {
@@ -1073,7 +1107,6 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         }
         if (kept.isEmpty()) while (open.size > firstVar) open.removeLast()
         else for (i in open.size - 1 downTo firstVar) if (open[i] !in kept) open.removeAt(i)
-        if (open.isEmpty() && afterwards.isNotEmpty()) { val checks = ArrayList(afterwards); afterwards.clear(); for (check in checks) check() }
     }
 
     /** Variables of calls around the current one that only the body of a lambda can determine. */
@@ -1377,8 +1410,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 }
 
 internal fun FileScope.classifierLevel(name: String): Int {
-    if (file.imports.any { !it.star && (it.alias ?: it.path.substringAfterLast('/')) == name && file.module.classifierByPath(it.path) != null }) return 0
+    if (named(name).any { file.module.classifierByPath(it.path) != null }) return 0
     if (file.module.classifier(file.pack, name) != null) return 1
-    if (file.imports.any { it.star && (file.module.classifier(it.path, name) ?: (file.module.classifierByPath(it.path) as? ClassSymbol)?.nested(name)) != null }) return 2
+    if (stars.any { (file.module.classifier(it.path, name) ?: (file.module.classifierByPath(it.path) as? ClassSymbol)?.nested(name)) != null }) return 2
     return 3
 }

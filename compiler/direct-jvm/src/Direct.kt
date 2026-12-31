@@ -24,6 +24,8 @@ class DirectParser : UserDataHolderBase(), SemanticWhitespaceAwarePsiBuilder {
     private var count = 0
     private var pos = 0
     private var tokens = arrayOfNulls<IElementType>(2048)
+    /** What starts at each token when signs such as `?.` count as one. */
+    private var whole = arrayOfNulls<IElementType>(2048)
     private var offsets = IntArray(2048)
     private var lines = BooleanArray(2048)
     private var trivia = BooleanArray(2048)
@@ -33,8 +35,24 @@ class DirectParser : UserDataHolderBase(), SemanticWhitespaceAwarePsiBuilder {
         if (slot !in labels.indices) return token.toString()
         return labels[slot] ?: token.toString().also { labels[slot] = it }
     }
-    private val newlines = ArrayDeque<Boolean>()
-    private val joins = ArrayDeque<Boolean>()
+    private val newlines = Switch()
+    private val joins = Switch()
+    private var textAt = -1
+    private var textHere = ""
+
+    /** A setting that the grammar changes for a while and then takes back. */
+    private class Switch {
+        @JvmField var on = true
+        private var before = BooleanArray(64)
+        private var depth = 0
+        fun reset() { on = true; depth = 0 }
+        fun set(value: Boolean) {
+            if (depth == before.size) before = before.copyOf(depth * 2)
+            before[depth++] = on
+            on = value
+        }
+        fun restore() { on = before[--depth] }
+    }
     private var lastDone: Mark? = null
 
     // Events 2*i and 2*i+1 open and close a production. Precede inserts an
@@ -63,10 +81,9 @@ class DirectParser : UserDataHolderBase(), SemanticWhitespaceAwarePsiBuilder {
         next[0]=0
         if(marks.isEmpty()) marks.add(Mark(0))
         lastDone=null
-        newlines.clear()
-        newlines.add(true)
-        joins.clear()
-        joins.add(true)
+        newlines.reset()
+        joins.reset()
+        textAt = -1
         count=0
         var sawLine=false
         lexer.start(text)
@@ -74,6 +91,7 @@ class DirectParser : UserDataHolderBase(), SemanticWhitespaceAwarePsiBuilder {
             if(count+1>=offsets.size) {
                 val n=offsets.size*2
                 tokens=tokens.copyOf(n)
+                whole=whole.copyOf(n)
                 offsets=offsets.copyOf(n)
                 lines=lines.copyOf(n)
                 trivia=trivia.copyOf(n)
@@ -94,6 +112,7 @@ class DirectParser : UserDataHolderBase(), SemanticWhitespaceAwarePsiBuilder {
         offsets[count]=text.length
         tokens[count]=null
         lines[count]=true
+        for (i in 0..count) whole[i] = joined(i)
         pos=skip(0)
         KotlinParsing.createForTopLevelNonLazy(this).parseFile()
         check(eof())
@@ -252,40 +271,47 @@ class DirectParser : UserDataHolderBase(), SemanticWhitespaceAwarePsiBuilder {
         return if(i in 0 until count) tokens[i] else null
     }
     override fun eof()=pos>=count
-    override fun remapCurrentToken(type:IElementType) { tokens[pos]=type }
+    override fun remapCurrentToken(type:IElementType) {
+        tokens[pos]=type
+        whole[pos]=joined(pos)
+        if (pos>0) whole[pos-1]=joined(pos-1)
+    }
     override fun isWhitespaceOrComment(type:IElementType)=WHITE_SPACE_OR_COMMENT_BIT_SET.contains(type)
-    override fun newlineBeforeCurrentToken()=newlines.last() && lines[pos]
-    override fun disableNewlines() { newlines.add(false) }
-    override fun enableNewlines() { newlines.add(true) }
-    override fun restoreNewlinesState() { newlines.removeLast() }
-    override fun disableJoiningComplexTokens() { joins.add(false) }
-    override fun enableJoiningComplexTokens() { joins.add(true) }
-    override fun restoreJoiningComplexTokensState() { joins.removeLast() }
+    override fun newlineBeforeCurrentToken()=newlines.on && lines[pos]
+    override fun disableNewlines() { newlines.set(false) }
+    override fun enableNewlines() { newlines.set(true) }
+    override fun restoreNewlinesState() { newlines.restore() }
+    override fun disableJoiningComplexTokens() { joins.set(false) }
+    override fun enableJoiningComplexTokens() { joins.set(true) }
+    override fun restoreJoiningComplexTokensState() { joins.restore() }
     private fun joined(i:Int):IElementType? {
-        val a=tokens[i]
-        if(!joins.last()) return a
-        return when(a) {
+        return when(val a=tokens[i]) {
             QUEST -> when(tokens[i+1]) { DOT -> SAFE_ACCESS; COLON -> ELVIS; else -> a }
             EXCL -> if(tokens[i+1]==EXCL) EXCLEXCL else a
             OR -> if(tokens[i+1]==DOT) ERROR_SAFE_ACCESS else a
             else -> a
         }
     }
-    override fun getTokenType()=joined(pos)
+    private fun at(i:Int):IElementType? = if(joins.on) whole[i] else tokens[i]
+    override fun getTokenType()=at(pos)
     override fun lookAhead(steps:Int):IElementType? {
         var i=pos
         repeat(steps) {
             if(i>=count) return null
-            i=skip(i+if(joined(i)===tokens[i]) 1 else 2)
+            i=skip(i+if(at(i)===tokens[i]) 1 else 2)
         }
-        return joined(i)
+        return at(i)
     }
     override fun getTokenText():String? {
         if(eof()) return null
-        return text.substring(offsets[pos],offsets[pos+if(joined(pos)===tokens[pos]) 1 else 2])
+        if (textAt == pos) return textHere
+        val long = at(pos)!==tokens[pos]
+        val here = text.substring(offsets[pos],offsets[pos+if(long) 2 else 1])
+        if (!long) { textAt = pos; textHere = here }
+        return here
     }
     override fun advanceLexer() {
-        val type=joined(pos) ?: return
+        val type=at(pos) ?: return
         if(type===tokens[pos]) pos=skip(pos+1)
         else {
             val m=mark()

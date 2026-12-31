@@ -111,7 +111,13 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
     /** The class [name] of an expression in an inline function. */
     internal fun copied(name: String): Copied? = copies[name] ?: path.read("$name.class")?.let { bytes -> Copied(name, bytes).also { copies[name] = it } }
 
-    open fun classFile(name: String): ClassInfo? = path.read("$name.class")?.let { ClassFile(it) }
+    private val classFiles = ConcurrentHashMap<String, Any>()
+
+    /** What [InlineCode] and [Hierarchy] have found out about classes of the library. */
+    internal val inlineCode = ConcurrentHashMap<String, Any>()
+    internal val hierarchyNodes = ConcurrentHashMap<String, Any>()
+
+    open fun classFile(name: String): ClassInfo? = classFiles.getOrPut(name) { path.read("$name.class")?.let { ClassFile(it) } ?: Unit } as? ClassInfo
     private val present = ConcurrentHashMap<String, Boolean>()
 
     /** Whether there is a class file of this JVM name. */

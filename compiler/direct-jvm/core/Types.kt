@@ -20,6 +20,22 @@ sealed class Type {
     /** The type is written with `?`. A type parameter can still hold null without it. */
     abstract val nullable: Boolean
     abstract fun with(nullable: Boolean): Type
+
+    /** Which of [VARIABLES], [PARAMETERS] and [CAPTURED] types occur in it. */
+    @JvmField internal var holds = 0
+
+    /** The JVM type of a value, once something has asked for it. */
+    @JvmField internal var desc: String? = null
+}
+
+internal const val VARIABLES = 1
+internal const val PARAMETERS = 2
+internal const val CAPTURED = 4
+
+private fun held(args: List<Arg>): Int {
+    var all = 0
+    for (i in args.indices) args[i].let { if (it.variance != Variance.STAR) all = all or it.type.holds }
+    return all
 }
 
 /** The annotation that keeps the number of context parameters of a function type. */
@@ -42,6 +58,10 @@ class ClassType(val symbol: ClassSymbol, val args: List<Arg>, override val nulla
 
     override fun equals(other: Any?): Boolean =
         this === other || other is ClassType && other.symbol === symbol && other.nullable == nullable && other.args == args
+
+    init {
+        if (args.isNotEmpty()) holds = held(args)
+    }
 
     private var hash = 0
     override fun hashCode(): Int {
@@ -86,6 +106,10 @@ internal val Type.notes: List<TypeAnnotation>
 
 /** [definite] is `T & Any`. */
 class ParamType(val param: TypeParam, override val nullable: Boolean, val definite: Boolean = false, val notes: List<TypeAnnotation> = emptyList()) : Type() {
+    init {
+        holds = PARAMETERS
+    }
+
     override fun with(nullable: Boolean): Type = when {
         nullable -> if (this.nullable) this else ParamType(param, true, false, notes)
         this.nullable -> if (notes.isEmpty()) param.type else ParamType(param, false, false, notes)
@@ -99,6 +123,10 @@ class ParamType(val param: TypeParam, override val nullable: Boolean, val defini
 
 /** A Java type of unknown nullability or mutability. Both bounds are ordinary types. */
 class FlexType(val lower: Type, val upper: Type) : Type() {
+    init {
+        holds = lower.holds or upper.holds
+    }
+
     override val nullable get() = lower.nullable
     override fun with(nullable: Boolean): Type =
         if (nullable) flexible(lower.with(true), upper.with(true)) else map { it.with(false) }
@@ -109,6 +137,10 @@ class FlexType(val lower: Type, val upper: Type) : Type() {
 }
 
 class VarType(val v: InferVar, override val nullable: Boolean, val definite: Boolean = false) : Type() {
+    init {
+        holds = VARIABLES
+    }
+
     override fun with(nullable: Boolean): Type = if (nullable == this.nullable) this else VarType(v, nullable)
     override fun equals(other: Any?) = other is VarType && other.v === v && other.nullable == nullable && other.definite == definite
     override fun hashCode() = System.identityHashCode(v)
@@ -134,6 +166,10 @@ class LitType(val value: Long, override val nullable: Boolean = false, val compu
  * argument says.
  */
 class CapturedType(val arg: Arg, val upper: Type, override val nullable: Boolean = false, private val bound: ((Type) -> Type)? = null, val real: Boolean = false) : Type() {
+    init {
+        holds = PARAMETERS or CAPTURED or if (arg.variance != Variance.STAR) arg.type.holds else 0
+    }
+
     /** The declared bound in terms of the captured type itself, if it mentions the parameter. */
     val exact: Type? get() = bound?.invoke(CapturedType(arg, upper, false, bound, real))
 
@@ -145,6 +181,10 @@ class CapturedType(val arg: Arg, val upper: Type, override val nullable: Boolean
 }
 
 class InterType(val parts: List<Type>) : Type() {
+    init {
+        for (p in parts) holds = holds or p.holds
+    }
+
     override val nullable get() = parts.all { it.nullable }
     override fun with(nullable: Boolean): Type = InterType(parts.map { it.with(nullable) })
     override fun equals(other: Any?) = other is InterType && other.parts.toSet() == parts.toSet()
@@ -238,7 +278,7 @@ class Subst(private val params: List<TypeParam>, private val types: List<Type>, 
     /** What each parameter stands for, by its name. */
     fun byName(): Map<String, Type> = next?.byName().orEmpty() + params.indices.associate { params[it].name to types[it] }
 
-    operator fun invoke(t: Type): Type = if (this === NONE) t else when (t) {
+    operator fun invoke(t: Type): Type = if (this === NONE || t.holds and (PARAMETERS or CAPTURED) == 0) t else when (t) {
         is ClassType -> if (t.args.isEmpty()) t else {
             var changed: ArrayList<Arg>? = null
             for (i in t.args.indices) {
@@ -293,14 +333,7 @@ internal val Type.classType: ClassType? get() = when (this) {
 }
 internal val Type.symbol: ClassSymbol? get() = classType?.symbol
 internal fun Type.isClass(id: String): Boolean = this is ClassType && symbol.id == id
-internal fun Type.mentionsVar(): Boolean = when (this) {
-    is ClassType -> args.any { it.variance != Variance.STAR && it.type.mentionsVar() }
-    is VarType -> true
-    is FlexType -> lower.mentionsVar() || upper.mentionsVar()
-    is InterType -> parts.any { it.mentionsVar() }
-    is CapturedType -> arg.variance != Variance.STAR && arg.type.mentionsVar()
-    is ParamType, is LitType -> false
-}
+internal fun Type.mentionsVar(): Boolean = holds and VARIABLES != 0
 
 /** Whether an array of `Nothing` occurs in the type. K2 allows no declaration and no expression to have it. */
 internal fun Type.hasEmptyArray(): Boolean = when (this) {
@@ -337,10 +370,4 @@ internal fun Type.takesImpossible(): Boolean = when (this) {
     is CapturedType, is VarType, is ParamType, is LitType -> false
 }
 
-internal fun Type.mentionsCaptured(): Boolean = when (this) {
-    is ClassType -> args.any { it.variance != Variance.STAR && it.type.mentionsCaptured() }
-    is CapturedType -> true
-    is FlexType -> lower.mentionsCaptured() || upper.mentionsCaptured()
-    is InterType -> parts.any { it.mentionsCaptured() }
-    is VarType, is ParamType, is LitType -> false
-}
+internal fun Type.mentionsCaptured(): Boolean = holds and CAPTURED != 0

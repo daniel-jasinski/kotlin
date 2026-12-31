@@ -40,6 +40,57 @@ private object KindTable {
 }
 
 /**
+ * The names of declarations and of what refers to them, each as one object, so
+ * that a comparison of equal ones ends at once and a hash is known already.
+ */
+internal object Names {
+    private const val LIMIT = 1 shl 17
+    private class Table(val slots: Array<String?>, var used: Int)
+
+    @Volatile
+    private var table = Table(arrayOfNulls(1 shl 12), 0)
+
+    fun of(text: String, start: Int, end: Int): String {
+        var hash = 0
+        for (i in start until end) hash = hash * 31 + text[i].code
+        val slots = table.slots
+        var at = place(hash, slots.size)
+        while (true) {
+            val known = slots[at] ?: return add(text.substring(start, end))
+            if (known.length == end - start && known.hashCode() == hash && text.startsWith(known, start)) return known
+            at = at + 1 and slots.size - 1
+        }
+    }
+
+    fun of(name: String): String = of(name, 0, name.length)
+
+    @Synchronized
+    private fun add(name: String): String {
+        var table = table
+        // A service that runs for long sees ever more names. Those in use stay equal without the table.
+        if (table.used >= LIMIT) table = Table(arrayOfNulls(1 shl 12), 0)
+        else if (table.used * 2 >= table.slots.size) table = Table(arrayOfNulls(table.slots.size * 2), 0).also { new -> for (s in table.slots) if (s != null) put(new, s) }
+        // The constants of the compiler are names too.
+        return put(table, name.intern()).also { this.table = table }
+    }
+
+    private fun put(table: Table, name: String): String {
+        val slots = table.slots
+        var at = place(name.hashCode(), slots.size)
+        while (true) {
+            val known = slots[at] ?: break
+            if (known == name) return known
+            at = at + 1 and slots.size - 1
+        }
+        slots[at] = name
+        table.used++
+        return name
+    }
+
+    private fun place(hash: Int, size: Int) = hash xor (hash ushr 15) and size - 1
+}
+
+/**
  * One file as a flat preorder tree. Node 0 is the file. Punctuation is
  * dropped, so the children of a node are its operands in source order.
  */
@@ -166,13 +217,22 @@ class Ast(val file: String, val text: String, parser: DirectParser) : SyntaxSink
     /** The line of a declaration with its annotations, but without its comment. */
     fun annotated(n: Int): Int = line(start(if (first(n) >= 0 && text.startsWith("/*", start(n))) first(n) else n))
 
-    /** The text of an identifier, or of the identifier a node holds, without its backticks. */
+    private var names = emptyArray<String?>()
+
+    /** The text of an identifier, or of the identifier a node holds, without its backticks. Equal names are the same object. */
     fun name(n: Int): String {
+        if (n < 0) return ""
+        if (names.size < size) names = arrayOfNulls(size)
+        val names = names
+        return names[n] ?: read(n).also { names[n] = it }
+    }
+
+    private fun read(n: Int): String {
         val id = if (kind(n) == IDENTIFIER) n else child(n, IDENTIFIER)
-        if (id < 0) return if (kind(n) == REFERENCE_EXPRESSION) raw(n) else ""
+        if (id < 0) return if (kind(n) == REFERENCE_EXPRESSION) Names.of(text, starts[n], ends[n]) else ""
         val start = starts[id]
         val end = ends[id]
-        return if (text[start] == '`') text.substring(start + 1, end - 1) else text.substring(start, end)
+        return if (text[start] == '`') Names.of(text, start + 1, end - 1) else Names.of(text, start, end)
     }
 
     fun modifier(n: Int, keyword: Int): Boolean = has(child(n, MODIFIER_LIST), keyword)
@@ -186,7 +246,20 @@ class Ast(val file: String, val text: String, parser: DirectParser) : SyntaxSink
         result
     }
 
+    private var near = 0
+
     fun line(offset: Int): Int {
+        // Most questions are about the line of the last one or one after it.
+        val lines = lines
+        var line = near
+        if (lines[line] <= offset) for (step in 0..2) {
+            if (line + 1 == lines.size || offset < lines[line + 1]) { near = line; return line + 1 }
+            line++
+        }
+        return search(lines, offset).also { near = it - 1 }
+    }
+
+    private fun search(lines: IntArray, offset: Int): Int {
         val found = lines.binarySearch(offset)
         return if (found >= 0) found + 1 else -found - 1
     }

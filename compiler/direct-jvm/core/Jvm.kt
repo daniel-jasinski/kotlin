@@ -58,7 +58,8 @@ internal val unsigned: Map<String, String> = mapOf("UInt" to "I", "ULong" to "J"
 
 /** What the JVM knows of a descriptor of a value or a method. */
 internal fun raw(desc: String): String {
-    if (desc.indexOf(MARK) < 0 && desc.indexOf(NULLABLE_MARK) < 0) return desc
+    // Only a method has marks further in.
+    if (desc[0] == '(') { if (desc.indexOf(MARK) < 0 && desc.indexOf(NULLABLE_MARK) < 0) return desc } else if (!isMarked(desc)) return desc
     val out = StringBuilder(desc.length)
     var i = 0
     while (i < desc.length) {
@@ -83,8 +84,9 @@ internal fun classesOf(t: Type): List<ClassSymbol> = when (t) {
 }
 
 /** The JVM type of a value. */
-internal fun descOf(type: Type): String {
-    val t = settled(type)
+internal fun descOf(type: Type): String = type.desc ?: jvmDesc(settled(type)).also { if (!type.mentionsVar()) type.desc = it }
+
+private fun jvmDesc(t: Type): String {
     return when (t) {
         is ClassType -> classDesc(t)
         is ParamType -> {
@@ -414,8 +416,7 @@ internal class Hierarchy(private val module: Module) {
 
     private companion object {
         // Library classes do not change while their library is loaded.
-        val known = ConcurrentHashMap<Library, ConcurrentHashMap<String, Any>>()
-        fun loaded(library: Library, name: String): Node? = known.getOrPut(library) { ConcurrentHashMap() }.getOrPut(name) {
+        fun loaded(library: Library, name: String): Node? = library.hierarchyNodes.getOrPut(name) {
             library.classFile(name)?.let { Node(it.superName, it.interfaces, it.access and 0x200 != 0) } ?: Unit
         } as? Node
     }

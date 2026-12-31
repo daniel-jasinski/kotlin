@@ -377,11 +377,35 @@ memory, where K2 writes them to a directory. Other work on the machine
 changes the numbers a lot, so compare two versions side by side.
 
 The goal is 100,000 lines per second. On the development machine, which
-had other work to do, 8 threads compiled `core`, 21,000 lines in 41 files,
-at medians of 82,000 to 100,000 and at best at 117,000. One thread reached
-27,000 to 36,000 and at best 39,000. K2 reached 2,800 for an
-earlier `core` of 17,700 lines. The largest file limits the gain, as one
+had other work to do, 8 threads compiled `core`, 23,000 lines in 43 files,
+at medians of 87,000 to 93,000 and at best at 111,000. One thread reached
+39,000 and at best 44,000. K2 reached 2,800 for an earlier `core` of
+17,700 lines. The largest file limits the gain, as one
 thread resolves it.
+
+The hardware counters of the processor say where one warm thread loses
+its time: about 39% of what it could start goes to waiting for code to
+arrive, 16% to wrong guesses of branches and 19% to memory and busy units
+together. The compiler runs a lot of different code for each expression,
+which does not fit the first cache for instructions. So less code and less
+repeated work help here, where a denser layout of the data does not. For
+that reason
+
+* `Names` keeps each name as one object, so that equal names compare as
+  the same reference and have their hash,
+* a `Type` knows whether it mentions variables, parameters or captured
+  types, and keeps its descriptor, so that most walks over a type end at
+  its root,
+* a lookup hands on one level of candidates at a time and leaves out the
+  empty ones,
+* a `Library` keeps the class files that it has read, and
+* labels for lines and variables start no block in ASM, which computes a
+  frame for each block.
+
+`perf stat` with the events `instructions` and `cycles` for the thread
+`direct-jvm` compares two versions far better than the time does, once the
+compiler has run for a minute or more. It needs
+`kernel.perf_event_paranoid` at 1 or below.
 
 ## Upstream box tests
 

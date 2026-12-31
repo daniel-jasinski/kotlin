@@ -90,7 +90,9 @@ class Infer {
     }
 
     /** Replaces the variables that are already fixed. */
-    fun zonk(t: Type): Type = when (t) {
+    fun zonk(t: Type): Type = if (t.holds and (VARIABLES or CAPTURED) == 0) t else replaced(t)
+
+    private fun replaced(t: Type): Type = when (t) {
         is VarType -> t.v.fixed?.let { f ->
             val z = zonk(f)
             if (t.nullable) z.with(true) else if (t.definite) { if (z is InterType && z.parts.any { it is ParamType }) decline("intersection type that cannot be null"); definite(z) } else z

@@ -167,10 +167,8 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
     }
 
     companion object {
-        private val loaded = ConcurrentHashMap<Library, ConcurrentHashMap<String, Any>>()
-
         fun load(library: Library, owner: String, name: String, desc: String): InlineCode? =
-            loaded.getOrPut(library) { ConcurrentHashMap() }.getOrPut("$owner.$name$desc") {
+            library.inlineCode.getOrPut("$owner.$name$desc") {
                 var found: MethodNode? = null
                 library.path.read("$owner.class")?.let { bytes ->
                     ClassReader(bytes).accept(object : ClassVisitor(Opcodes.API_VERSION) {
