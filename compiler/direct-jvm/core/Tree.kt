@@ -165,6 +165,9 @@ class SamWrap(val value: Expr, override var type: Type) : Expr()
 
 /** A normal function where the callee wants a suspend function: conversion [number] of the code around it. */
 class SuspendWrap(val value: Expr, override var type: Type, val number: Int) : Expr()
+
+/** The same object each time: the class holds the [value] from its start. That uses nothing of the code around it. */
+class HeldOnce(val value: Expr, override var type: Type) : Expr()
 class ClassLit(val of: Type?, val value: Expr?, override var type: Type) : Expr()
 class DeclareClass(val symbol: SourceClass) : Expr() { override var type: Type = Builtins.unit }
 class DeclareFunction(val fn: FunctionSymbol) : Expr() { override var type: Type = Builtins.unit }
@@ -316,6 +319,7 @@ internal inline fun Expr.children(visit: (Expr) -> Unit) {
         is PropertyRef -> bound?.let(visit)
         is SamWrap -> visit(value)
         is SuspendWrap -> visit(value)
+        is HeldOnce -> visit(value)
         is SamOrLambda -> visit(value)
         is ClassLit -> value?.let(visit)
         is Const, is GetLocal, is ThisRef, is SuperRef, is ObjectRef, is Jump, is LambdaExpr, is DeclareClass, is DeclareFunction, is Qualifier, is Deferred -> Unit
@@ -422,6 +426,7 @@ internal fun Expr.mapped(visit: (Expr) -> Expr): Expr {
         is FunctionRef -> bound?.let(visit).let { if (it === bound) this else with(it) }
         is PropertyRef -> bound?.let(visit).let { if (it === bound) this else PropertyRef(prop, it, type).also { r -> r.owner = owner; r.holder = holder; r.name = name; r.taken = taken } }
         is SamWrap -> visit(value).let { if (it === value) this else SamWrap(it, type) }
+        is HeldOnce -> visit(value).let { if (it === value) this else HeldOnce(it, type) }
         is SuspendWrap -> visit(value).let { if (it === value) this else SuspendWrap(it, type, number) }
         is SamOrLambda -> visit(value).let { if (it === value) this else SamOrLambda(it, type) }
         is ClassLit -> value?.let(visit).let { if (it === value) this else ClassLit(of, it, type) }

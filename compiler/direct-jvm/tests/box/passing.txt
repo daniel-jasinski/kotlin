@@ -18,6 +18,7 @@ compiler/direct-jvm/testData/box/commonSmartCasts.kt
 compiler/direct-jvm/testData/box/commonSupertypes.kt
 compiler/direct-jvm/testData/box/companionFieldsOfInterfaces.kt
 compiler/direct-jvm/testData/box/constantsDeclaredLater.kt
+compiler/direct-jvm/testData/box/constantsInLibraries.kt
 compiler/direct-jvm/testData/box/contextParameters.kt
 compiler/direct-jvm/testData/box/copiedDefaults.kt
 compiler/direct-jvm/testData/box/dataObjects.kt

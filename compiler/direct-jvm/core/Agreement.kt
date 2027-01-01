@@ -293,7 +293,7 @@ internal class Agreement(private val there: Module, private val here: Module) {
         is SuperRef -> same(a.owner, (b as SuperRef).owner) && same(a.parent, b.parent)
         is Step -> a.by == (b as Step).by
         is ObjectRef -> same(a.symbol, (b as ObjectRef).symbol)
-        is Block, is Throw, is NotNull, is Concat, is Not, is SamWrap, is SamOrLambda, is Discard, is NoMatch -> true
+        is Block, is Throw, is NotNull, is Concat, is Not, is SamWrap, is SamOrLambda, is HeldOnce, is Discard, is NoMatch -> true
         is Qualifier -> false
         is Deferred -> same(a.actual, (b as Deferred).actual)
         else -> false

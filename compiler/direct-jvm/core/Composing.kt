@@ -208,7 +208,8 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
         val unit = isUnit(settled(f.result))
         val restarts = unit && !frame.isLocalFunction && !isLocal(f.owner) && !f.isInline && annotated.restarts && !annotated.explicit && !annotated.reads && (f.modality == Modality.FINAL || f.closed)
         // A default takes the place of what the caller passes, also when the function runs again.
-        val passed = given.map { l -> if (l in frame.defaults) local(l.name, l.type, frame) else l }
+        // K2 looks for the place of a default in the parameter itself when it copies the code of an inline function.
+        val passed = given.map { l -> if (l in frame.defaults && !f.isInline) local(l.name, l.type, frame) else l }
         val composer = local("\$composer", runtime.givenComposer, frame)
         val changed = List(changeWords(slots(f, annotated.given))) { local(runtime.numbered("\$changed", it), Builtins.int, frame) }
         val masks = full.params.drop(given.size + 1 + changed.size).map { local(it.name, Builtins.int, frame) }
@@ -226,7 +227,7 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
 
         val before = Span(code, live = true)
         val defaults = LinkedHashMap<Local, Expr>()
-        for ((l, d) in frame.defaults) defaults[l] = map(d, before).also { if (!isFixed(it)) code.varying.add(l) }
+        for ((l, d) in frame.defaults) defaults[l] = default(f, l.param, d, before).also { if (!isFixed(it)) code.varying.add(l) }
         before.needAll()
         before.settle()
         if (annotated.forwards) forwarded = frame.body.let { if (it is Return) it.value else (it as Block).body.single() }
@@ -257,6 +258,11 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
             if (code.groupRequired && !ends(body)) out.add(runtime.endReplace(c))
         }
         frame.body = whole(out, result, frame)
+    }
+
+    private fun default(f: FunctionSymbol, p: Param?, value: Expr, at: Spot): Expr {
+        val x = value.real
+        return if (p != null && inlines(f, p) && x is LambdaExpr && x.sam == null) expand(x, p, Arguments(at, composable = true, catches = false)) else map(value, at)
     }
 
     private fun isLocal(c: ClassSymbol?): Boolean = (c as? SourceClass)?.isLocal == true
@@ -894,6 +900,9 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
         return if (remembers(at) && canKeep(held)) remembered(e, held.map(::shown), at) else e
     }
 
+    /** Whether the code around a place can end up in another class. */
+    private fun travels(at: Spot): Boolean = generateSequence(at) { it.outer }.any { it is Routine && (it.frame.symbol?.isInline == true || it.frame.accessor != null) }
+
     private fun canKeep(held: Set<Any>): Boolean = held.none { it is Local && (it.isVar || it.inlineable || it.delegates != null && initial[it]?.real is PropertyRef) }
 
     private fun shown(what: Any): Expr = if (what is Local) runtime.get(what) else (what as ClassSymbol).let { ThisRef(it, it.self) }
@@ -943,6 +952,7 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
         out.add(start.run(body))
         frame.body = Block(out, Builtins.unit)
         retype(e)
+        if (held.isEmpty() && !travels(at)) return HeldOnce(runtime.lambda(null, key(), false, e, wanted), wanted).also { it.line = e.line; fixed.add(it) }
         val keeps = remembers(at)
         if (keeps) Span.composes(at, grouped = true)
         return runtime.lambda(if (keeps) at.composer else null, key(), held.isNotEmpty(), e, wanted).also { it.line = e.line; if (keeps) fixed.add(it) }

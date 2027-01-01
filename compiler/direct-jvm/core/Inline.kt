@@ -8,6 +8,7 @@ import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type as AsmType
 import org.jetbrains.org.objectweb.asm.tree.AbstractInsnNode
 import org.jetbrains.org.objectweb.asm.tree.FieldInsnNode
+import org.jetbrains.org.objectweb.asm.tree.IincInsnNode
 import org.jetbrains.org.objectweb.asm.tree.InsnNode
 import org.jetbrains.org.objectweb.asm.tree.IntInsnNode
 import org.jetbrains.org.objectweb.asm.tree.InvokeDynamicInsnNode
@@ -96,6 +97,41 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
         if (!isFinallyMarker(list[start]) || depth == null) decline("finally block of an inline function")
         val end = (start until list.size()).firstOrNull { isFinallyMarker(list[it]) && (list[it] as MethodInsnNode).name == "finallyEnd" && list[it - 1].constant == depth } ?: decline("finally block of an inline function")
         return start + 1..end - 2
+    }
+
+    /** A test of some [bits] of a parameter, and how many instructions lie behind it up to its target. */
+    class BitTest(val slot: Int, val bits: Int, val jumpsIfSet: Boolean, val over: Int)
+
+    /**
+     * The tests of parameters that never change, by their first instruction. A
+     * caller that passes a constant knows which way they go. Nothing but such a
+     * test jumps to the code that it can leave out.
+     */
+    val tests: Map<Int, BitTest> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val list = node.instructions.toArray()
+        val own = slots.toSet() - list.mapNotNull { if (it is VarInsnNode && it.opcode >= Opcodes.ISTORE) it.`var` else (it as? IincInsnNode)?.`var` }
+        val result = HashMap<Int, BitTest>()
+        if (catches) return@lazy result
+        val targets = HashMap<Int, MutableList<Int>>()
+        for ((i, insn) in list.withIndex()) {
+            val labels = when (insn) { is JumpInsnNode -> listOf(insn.label); is LookupSwitchInsnNode -> insn.labels + listOfNotNull(insn.dflt); is TableSwitchInsnNode -> insn.labels + listOfNotNull(insn.dflt); else -> continue }
+            for (l in labels) targets.getOrPut(node.instructions.indexOf(l)) { ArrayList() }.add(i)
+        }
+        for ((i, insn) in list.withIndex()) {
+            if (insn.opcode != Opcodes.ILOAD || (insn as VarInsnNode).`var` !in own || frames[i] == null) continue
+            val bits = insn.next?.constant as? Int ?: continue
+            val jump = insn.next.next?.takeIf { it.opcode == Opcodes.IAND }?.next as? JumpInsnNode ?: continue
+            if (jump.opcode != Opcodes.IFEQ && jump.opcode != Opcodes.IFNE) continue
+            val inside = i + 4 until node.instructions.indexOf(jump.label)
+            if (inside.last < i || inside.any { k -> targets[k].orEmpty().any { it !in inside } }) continue
+            result[i] = BitTest(insn.`var`, bits, jump.opcode == Opcodes.IFNE, inside.count { list[it].opcode >= 0 && frames[it] != null })
+        }
+        result
+    }
+
+    /** The parameters that only [tests] read. */
+    val tested: Set<Int> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        tests.values.mapTo(HashSet()) { it.slot } - node.instructions.toArray().withIndex().mapNotNull { (i, insn) -> if (insn is VarInsnNode && insn.opcode == Opcodes.ILOAD && i !in tests) insn.`var` else null }.toSet()
     }
 
     /** The class of the lambda or reference that a `$default` method takes for the omitted parameter in [slot], or null if its default is something else. */
@@ -207,7 +243,7 @@ internal class InlinePlans(private val module: Module) {
         val unchecked = f.params.indices.filter { e.args[it] == null && f.params[it].default && inlines(f.params[it]) && refusesNull(f.params[it].type) }
         val must = f.inlineOnly || reified || out || handed(e) || unchecked.isNotEmpty()
         checkReified(f, e.typeArgs)
-        val defaults = f.params.indices.any { e.args[it] == null && f.params[it].vararg == null }
+        val defaults = f.params.indices.any { e.args[it] == null && f.params[it].default && f.params[it].vararg == null }
         val desc = f.desc()
         // A suspend function that code can call has a copy without a state machine for other functions to take in.
         val code = when {

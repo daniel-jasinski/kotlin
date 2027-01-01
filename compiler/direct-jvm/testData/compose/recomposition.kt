@@ -569,3 +569,94 @@ class Names2 : Names() { @Composable override fun calc(p: Px): Px = Px(super.cal
     val g: Gen<String> = G1(); Line(g.G()); Line(G1().G(n = n))
 }
 fun box() = recompose { Main(it) }
+// CASE: inlined
+import tree.*
+import androidx.compose.runtime.*
+@Composable inline fun Col(gap: Int = 1, name: String = "col", content: @Composable Wide.() -> Unit) { Line("$name $gap"); ComposeNode<Node, Ap>({ Node("c") }, { set(name) { text = it } }, { Wide.content() }) }
+object Wide { @Composable fun inside(s: String) { Line("inside $s") } }
+typealias Ap = Applier<Node>
+@Composable inline fun Plain(content: @Composable () -> Unit) { Line("p1"); content(); Line("p2") }
+@Composable inline fun Arg(n: Int, crossinline c: @Composable (Int) -> Unit, tail: @Composable () -> Unit = { Line("tail") }) { c(n); Hold { c(n + 1) }; tail() }
+@Composable fun Hold(f: @Composable () -> Unit) { Line("hold"); f() }
+@Composable inline fun <reified T> Kind(t: T, show: @Composable (T) -> String): String { val r = remember(t) { T::class.simpleName + t }; return show(t) + r }
+@Composable inline fun calc(n: Int = 5, f: (Int) -> Int = { it * 2 }): Int = f(n)
+@Composable @NonRestartableComposable inline fun Two(a: @Composable () -> Unit, b: @Composable () -> Unit, flag: Boolean = true) { if (flag) a() else b(); b() }
+@Composable inline fun Bare(n: Int = 3) { Line("bare $n") }
+@Composable fun Early(n: Int) { Col { if (n == 1) return; Line("early $n") }; Line("after early") }
+@Composable fun Ret(n: Int): Int { Plain { if (n > 1) return n * 7 }; return 1 }
+@Composable fun Main(model: Model) {
+    val n = model.count(); var s by remember { mutableStateOf(0) }
+    Col { Line("in $n"); inside("x$s"); Press("inc") { s++ } }
+    Col(n, "two") { val k = remember { n }; Line("k $k"); Plain { Line("nested $n"); if (n > 1) Line("big") } }
+    Col(name = "only") { if (n == 1) return@Col; Line("rest") }
+    Plain { Plain { Plain { Line("deep $s") } } }
+    Arg(n, { Line("arg $it $s") }); Arg(n, { val q = remember { it }; Line("argq $it $q") }) { Line("own tail $n") }
+    Line(Kind("v$n") { it + "!" }); Line(Kind(n) { remember(it) { "r$it" } }); Line("${calc()} ${calc(n)} ${calc(n) { it + n }} ${calc { it - n }}")
+    Two({ Line("a $n") }, { Line("b") }); Two({ Line("a2") }, { Line("b2 $n") }, n > 1)
+    Bare(); Bare(n); Early(n); Line("ret ${Ret(n)}"); Plain(::Foo); Col { Foo() }
+    for (i in 0 until n) Col(i) { Line("loop $i") }
+    val f: @Composable () -> Unit = { Plain { Line("lam $n") } }; f(); Plain(f)
+}
+@Composable fun Foo() { Line("foo") }
+fun box() = recompose { Main(it) }
+// CASE: once
+import tree.*
+import androidx.compose.runtime.*
+class Build { val all = ArrayList<@Composable () -> Unit>(); fun item(f: @Composable () -> Unit) { all.add(f) } }
+val first: @Composable () -> Unit = { Line("first"); second() }
+val second: @Composable () -> Unit = { Line("second") }
+@Composable fun Lazy(b: Build.() -> Unit) { val x = Build(); x.b(); for (i in x.all) Show(i) }
+@Composable fun Show(f: @Composable () -> Unit) { Line("show"); f() }
+interface Skin { val body: @Composable () -> Unit get() = { Line("skin") }; fun more(): @Composable (Int) -> Unit = { Line("more $it") } }
+object Dark : Skin { val own: @Composable () -> Unit = { Line("dark"); Show { Line("in dark") } }; private val hid = 7; fun f(): @Composable () -> Unit = { Line("hid $hid") } }
+enum class Kinds(val f: @Composable () -> Unit) { A({ Line("kind a") }), B({ Line("kind b") }); @Composable fun Go() { f(); Show { Line("go") } } }
+inline fun keep(f: () -> Unit) { f() }
+inline fun make(crossinline f: () -> String): () -> @Composable () -> Unit = { val s = f(); { Line("made") } }
+@Composable fun Main(model: Model) {
+    val n = model.count()
+    Lazy { item { Line("one") }; item { Line("two $n") }; item { Show { Line("three") } }; keep { item { Line("kept") } } }
+    Show { Line("plain") }; Show { Show { Show { Line("deep") } } }
+    Show(first); Show(Dark.body); Dark.more()(3); Show(Dark.own); Show(Dark.f()); Kinds.entries.forEach { it.Go() }
+    val o = object { val g: @Composable () -> Unit = { Line("object") }; fun h() = g }; Show(o.h())
+    fun local(): @Composable () -> Unit = { Line("local") }
+    Show(local()); Show(make { "x" }())
+    val same = remember { ArrayList<Any>() }; val l: @Composable () -> Unit = { Line("same") }; same.add(l); Show(l); Line("${same.all { it === l }}")
+    Lazy { for (i in 0 until n) item { Line("loop") } }
+}
+fun box() = recompose { Main(it) }
+// CASE: inlinedLibrary
+// MODULE: library
+// FILE: library.kt
+import tree.*
+import androidx.compose.runtime.*
+@Composable inline fun Col(gap: Int = 1, name: String = "col", content: @Composable Wide.() -> Unit) { Line("$name $gap"); ComposeNode<Node, Ap>({ Node("c") }, { set(name) { text = it } }, { Wide.content() }) }
+object Wide { @Composable fun inside(s: String) { Line("inside $s") } }
+typealias Ap = Applier<Node>
+@Composable inline fun Plain(content: @Composable () -> Unit) { Line("p1"); content(); Line("p2") }
+@Composable inline fun Arg(n: Int, crossinline c: @Composable (Int) -> Unit, tail: @Composable () -> Unit = { Line("tail") }) { c(n); Hold { c(n + 1) }; tail() }
+@Composable fun Hold(f: @Composable () -> Unit) { Line("hold"); f() }
+@Composable inline fun <reified T> Kind(t: T, show: @Composable (T) -> String): String { val r = remember(t) { T::class.simpleName + t }; return show(t) + r }
+@Composable inline fun calc(n: Int = 5, f: (Int) -> Int = { it * 2 }): Int = f(n)
+@Composable @NonRestartableComposable inline fun Two(a: @Composable () -> Unit, b: @Composable () -> Unit, flag: Boolean = true) { if (flag) a() else b(); b() }
+@Composable inline fun Bare(n: Int = 3) { Line("bare $n") }
+// MODULE: main(library)
+// FILE: main.kt
+import tree.*
+import androidx.compose.runtime.*
+@Composable fun Early(n: Int) { Col { if (n == 1) return; Line("early $n") }; Line("after early") }
+@Composable fun Ret(n: Int): Int { Plain { if (n > 1) return n * 7 }; return 1 }
+@Composable fun Main(model: Model) {
+    val n = model.count(); var s by remember { mutableStateOf(0) }
+    Col { Line("in $n"); inside("x$s"); Press("inc") { s++ } }
+    Col(n, "two") { val k = remember { n }; Line("k $k"); Plain { Line("nested $n"); if (n > 1) Line("big") } }
+    Col(name = "only") { if (n == 1) return@Col; Line("rest") }
+    Plain { Plain { Plain { Line("deep $s") } } }
+    Arg(n, { Line("arg $it $s") }); Arg(n, { val q = remember { it }; Line("argq $it $q") }) { Line("own tail $n") }
+    Line(Kind("v$n") { it + "!" }); Line(Kind(n) { remember(it) { "r$it" } }); Line("${calc()} ${calc(n)} ${calc(n) { it + n }} ${calc { it - n }}")
+    Two({ Line("a $n") }, { Line("b") }); Two({ Line("a2") }, { Line("b2 $n") }, n > 1)
+    Bare(); Bare(n); Early(n); Line("ret ${Ret(n)}"); Plain(::Foo); Col { Foo() }
+    for (i in 0 until n) Col(i) { Line("loop $i") }
+    val f: @Composable () -> Unit = { Plain { Line("lam $n") } }; f(); Plain(f)
+}
+@Composable fun Foo() { Line("foo") }
+fun box() = recompose { Main(it) }

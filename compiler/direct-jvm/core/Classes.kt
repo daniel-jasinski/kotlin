@@ -902,6 +902,24 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         m.instructions.insert(code.instructions)
     }
 
+    /** The code that fills the fields for the objects that the class makes once. */
+    private val singles = ArrayList<MethodNode>()
+
+    /** The name and descriptor of a field for the object [e], or null if the class cannot hold it. */
+    fun single(e: HeldOnce): Pair<String, String>? {
+        // The initializer of such a class is that of a library, or that of several classes.
+        if (copy || travels || shared != null) return null
+        val field = "single$${singles.size}"
+        val code = MethodNode(Opcodes.API_VERSION)
+        singles.add(code)
+        val g = MethodGen(this, Code(code), Env(null, null, Subst.NONE), 0, "()V", "<clinit>")
+        val desc = raw(descOf(e.type))
+        g.arg(e.value, e.type, desc)
+        code.visitFieldInsn(Opcodes.PUTSTATIC, name, field, desc)
+        declareField(STATIC or FINAL or SYNTHETIC or if (isInterface) PUBLIC else Opcodes.ACC_PRIVATE, field, desc, null, null).visitEnd()
+        return field to desc
+    }
+
     /** Set for a copy of a library class, which has its own metadata. */
     var copy = false
 
@@ -1010,8 +1028,9 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
      * the nest, so it reaches private members through public static methods.
      */
     fun openUp() {
-        if (asserts && initializer == null) clinit { }
+        if ((asserts || singles.isNotEmpty()) && initializer == null) clinit { }
         initializer?.let { m ->
+            for (code in singles.asReversed()) m.instructions.insert(code.instructions)
             if (asserts) assertionsInit(m)
             if (delegates) {
                 val array = MethodNode(Opcodes.API_VERSION)

@@ -637,6 +637,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         is PropertyRef -> propertyRef(e)
         is SamWrap -> samWrap(e.value, e.type)
         is SuspendWrap -> suspendWrap(e)
+        is HeldOnce -> cls.single(e)?.let { (name, desc) -> mv.visitFieldInsn(Opcodes.GETSTATIC, cls.name, name, desc); desc } ?: value(e.value)
         is SamOrLambda -> samWrap(e.value, e.type)
         is ClassLit -> classLit(e)
         else -> decline("no code for ${e.javaClass.simpleName}")
@@ -710,6 +711,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             define(l, d)
             return
         }
+        // The default of a parameter that has its lambda here.
+        if (l.inlineable && env.lambda(l) != null) return
         val s = env.slot(l) ?: decline("variable out of reach")
         if (s.cell) {
             loadRaw(l)
@@ -2043,6 +2046,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             return mv.visitJumpInsn(if (on) Opcodes.IF_ACMPEQ else Opcodes.IF_ACMPNE, to)
         }
         if (isPrimitive(x) && x == y) {
+            if (b is Const && (b.value == 0 || b.value == false)) { gen(a, x); return mv.visitJumpInsn(if (on) Opcodes.IFEQ else Opcodes.IFNE, to) }
             gen(a, x)
             hold(x) { gen(b, y) }
             when (x) {
@@ -2804,7 +2808,16 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         env = inner
         for ((i, l) in frame.params.withIndex()) if (l !in inner.slots && l !in inner.lambdas) {
-            if (!f.params[i].default) decline("missing argument")
+            if (!f.params[i].default) {
+                // The code of a composable function gives it its default.
+                if (e.args.size != f.params.size || f.params.none { it.name == "\$composer" }) decline("missing argument")
+                val d = desc(l.type)
+                default(d)
+                val slot = alloc(d)
+                store(d, slot)
+                inner.slots[l] = Slot(slot, d, false)
+                continue
+            }
             if (plan.inlined[i]) { inner.lambdas[l] = InlineLambda(frame.defaults.getValue(l).real as LambdaExpr, inner); continue }
             val d = desc(l.type)
             arg(frame.defaults.getValue(l), l.type, d)
@@ -2867,6 +2880,14 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         for (i in descs.indices) { offsets[i] = at; at += sizeOf(descs[i]) }
         val lambdas = HashMap<Int, InlineLambda>()
         val handed = HashSet<Int>()
+        val constants = HashMap<Int, Int>()
+
+        /** Whether the code can do without the parameter [i], because it only tests bits of the constant [value]. */
+        fun known(i: Int, value: Any?): Boolean {
+            if (value !is Int || raw(descs[i]) != "I" || code.tests.values.none { it.slot == offsets[i] }) return false
+            constants[offsets[i]] = value
+            return offsets[i] in code.tested
+        }
         val shift = arguments.size - symbols.size
         for (i in order ?: arguments.indices.toList()) {
             val a = arguments[i]?.real
@@ -2876,6 +2897,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 if (lambda != null) { lambdas[offsets[i]] = lambda; continue }
             }
             if (a is GetLocal && a.local.inlineable) handed.add(offsets[i])
+            if (a is Const && known(i, a.value)) continue
             val t = types[i]
             if (t == null) gen(a, descs[i]) else arg(a, t, descs[i], symbols.getOrNull(i - shift)?.type ?: t)
             store(descs[i], base + offsets[i])
@@ -2894,8 +2916,10 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             for (word in 0 until (symbols.size + 31) / 32) {
                 var mask = 0
                 for (i in word * 32 until minOf(symbols.size, word * 32 + 32)) if (defaults.args[i] == null && symbols[i].default) mask = mask or (1 shl (i - word * 32))
+                val place = arguments.size + (if (suspends) 1 else 0) + word
+                if (known(place, mask)) continue
                 int(mask)
-                store("I", base + offsets[arguments.size + (if (suspends) 1 else 0) + word])
+                store("I", base + offsets[place])
             }
             op(Opcodes.ACONST_NULL)
             store(OBJECT, base + offsets.last())
@@ -2908,7 +2932,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             val given = params.indices.associate { params[it].name to given(typeArgs[it]) }
             out.copies(code.nameless, unchecked, node.name.removeSuffix(FOR_INLINE).let { if (!suspends) it.removeSuffix("\$default") else it }, cls, this, given, reified)
         }
-        val copy = Copy(code, base, lambdas, handed, reified, copies, result, if (suspends) offsets[arguments.size] else -1)
+        val copy = Copy(code, base, lambdas, constants, handed, reified, copies, result, if (suspends) offsets[arguments.size] else -1)
         if (code.catches) isolated(result) { copy.write() } else copy.write()
         lastLine = -1
         return result
@@ -2920,7 +2944,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
      * one. It has checked them, and K2 allows them no other use than a call.
      */
     private inner class Copy(
-        private val code: InlineCode, private val base: Int, private val lambdas: Map<Int, InlineLambda>, private val handed: Set<Int>,
+        private val code: InlineCode, private val base: Int, private val lambdas: Map<Int, InlineLambda>, private val constants: Map<Int, Int>, private val handed: Set<Int>,
         private val reified: Map<String, Type>, copies: Map<String, String>, private val result: String,
         /** The parameter of a suspend function for its continuation, or -1. Its code runs in the coroutine at hand. */
         private val own: Int,
@@ -2973,6 +2997,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                     val frame = code.frames[i]
                     if (insn.opcode < 0 || frame == null) continue
                     if (skip > 0) { skip--; continue }
+                    if (constants.isNotEmpty()) {
+                        val test = code.tests[i]
+                        val value = test?.let { constants[it.slot] }
+                        if (value != null) { skip = 3 + if (value and test.bits != 0 == test.jumpsIfSet) test.over else 0; continue }
+                    }
                     if (inline && isFinallyMarker(insn.next)) {
                         finallyMarker((insn.next as MethodInsnNode).name, finallyDepth + (insn.constant as? Int ?: decline("finally marker")))
                         skip = 1

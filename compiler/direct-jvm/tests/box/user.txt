@@ -9,6 +9,7 @@ compiler/direct-jvm/testData/box/argumentsFromJavaSubclass.kt
 compiler/direct-jvm/testData/box/assignedInConditions.kt
 compiler/direct-jvm/testData/box/buildersInBuilders.kt
 compiler/direct-jvm/testData/box/companionFieldsOfInterfaces.kt
+compiler/direct-jvm/testData/box/constantsInLibraries.kt
 compiler/direct-jvm/testData/box/copiedDefaults.kt
 compiler/direct-jvm/testData/box/delegatedJavaMembers.kt
 compiler/direct-jvm/testData/box/finallyInLibraries.kt
