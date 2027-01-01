@@ -169,7 +169,7 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
         fun load(library: Library, owner: String, name: String, desc: String): InlineCode? =
             library.inlineCode.getOrPut("$owner.$name$desc") {
                 var found: MethodNode? = null
-                library.path.read("$owner.class")?.let { bytes ->
+                library.path.copy("$owner.class", name + desc)?.let { bytes ->
                     ClassReader(bytes).accept(object : ClassVisitor(Opcodes.API_VERSION) {
                         override fun visitMethod(access: Int, n: String, d: String, signature: String?, exceptions: Array<out String>?): MethodVisitor? =
                             if (n == name && d == desc) MethodNode(Opcodes.API_VERSION, access, n, d, signature, null).also { found = it } else null

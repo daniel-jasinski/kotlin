@@ -69,8 +69,9 @@ class DirectCompiler @JvmOverloads constructor(private val threads: Int = THREAD
         val settings = if (stamps == null || settled == null) null else listOf(settled, moduleName, java, options.arguments.filterNot(Options::listsSources), declared)
         val isLike = settings != null && settings == before?.key && kotlin.indices.all { i -> known[kotlin[i].toString()].let { it == null || it.home == homes.getOrNull(i)?.name } }
         // The libraries can have changed where the module does not look.
-        val inquiries = if (isLike) before.inquiries?.over(stamps!!) { entry(others[it], stamps[it]) } else null
-        if (inquiries != null && fresh.isEmpty() && trees.size == before!!.files.size) return before
+        val inquiries = if (isLike) before.inquiries?.over(stamps!!, options) { entry(others[it], stamps[it]) } else null
+        val outdated = if (inquiries != null) Changes(before!!, trees, declared.flatMapTo(HashSet()) { it.split(Changes.SPLIT) }, inquiries.changes).find() else null
+        if (outdated?.isEmpty() == true && trees.size == before!!.files.size) return before.also { it.inquiries = inquiries }
         var library = shared(standard, others, settled, stamps, options)
         var module = module(library)
         // A library that other modules use can know such a class from there.
@@ -92,8 +93,7 @@ class DirectCompiler @JvmOverloads constructor(private val threads: Int = THREAD
             }
             return ModuleEmitter(module, options.target + CLASS_VERSIONS, resolved, before.takeIf { some != null }, some.orEmpty()).emit(crew, key, library.path.inquiries)
         }
-        val outdated = if (key != null && inquiries != null) Changes(before!!, trees, declared.flatMapTo(HashSet()) { it.split(Changes.SPLIT) }).find() else null
-        if (outdated != null) {
+        if (outdated != null && key != null) {
             try {
                 // What stays as it is depends on the answers that it had.
                 library.path.inquiries!!.add(inquiries!!)

@@ -19,7 +19,7 @@ import org.jetbrains.org.objectweb.asm.Opcodes
 private const val PAUSE = 30L
 
 /** Waits until the compiler trusts the times of the files. A few of many thousands look like those of a coarse file system. */
-private fun settle(classpath: List<Path>) {
+internal fun settle(classpath: List<Path>) {
     do Thread.sleep(PAUSE) while (ClassPath.stamps(classpath) == null)
 }
 

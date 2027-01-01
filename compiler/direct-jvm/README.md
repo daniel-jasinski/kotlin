@@ -178,10 +178,26 @@ always. This relies on these rules:
 
 A changed library does not always mean anything for the module either.
 `ClassPath` notes all that it is asked in its `Inquiries`: the files that
-it read, with a hash of each, those that it did not have, and the packages.
-When jars or directories are others than before, it asks those again. As
-long as all answers are the same, the classes stay. Otherwise the whole
-module is compiled. This relies on two rules:
+it read, those that it did not have, the packages, and the methods whose
+code the module has copies of. `ReadFiles` keeps what it read as long as
+there is enough memory. When jars or directories are others than before,
+each of those files is compared with what it is now. `LibraryComparison`
+turns what is different into names for `Changes`:
+
+* A member or top-level declaration that is another one counts under its
+  Kotlin name. Its code only matters for a module that has a copy of it.
+* If a class is another one as a whole, that goes for all that mentions it
+  in the library too. So a module that gets a value of the class from some
+  function has the name of that function among the changed ones.
+* So it is for a class that gets another operator. Code can call it
+  without its name, but needs a value of the class for that.
+* The classes below one with other members inherit these.
+
+`Description` has all that a class file says to the compiler. It reads the
+metadata through a list of all fields, and a field that is not in this list
+means that the whole module is compiled. So do an operator outside a class,
+another annotation of a Java package, and with its plugin anything in the
+serialization library. This relies on two rules:
 
 * A `Library` learns about its class path through `ClassPath` alone, and
   only from methods that note the question.
@@ -191,7 +207,10 @@ module is compiled. This relies on two rules:
 A statement more or less in one file took a tenth of the time for the whole
 module, for modules of 300,000 to 1.5 million characters: 8 to 24
 milliseconds on one thread. It takes about 13 bytes of memory for each
-character to keep a module.
+character to keep a module. It took 30 milliseconds to find out that a
+library of 600,000 characters with other code in all its methods means
+nothing, and 7 of 94 files were compiled after a change of one of its
+central classes.
 
 ### Multiplatform modules
 
@@ -532,13 +551,14 @@ of the changes of the mutation check. Each version is compiled with what
 the one before left and from nothing, which has to give the same bytes or
 the same reason to decline. Then it changes class files of a library of
 `core`: it removes them, adds ones that the module looked for, or takes
-methods or annotations away. The arguments are the number of changes for
+methods or annotations away. At last it makes some files of
+`testData/reuse/layers` a library of the others and changes those. The arguments are the number of changes for
 each module, 20 by default, and a seed. The output counts how many versions
 were compiled in part, and how many kept all classes.
 
 `testData/reuse/cases.txt` has one change for each rule. Files whose names
 start with `lib` are a library there, and a case that ends with `(kept)`
-must not compile anything.
+must not compile anything, one with `(part)` only some of the files.
 
 ## Speed of the core compiler
 

@@ -32,7 +32,7 @@ class ClassPath private constructor(private val entries: List<Entry>, private va
 
     /** The [entries] with the names [paths] after those of [parent]. With [stamps] it keeps what it is asked. */
     internal constructor(entries: List<Entry>, paths: List<Path>, parent: ClassPath, stamps: List<List<Any>>?) :
-        this(entries, paths.map(::key), parent, stamps?.let { Inquiries(it, entries.map(Entry::contents)) })
+        this(entries, paths.map(::key), parent, stamps?.let { Inquiries(it, entries.map(Entry::contents), entries.map(Entry::kept)) })
 
     companion object {
         /** The one name of a file or directory. */
@@ -87,6 +87,10 @@ class ClassPath private constructor(private val entries: List<Entry>, private va
         abstract fun has(name: String): Boolean
         abstract val packages: Set<String>
         abstract val resources: List<String>
+        val kept = ReadFiles()
+
+        /** The class file, which stays the same for all that ask for it. */
+        fun file(name: String): ByteArray? = kept[name] ?: read(name)?.also { kept.add(name, it) }
 
         /** What the Kotlin modules in it say. */
         val mappings: List<ModuleMapping> by lazy {
@@ -221,10 +225,13 @@ class ClassPath private constructor(private val entries: List<Entry>, private va
 
     fun read(name: String): ByteArray? {
         parent?.read(name)?.let { return it }
-        for ((i, entry) in entries.withIndex()) entry.read(name)?.let { inquiries?.read(name, i, it); return it }
+        for ((i, entry) in entries.withIndex()) (if (inquiries == null) entry.read(name) else entry.file(name))?.let { inquiries?.read(name, i); return it }
         inquiries?.has(name, entries.size)
         return null
     }
+
+    /** Reads a class file to copy the code of a [method], by its name and descriptor, or of all. */
+    internal fun copy(name: String, method: String = WHOLE): ByteArray? = read(name)?.also { inquiries?.copied(name, method) }
 
     /** The place of the first entry that has the file, or the number of entries. */
     private fun find(name: String): Int = entries.indexOfFirst { it.has(name) }.let { if (it < 0) entries.size else it }.also { inquiries?.has(name, it) }

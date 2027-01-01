@@ -32,7 +32,8 @@ class Sources(val name: String, val classpath: List<Path>, val files: List<Path>
  * the same bytes or the same reason to decline.
  *
  * Arguments: the classpath, the changes for each module, a seed, the directory
- * of a module, a list of tests and one of cases. Tests with a package of their
+ * of a module, a list of tests, one of cases, and the directory of a module
+ * of which some files can be a library of the others. Tests with a package of their
  * own make modules of many files.
  */
 fun main(args: Array<String>) {
@@ -50,6 +51,8 @@ fun main(args: Array<String>) {
     val modules = listOf(Sources("core", classpath, core)) + some
     if (!reuse(modules, count, args[2].toLong(), 4)) exitProcess(1)
     if (!libraries(modules.take(1), count, args[2].toLong(), 1)) exitProcess(1)
+    val layers = Sources("layers", classpath, File(args[6]).walk().filter { it.extension == "kt" }.sorted().map { it.toPath() }.toList())
+    if (!halves(List(4) { layers }, count, args[2].toLong(), 4)) exitProcess(1)
 }
 
 /**
@@ -69,9 +72,9 @@ private fun cases(list: File, classpath: List<Path>): Boolean {
             val lines = case.lines().filter { it.isNotBlank() }
             val files = List(2) { LinkedHashMap<String, String>() }
             for (line in lines.drop(1)) {
-                val (name, arrow, text) = line.split(' ', limit = 3)
-                if (arrow == "->") files[0][name] = text
-                files[1][name] = text
+                val (name, arrow, text) = "$line ".split(' ', limit = 3)
+                if (arrow == "->") files[0][name] = text.trim()
+                files[1][name] = text.trim()
             }
             files.forEach { it["rest.kt"] = List(60) { i -> "private fun unrelated$i(a$i: Int): Int { return a$i + $i }" }.joinToString("\n") }
             val library = Files.createDirectory(folder.resolve("library"))
@@ -94,6 +97,7 @@ private fun cases(list: File, classpath: List<Path>): Boolean {
             if (made === before) kept++
             if (lines[0].endsWith("(kept)") && made !== before) { different++; println("NOT KEPT ${lines[0]}") }
             difference(expected, made)?.let { different++; println("DIFFERENT ${lines[0]}: $it") }
+            if (lines[0].endsWith("(part)") && !(made is Compiled && made !== before && made.files.any { it in before.files })) { different++; println("NOT IN PART ${lines[0]}") }
             if (made is Compiled && made.files.any { it in before.files }) part++ else whole.add(lines[0] + if (made is String) ": $made" else "")
         } catch (e: Decline) {
             println("DECLINED before the change: ${case.lines()[0]}: ${e.reason}")
@@ -200,7 +204,7 @@ private fun check(module: Sources, compiler: DirectCompiler, count: Int, random:
 }
 
 /** Changes what a file says about its declarations. */
-private fun declare(trees: Map<Path, Ast>, file: Path, random: Random, round: Int): Pair<String, Map<Path, String?>>? {
+internal fun declare(trees: Map<Path, Ast>, file: Path, random: Random, round: Int): Pair<String, Map<Path, String?>>? {
     val ast = trees.getValue(file)
     val text = ast.text
     val declarations = ast.outline.parts.filter { !it.isLocal && it.nodes[0] > 0 }
@@ -254,18 +258,18 @@ fun placed(options: List<String>, copies: Map<String, Path>): List<String> = opt
     else SOURCE_SETS + option.removePrefix(SOURCE_SETS).split(',').joinToString(",") { it.substringBefore(':') + ":" + (copies[it.substringAfter(':')] ?: it.substringAfter(':')) }
 }
 
-private const val SOURCE_SETS = "-Xfragment-sources="
+internal const val SOURCE_SETS = "-Xfragment-sources="
 private val statements = listOf("println(1)", "val added = 2", "fun added() = 3", "val added = { 4 }", "listOf(1).forEach { println(it) }", "class Added", "val added = object : Any() {}", "")
 
 /** The file without what its functions and accessors do. */
-private fun emptied(ast: Ast): String {
+internal fun emptied(ast: Ast): String {
     val result = StringBuilder(ast.text)
     for (n in ast.outline.bodies.sortedDescending()) result.replace(ast.start(n), ast.end(n), if (ast.text[ast.start(n)] == '{') "{ throw Error() }" else "throw Error()")
     return result.toString()
 }
 
 /** Adds a statement or a blank line where a body can start, or an import. */
-private fun add(text: String, random: Random): Pair<String, String>? {
+internal fun add(text: String, random: Random): Pair<String, String>? {
     val lines = text.lines().toMutableList()
     if (random.nextInt(12) == 0) {
         val at = lines.indexOfFirst { it.startsWith("import ") }

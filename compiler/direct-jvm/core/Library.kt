@@ -102,7 +102,7 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
     private val copies = java.util.concurrent.ConcurrentHashMap<String, Copied>()
 
     /** The class [name] of an expression in an inline function. */
-    internal fun copied(name: String): Copied? = copies[name] ?: path.read("$name.class")?.let { bytes -> Copied(name, bytes).also { copies[name] = it } }
+    internal fun copied(name: String): Copied? = copies[name] ?: path.copy("$name.class")?.let { bytes -> Copied(name, bytes).also { copies[name] = it } }
 
     private val classFiles = ConcurrentHashMap<String, Any>()
 
@@ -329,7 +329,7 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
     }
 }
 
-private fun strings(data: AnnotationData, key: String): Array<String> {
+internal fun strings(data: AnnotationData, key: String): Array<String> {
     val values = data.values[key] as? List<*> ?: return emptyArray()
     return Array(values.size) { values[it] as String }
 }

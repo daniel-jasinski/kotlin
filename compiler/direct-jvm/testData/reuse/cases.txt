@@ -239,3 +239,186 @@ lib2.kt => package lib.b; fun g() = ""
 a.kt -> import lib.a.f; fun test() { println(f()) }
 b.kt -> fun other() = 1
 b.kt => fun other() = 2
+== the body of a function of a library, on other lines (kept)
+lib.kt -> package lib; fun f(): Int = 1; inline fun g() = 2
+lib.kt => package lib; private fun h() = 3; fun f(): Int { return listOf(1, 2).map { it + h() }.sum() }; inline fun g() = 2
+a.kt -> import lib.*; fun test() { println(f() + g()) }
+== the type of a function of a library behind one of the module (part)
+lib.kt -> package lib; fun f() = 1
+lib.kt => package lib; fun f() = 1L
+a.kt -> import lib.f; fun g() = f()
+b.kt -> fun test() { println(g()) }
+c.kt -> fun other(x: Any) { println(x) }
+== a function of a library that the module does not use (kept)
+lib.kt -> package lib; class A { fun f() = 1 }
+lib.kt => package lib; class A { fun f() = 1; fun unused(x: Int) = x }; fun unused2() = 2
+a.kt -> import lib.A; fun test() { println(A().f()) }
+== a supertype of a class of a library that no file names (part)
+lib.kt -> package lib; interface I; class A : I; fun make() = A(); fun take(x: I) = 1; fun take(x: Any) = ""
+lib.kt => package lib; interface I; class A; fun make() = A(); fun take(x: I) = 1; fun take(x: Any) = ""
+a.kt -> import lib.*; fun test() { println(take(make())) }
+b.kt -> fun other(x: Any) { println(x) }
+== a parameter of a constructor of a library (part)
+lib.kt -> package lib; class A(val x: Int)
+lib.kt => package lib; class A(val x: Int, val y: Int = 2)
+a.kt -> import lib.A; fun test() { println(A(1).x) }
+== a constructor of a library under another name there
+lib.kt -> package lib; class A(val x: Int); typealias B = A
+lib.kt => package lib; class A(val x: Int, val y: Int = 2); typealias B = A
+a.kt -> import lib.B; fun test() { println(B(1).x) }
+== a constructor of a library under another name in the module
+lib.kt -> package lib; class A(val x: Int)
+lib.kt => package lib; class A(val x: Int, val y: Int = 2)
+a.kt -> typealias B = lib.A
+b.kt -> fun test() { println(B(1).x) }
+== an abstract function of a class of a library above another one
+lib.kt -> package lib; abstract class A
+lib2.kt -> package lib; abstract class B : A()
+lib.kt => package lib; abstract class A { abstract fun f(): Int }
+a.kt -> import lib.B; class C : B()
+== an open function of a class of a library above another one (part)
+lib.kt -> package lib; abstract class A { open fun f(): Any = 1 }
+lib2.kt -> package lib; abstract class B : A()
+lib.kt => package lib; abstract class A { open fun f(): Any = 1; open fun f(x: Int): Any = 1 }
+a.kt -> import lib.B; class C : B() { override fun f() = 3 }
+b.kt -> fun test() { println(C().f()) }
+c.kt -> fun other(x: Any) { println(x) }
+== a class below a sealed one of a library that no file names
+lib.kt -> package lib; sealed class S; class A : S(); class B : S(); fun make(): S = A()
+lib.kt => package lib; sealed class S; class A : S(); class B : S(); class C : S(); fun make(): S = A()
+a.kt -> import lib.*; fun test() { println(when (make()) { is A -> 1; is B -> 2 }) }
+== an entry of an enum of a library that no file names
+lib.kt -> package lib; enum class E { A, B }; fun make(): E = E.A
+lib.kt => package lib; enum class E { A, B, C }; fun make(): E = E.A
+a.kt -> import lib.*; import lib.E.*; fun test() { println(when (make()) { A -> 1; B -> 2 }) }
+== the order of the entries of an enum of a library
+lib.kt -> package lib; enum class E { A, B }
+lib.kt => package lib; enum class E { B, A }
+a.kt -> import lib.E; fun test(e: E) { println(when (e) { E.A -> 1; E.B -> 2 }) }
+== a constant of a library (part)
+lib.kt -> package lib; const val A = 1; object O { const val B = 1 }; class C { companion object { const val D = 1 } }
+lib.kt => package lib; const val A = 1; object O { const val B = 1 }; class C { companion object { const val D = 2 } }
+a.kt -> import lib.*; fun test() { println(A + O.B) }
+b.kt -> import lib.*; fun test2() { println(C.D) }
+== the function of a functional interface of a library that no file names
+lib.kt -> package lib; fun interface I { fun f(x: Int): Int }; fun use(i: I) = i.f(1)
+lib.kt => package lib; fun interface I { fun f(x: Long): Long }; fun use(i: I) = i.f(1)
+a.kt -> import lib.use; fun test() { println(use { it }) }
+== an annotation class of a library that becomes a marker
+lib.kt -> package lib; annotation class M; @M fun f() = 1
+lib.kt => package lib; @RequiresOptIn annotation class M; @M fun f() = 1
+a.kt -> import lib.f; fun test() { println(f()) }
+== what a value class of a library holds
+lib.kt -> package lib; @JvmInline value class V(val x: Int); fun make() = V(1); fun take(v: V) = 1
+lib.kt => package lib; @JvmInline value class V(val x: Any); fun make() = V(1); fun take(v: V) = 1
+a.kt -> import lib.*; fun test() { println(take(make())) }
+== a type parameter of a class of a library
+lib.kt -> package lib; class A<T>; fun make() = A<Int>()
+lib.kt => package lib; class A<out T>; fun make() = A<Int>()
+a.kt -> import lib.*; fun test() { val l = listOf(make()); println(l) }
+== a nested class of a library
+lib.kt -> package lib; class A { class B { fun f() = 1 } }; fun make() = A.B()
+lib.kt => package lib; class A { class B { fun f() = 1L } }; fun make() = A.B()
+a.kt -> import lib.*; fun test() { println(make().f()) }
+== what a type alias of a library stands for
+lib.kt -> package lib; typealias A = Int
+lib.kt => package lib; typealias A = Long
+a.kt -> import lib.A; fun test(x: A) { println(x) }
+== a function of a library that hides another one of the same name
+lib.kt -> package lib.a; fun g() = 1
+lib2.kt -> package lib.b; fun f(x: Any) = 1
+lib.kt => package lib.a; fun g() = 1; fun f(x: Any) = ""
+a.kt -> import lib.b.*; import lib.a.*; fun test() { println(f(1)) }
+== an operator of a library
+lib.kt -> package lib; class A { operator fun plus(x: Int) = 1 }
+lib.kt => package lib; class A { operator fun plus(x: Int) = 1L }
+a.kt -> import lib.A; fun test(a: A) { println(a + 1) }
+== the code of an inline property of a library, which the module calls (kept)
+lib.kt -> package lib; inline val f get() = 1
+lib.kt => package lib; inline val f get() = 2
+a.kt -> import lib.f; fun test() { println(f) }
+== the code of an inline function of a library with another name for the JVM (part)
+lib.kt -> package lib; @JvmName("g") inline fun f() = 1
+lib.kt => package lib; @JvmName("g") inline fun f() = 2
+a.kt -> import lib.f; fun test() { println(f()) }
+== the default value of an inline function of a library (part)
+lib.kt -> package lib; inline fun f(x: Int = 1, g: (Int) -> Int) = g(x)
+lib.kt => package lib; inline fun f(x: Int = 2, g: (Int) -> Int) = g(x)
+a.kt -> import lib.f; fun test() { println(f { it }) }
+== the code of an inline suspend function of a library (part)
+lib.kt -> package lib; suspend inline fun f(g: () -> Int): Int = g() + 1
+lib.kt => package lib; suspend inline fun f(g: () -> Int): Int = g() + 2
+a.kt -> import lib.f; suspend fun test() { println(f { 1 }) }
+== an object in an object in an inline function of a library (part)
+lib.kt -> package lib; inline fun <reified T> f(crossinline g: () -> Int) = object { fun h() = object { fun i() = g() + 1 }.i() }.h() is T
+lib.kt => package lib; inline fun <reified T> f(crossinline g: () -> Int) = object { fun h() = object { fun i() = g() + 2 }.i() }.h() is T
+a.kt -> import lib.f; fun test() { println(f<Int> { 1 }) }
+== a helper of an inline function of a library (kept)
+lib.kt -> package lib; @PublishedApi internal fun help() = 1; inline fun f() = help()
+lib.kt => package lib; @PublishedApi internal fun help() = 2; inline fun f() = help()
+a.kt -> import lib.f; fun test() { println(f()) }
+== a member of a class of a library that hides an extension
+lib.kt -> package lib; class A; fun make() = A(); fun A.f() = 1
+lib.kt => package lib; class A { fun f() = "" }; fun make() = A(); fun A.f() = 1
+a.kt -> import lib.*; fun test() { println(make().f()) }
+== a deprecation of a function of a library
+lib.kt -> package lib; fun f() = 1
+lib.kt => package lib; @Deprecated("", level = DeprecationLevel.ERROR) fun f() = 1
+a.kt -> import lib.f; fun test() { println(f()) }
+== a marker for the receivers of a library
+lib.kt -> package lib; @DslMarker annotation class M; class A { fun f() = 1 }; class B; fun a(x: A.() -> Unit) { A().x() }; fun b(x: B.() -> Unit) { B().x() }
+lib.kt => package lib; @DslMarker annotation class M; @M class A { fun f() = 1 }; @M class B; fun a(x: A.() -> Unit) { A().x() }; fun b(x: B.() -> Unit) { B().x() }
+a.kt -> import lib.*; fun test() { a { b { println(f()) } } }
+== the name of a parameter of a library
+lib.kt -> package lib; open class A { open fun f(x: Int) = x }
+lib.kt => package lib; open class A { open fun f(y: Int) = y }
+a.kt -> import lib.A; class B : A()
+b.kt -> fun test() { println(B().f(x = 1)) }
+== a bound of a function of a library
+lib.kt -> package lib; fun <T> f(x: T) = x
+lib.kt => package lib; fun <T : Comparable<T>> f(x: T) = x
+a.kt -> import lib.f; fun test() { println(f(Any())) }
+== a contract of a library
+lib.kt -> package lib; import kotlin.contracts.*; @OptIn(ExperimentalContracts::class) fun f(x: Any?): Boolean { contract { returns(true) implies (x != null) }; return x != null }
+lib.kt => package lib; import kotlin.contracts.*; @OptIn(ExperimentalContracts::class) fun f(x: Any?): Boolean { return x != null }
+a.kt -> import lib.f; fun test(x: String?) { if (f(x)) println(x.length) }
+== a package of a library that comes
+lib.kt -> package lib; fun f() = 1
+lib2.kt => package lib.more; fun g() = 1
+a.kt -> import lib.*; fun test() { println(f()) }
+== a file of a library that goes
+lib.kt -> package lib; fun f() = 1
+lib2.kt -> package lib; fun f(x: Int) = 1
+lib2.kt =>
+a.kt -> import lib.*; fun test() { println(f()) }
+b.kt -> fun other(x: Any) { println(x) }
+== a function of a library that the module needs and that goes
+lib.kt -> package lib; fun f() = 1
+lib2.kt -> package lib; fun g() = 1
+lib2.kt =>
+a.kt -> import lib.*; fun test() { println(f() + g()) }
+== a class of a library in the type of one that the module has
+lib.kt -> package lib; class A { val b = B() }; class B { val x = 1 }
+lib.kt => package lib; class A { val b = B() }; class B { val x = "" }
+a.kt -> import lib.A; fun get(a: A) = a.b
+b.kt -> fun test(a: lib.A) { println(get(a).x) }
+== a name of a library that a Java file of it could have (part)
+lib.kt -> package lib; class A { var size = 1 }
+lib.kt => package lib; class A { var size = 1L }
+a.kt -> import lib.A; fun test(a: A) { println(a.size) }
+b.kt -> fun other(x: Any) { println(x) }
+== a data class of a library that gets a property (part)
+lib.kt -> package lib; data class A(val x: Int, val y: Int); fun make() = A(1, 2)
+lib.kt => package lib; data class A(val x: Int, val y: String, val z: Int = 3); fun make() = A(1, "")
+a.kt -> import lib.make; fun test() { val (x, y) = make(); println(x); println(y) }
+b.kt -> fun other(x: Any) { println(x) }
+== a member of a library behind a loop, for a value that comes through the module (part)
+lib.kt -> package lib; class A { operator fun iterator() = listOf(1).iterator() }; class B { val a = A() }
+lib.kt => package lib; class A { operator fun iterator() = listOf("").iterator() }; class B { val a = A() }
+a.kt -> import lib.B; fun make(b: B) = b.a
+b.kt -> fun test(b: lib.B) { for (x in make(b)) println(x) }
+c.kt -> fun other(x: Any) { println(x) }
+== an operator of a library outside a class
+lib.kt -> package lib; class A; operator fun A.not() = 1
+lib.kt => package lib; class A; operator fun A.not() = ""
+a.kt -> import lib.*; fun test() { println(!A()) }

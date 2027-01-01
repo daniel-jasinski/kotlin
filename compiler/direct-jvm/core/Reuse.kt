@@ -9,7 +9,10 @@ import java.util.BitSet
  * one [key] differ in nothing but those files and the class path, of which it
  * knows the answers to the [inquiries].
  */
-class Compiled internal constructor(val classes: Map<String, ByteArray>, internal val key: Any?, internal val inquiries: Inquiries?, internal val files: List<CompiledFile>) {
+class Compiled internal constructor(val classes: Map<String, ByteArray>, internal val key: Any?, inquiries: Inquiries?, internal val files: List<CompiledFile>) {
+    /** The answers of the class path that the classes come from, or later ones that mean the same for them. */
+    internal var inquiries = inquiries
+        internal set
     private val headers = HashMap<String, ClassFile>()
     internal val known = files.associateBy { it.ast.file }
 
@@ -213,8 +216,8 @@ internal class Outline(private val ast: Ast) {
     }
 }
 
-/** Finds the files that [trees] make different from those [before]. [java] has the names in the Java files of the module. */
-internal class Changes(private val before: Compiled, private val trees: List<Ast>, private val java: Set<String>) {
+/** Finds the files that [trees] and the [library] make different from those [before]. [java] has the names in the Java files of the module. */
+internal class Changes(private val before: Compiled, private val trees: List<Ast>, private val java: Set<String>, private val library: LibraryChanges?) {
     private class Unknown : RuntimeException(null, null, false, false)
 
     private val places = HashMap<String, Int>()
@@ -243,6 +246,8 @@ internal class Changes(private val before: Compiled, private val trees: List<Ast
             val old = packages(before.files.map { it.ast })
             val new = packages(trees)
             for (name in (old - new) + (new - old)) change(name.substringAfterLast('.'))
+            library?.names?.forEach(::change)
+            library?.bases?.forEach(::inherit)
             while (true) {
                 waiting.removeFirstOrNull()?.invoke() ?: break
                 if (isMost()) return null
@@ -284,7 +289,7 @@ internal class Changes(private val before: Compiled, private val trees: List<Ast
         val b = new.imports()
         for (i in (a - b) + (b - a)) {
             val name = i.substringAfterLast('.')
-            if (!isPlain(name) || name in unwritten || component.matches(name)) throw Unknown()
+            if (!isWritten(name)) throw Unknown()
             change(name, place)
         }
         fun group(o: Outline) = o.parts.groupBy { it.key }
@@ -327,7 +332,7 @@ internal class Changes(private val before: Compiled, private val trees: List<Ast
 
     private fun change(name: String) {
         if (!names.add(name)) return
-        if (!isPlain(name) || name in unwritten || component.matches(name) || name in java) throw Unknown()
+        if (!isWritten(name) || name in java) throw Unknown()
         waiting.add {
             outlines.forEachIndexed { i, o ->
                 if (name in o.words) outdated.add(i)
@@ -366,6 +371,9 @@ internal class Changes(private val before: Compiled, private val trees: List<Ast
         /** The names by which code calls functions without writing them. */
         private val unwritten = operators.keys + setOf("invoke", "get", "set", "of", "toString", "hashCode", "emptyArray")
         private val component = Regex("component\\d+|\\w*rrayOf")
+
+        /** Whether all code that uses something of this [name] mentions it. */
+        fun isWritten(name: String) = isPlain(name) && name !in unwritten && !component.matches(name)
         private fun isPlain(name: String) = name.startsWith("\u0000") || name.isNotEmpty() && name.all { it.isLetterOrDigit() || it == '_' }
     }
 }
