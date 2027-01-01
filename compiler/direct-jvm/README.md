@@ -91,7 +91,8 @@ The steps are:
 5. `Closures.kt` finds what local code captures.
 6. `Classes.kt`, `Inherited.kt`, `Emit.kt` and `Inline.kt` write the
    classes, and `Metadata.kt` and `Signatures.kt` describe them to Kotlin
-   and Java. `Copies.kt` copies the classes in the body of a library's
+   and Java. `Message.kt` writes the messages of the metadata without the
+   builders of Protocol Buffers. `Copies.kt` copies the classes in the body of a library's
    inline function, and drops the null checks of a lambda that the call
    leaves out. `Suspend.kt` marks the suspension points of a
    coroutine as K2 does. `CodeFlow.kt` finds what the code needs at each

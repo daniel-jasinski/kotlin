@@ -173,7 +173,7 @@ internal class ComposeRuntime(private val library: Library) {
         val descs = paramDescs(own)
         val given = descs.take(f.contexts + (if (f.receiver != null) 1 else 0))
         val inputs = given.size + f.params.size - f.contexts
-        n.jvmDesc = "(" + descs.subList(given.size, inputs).joinToString("") + "L${f.jvmOwner};" + given.joinToString("") + composedDesc(n, n.params) + ")" + own.substringAfter(')')
+        n.jvmDesc = "(" + descs.subList(given.size, inputs).joinToString("") + "L${f.jvmOwner};" + given.joinToString("") + composedDesc(n, n.params) + ")" + resultOf(own)
         n.jvmName = compiled(n.jvmOwner, n.name, n.jvmDesc!!)
         n.explicitName = true
         n.origin = Origin.KOTLIN

@@ -71,6 +71,7 @@ internal fun raw(desc: String): String {
 }
 
 private fun hasMarks(desc: String): Boolean {
+    if (desc.indexOf(MARK) < 0 && desc.indexOf(NULLABLE_MARK) < 0) return false
     var i = 0
     while (i < desc.length) when (desc[i]) {
         MARK, NULLABLE_MARK -> return true
@@ -141,9 +142,9 @@ private fun classDesc(t: ClassType): String {
     if (t.symbol.value) {
         val held = heldDesc(t.symbol)
         if (!t.nullable) return "$MARK${t.symbol.jvmName};$held"
-        return if (isPrimitive(held) || holdsNull(t.symbol)) "L${t.symbol.jvmName};" else "$NULLABLE_MARK${t.symbol.jvmName};$held"
+        return if (isPrimitive(held) || holdsNull(t.symbol)) t.symbol.reference else "$NULLABLE_MARK${t.symbol.jvmName};$held"
     }
-    return "L${t.symbol.jvmName};"
+    return t.symbol.reference
 }
 
 /** What the field of a value class holds, without marks. Type arguments do not matter. */
@@ -178,7 +179,7 @@ private fun boxedResult(f: CallableSymbol): Boolean {
             for (m in t.symbol.allFunctions(f.name)) {
                 if (overrides(f, Subst.NONE, m.symbol, substOf(substOf(t)(m.owner) as ClassType)) && !isPrimitive(m.symbol.resultDesc())) return true
             }
-        } else for (m in t.symbol.allProperties(f.name)) if (!isPrimitive(getterDesc(m.symbol).substringAfter(')'))) return true
+        } else for (m in t.symbol.allProperties(f.name)) if (!isPrimitive(resultOf(getterDesc(m.symbol)))) return true
     }
     return false
 }
@@ -239,7 +240,7 @@ internal fun CallableSymbol.staticHolder(setter: Boolean): ClassSymbol? {
     return c.outer.takeIf { seen == Visibility.PROTECTED }
 }
 
-internal fun FunctionSymbol.resultDesc(): String = desc().substringAfter(')')
+internal fun FunctionSymbol.resultDesc(): String = resultOf(desc())
 
 /** The JVM name, which an override takes from what it overrides. */
 internal fun FunctionSymbol.binaryName(): String {
@@ -318,7 +319,7 @@ private fun marked(desc: String, types: List<Type>, result: Type?): String {
         return if (raw(m) == d && isMarked(m)) m else if (d == boxed(m)) d else decline("shape of a value class")
     }
     if (types.none { valueType(it) != null } && result?.let(::valueType) == null) return desc
-    val back = desc.substringAfter(')')
+    val back = resultOf(desc)
     return paramDescs(desc).withIndex().joinToString("", "(", ")") { (i, d) -> types.getOrNull(i)?.let { mark(d, it) } ?: d } + if (result == null) back else mark(back, result)
 }
 
@@ -334,7 +335,7 @@ internal fun FunctionSymbol.desc(): String {
     if (onValue) text.append(selfDesc(o!!))
     if (isConstructor) {
         if (o!!.kind == ClassKind.ENUM && o is SourceClass) text.append("Ljava/lang/String;I")
-        if (o.inner) text.append("L${o.outer!!.jvmName};")
+        if (o.inner) text.append(o.outer!!.reference)
     }
     // Java would take `remove(int)` for the removal by index.
     if (isOverride && name == "remove" && inputs.size == 1 && raw(descOf(params[0].type)) == "I" && o!!.ancestry.keys.any { it.id == "kotlin/collections/MutableCollection" }) text.append(referenceDesc(params[0].type))
@@ -400,6 +401,14 @@ internal fun fieldDesc(p: PropertySymbol): String = p.fieldDesc?.let { d -> if (
 
 private const val DESCRIPTORS = 1 shl 16
 private val split = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+
+/** The descriptor of the result in that of a method. */
+internal fun resultOf(desc: String): String {
+    val at = desc.indexOf(')') + 1
+    return if (at == desc.length - 1) LETTERS[desc[at].code] else desc.substring(at)
+}
+
+private val LETTERS = Array(128) { it.toChar().toString() }
 
 /** The descriptors of the parameters in that of a method. */
 internal fun paramDescs(desc: String): List<String> {

@@ -444,7 +444,7 @@ class Checks(private val module: Module) {
                 val family = c.allFunctions(name).firstOrNull { it.symbol === f || overrides(it.symbol, substOf(it.owner), f, view) } ?: continue
                 put(f.binaryName(), raw(f.desc()), family.symbol, source)
                 // K2 also counts the inherited function as it looks in this class.
-                if (source && a.isInterface && !c.isInterface && f.modality != Modality.ABSTRACT && !f.isSuspend && f.typeParams.isEmpty() && f.inputs.any { it !is ClassType }) put(f.binaryName(), f.inputs.joinToString("", "(", ")") { raw(descOf(view(it))) } + raw(f.desc()).substringAfter(')'), family.symbol, true)
+                if (source && a.isInterface && !c.isInterface && f.modality != Modality.ABSTRACT && !f.isSuspend && f.typeParams.isEmpty() && f.inputs.any { it !is ClassType }) put(f.binaryName(), f.inputs.joinToString("", "(", ")") { raw(descOf(view(it))) } + resultOf(raw(f.desc())), family.symbol, true)
                 if (f.traits?.overloads == true) for (w in shorter(f)) put(f.binaryName(), raw(w.desc()), f, source)
                 if (source && name !in objectMethods) sources.add(f.binaryName())
             }

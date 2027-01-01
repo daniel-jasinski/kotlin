@@ -475,11 +475,16 @@ internal fun carried(descs: List<String>, at: Int, f: FunctionSymbol): List<Stri
 
 /** `f$default` takes the instance, every parameter, one mask for each 32 of them and a marker. */
 internal fun defaultDesc(f: FunctionSymbol, desc: String): String {
+    f.defaults?.let { (of, known) -> if (of == desc) return known }
+    return completed(f, desc).also { f.defaults = desc to it }
+}
+
+private fun completed(f: FunctionSymbol, desc: String): String {
     val masks = "I".repeat((f.params.size + 31) / 32)
     val params = paramDescs(desc).let { carried(it, f.firstParam(it.size), f) }.joinToString("")
-    if (f.isConstructor) return "($params${masks}Lkotlin/jvm/internal/DefaultConstructorMarker;)" + desc.substringAfter(')')
-    val self = if (!f.standsAlone && !f.onValue) "L${f.owner!!.jvmName};" else ""
-    return "($self$params$masks$OBJECT)" + desc.substringAfter(')')
+    if (f.isConstructor) return "($params${masks}Lkotlin/jvm/internal/DefaultConstructorMarker;)" + resultOf(desc)
+    val self = if (!f.standsAlone && !f.onValue) f.owner!!.reference else ""
+    return "($self$params$masks$OBJECT)" + resultOf(desc)
 }
 
 /** Skips the instructions that only feed a check of an inlined lambda. */

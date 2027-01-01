@@ -112,7 +112,7 @@ internal fun Module.scopeMarkers(file: SourceFile, node: Int, scope: Scope): Lis
 
 internal fun Module.isScopeMarker(c: ClassSymbol): Boolean =
     if (c is SourceClass) c.file.ast.let { own -> own.children(own.child(c.node, MODIFIER_LIST), ANNOTATION_ENTRY).any { annotationName(own, it) == "DslMarker" } }
-    else library.isScopeMarker("L${c.jvmName};")
+    else library.isScopeMarker(c.reference)
 
 /** Whether an internal declaration says that public inline functions can use it. */
 internal fun Module.published(file: SourceFile, node: Int, scope: Scope): Boolean {

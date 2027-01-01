@@ -354,4 +354,4 @@ internal class Closures private constructor(
     }
 }
 
-internal fun isArray(c: ClassSymbol) = c.id == "kotlin/Array" || c.id in primitiveArrays
+internal fun isArray(c: ClassSymbol) = c.id.endsWith("Array") && (c.id == "kotlin/Array" || c.id in primitiveArrays)

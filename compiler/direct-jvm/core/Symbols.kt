@@ -73,6 +73,10 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
     val name: String = id.substringAfterLast('/').substringAfterLast('.')
     val pack: String = id.substringBeforeLast('/', "")
     abstract val jvmName: String
+
+    /** The descriptor of an instance. It is one string, so that equal ones are mostly the same. */
+    internal val reference: String get() = written ?: "L$jvmName;".also { written = it }
+    private var written: String? = null
     val superclass: ClassSymbol? get() = supertypes.firstOrNull { !it.symbol.isInterface }?.symbol
     val isInterface: Boolean get() = kind == ClassKind.INTERFACE || kind == ClassKind.ANNOTATION
     val isObject: Boolean get() = kind == ClassKind.OBJECT
@@ -443,6 +447,9 @@ class FunctionSymbol(name: String) : CallableSymbol(name) {
     val inputs: List<Type> get() = placed(contexts, receiver, params.map { it.type })
 
     var traits: Traits? = null
+
+    /** The last answer of [defaultDesc] and what it was for. */
+    internal var defaults: Pair<String, String>? = null
 
     /** The exceptions that `@Throws` names. */
     val throws: List<String> get() = traits?.throws.orEmpty()

@@ -171,8 +171,8 @@ private fun arguments(g: MethodGen, from: String, to: String, first: Int) {
 }
 
 private fun giveBack(g: MethodGen, from: String, to: String) {
-    val back = to.substringAfter(')')
-    g.coerce(from.substringAfter(')'), back)
+    val back = resultOf(to)
+    g.coerce(resultOf(from), back)
     g.ret(back)
 }
 
@@ -206,7 +206,7 @@ internal fun ClassGen.delegated(c: SourceClass) {
                 if (promises) { var at = 1; for ((i, d) in paramDescs(own.desc).withIndex()) { if (!isPrimitive(raw(d)) && isPromised(copy.params[i].type)) check(g, at, copy.params[i].name); at += sizeOf(d) } }
                 if (!field.fieldStatic) g.load(OBJECT, 0)
                 g.field(field, false)
-                g.coerce(fieldDesc(field), "L${s.owner!!.jvmName};")
+                g.coerce(fieldDesc(field), s.owner!!.reference)
                 arguments(g, own.desc, target.desc, 1)
                 g.iface(s.owner!!.jvmName, target.name, target.desc)
                 if (promises && isPromised(copy.result) && copy.result.symbol != null) g.checkResult("${s.name}(...)")
@@ -279,7 +279,7 @@ internal fun ClassGen.defaultMethods(c: SourceClass) {
                     var at = sizeOf(selfDesc(c))
                     for (d in paramDescs(own.desc)) { g.load(d, at); at += sizeOf(d) }
                     g.virtual(name, own.name, own.desc)
-                    g.ret(own.desc.substringAfter(')'))
+                    g.ret(resultOf(own.desc))
                 }
             }
         }
@@ -340,7 +340,7 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
         gen.atClass(g)
         arguments(g, desc, desc, 0)
         g.static(gen.name, name, desc, true)
-        g.ret(desc.substringAfter(')'))
+        g.ret(resultOf(desc))
     }
 
     private fun add(own: Method, target: Method) {
@@ -369,7 +369,7 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
             } else {
                 arguments(g, full, full, 0)
                 g.static(gen.name, name, full, true)
-                g.ret(full.substringAfter(')'))
+                g.ret(resultOf(full))
             }
         }
     }
@@ -529,7 +529,7 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
             if (key !in generic) return method.desc
             val params = paramDescs(method.desc)
             val given = paramDescs(own)
-            return params.indices.joinToString("", "(", ")") { if (it < checked) params[it] else given[it] } + own.substringAfter(')')
+            return params.indices.joinToString("", "(", ")") { if (it < checked) params[it] else given[it] } + resultOf(own)
         }
     }
 
@@ -595,8 +595,8 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
                 val flags = if (c.isInterface) PUBLIC or BRIDGE else if (c.value && s is PropertySymbol) PUBLIC or SYNTHETIC or BRIDGE else PUBLIC or FINAL or BRIDGE
                 if (special.key in twice && java.desc != desired && java.name + java.desc !in blocked && java.name + java.desc !in finals && !gen.declares(java.name, java.desc)) lead(flags or SYNTHETIC, java.name, java.desc, name, desc, special, null, noted, throws)
                 if (!gen.declares(java.name, desired)) {
-                    val back = mine.desc.substringAfter(')')
-                    val signature = if (special.key in generic && flags and SYNTHETIC == 0) SignatureWriter().method(s.typeParams, (mine.symbol as? FunctionSymbol)?.params.orEmpty().mapIndexed { i, p -> if (i < special.checked) Builtins.anyOrNull else p.type }, result(mine.symbol), !isPrimitive(desired.substringAfter(')')) && !isMarked(back)) else null
+                    val back = resultOf(mine.desc)
+                    val signature = if (special.key in generic && flags and SYNTHETIC == 0) SignatureWriter().method(s.typeParams, (mine.symbol as? FunctionSymbol)?.params.orEmpty().mapIndexed { i, p -> if (i < special.checked) Builtins.anyOrNull else p.type }, result(mine.symbol), !isPrimitive(resultOf(desired)) && !isMarked(back)) else null
                     lead(flags, java.name, desired, name, desc, special, signature, noted, throws)
                 }
                 blocked.add(name + desc)
@@ -717,7 +717,7 @@ internal class Bridges(private val gen: ClassGen, private val c: SourceClass) {
         g.load(OBJECT, slot)
         g.type(Opcodes.INSTANCEOF, internalName(boxed(want)))
         g.mv.visitJumpInsn(Opcodes.IFNE, fine)
-        val back = shape.substringAfter(')')
+        val back = resultOf(shape)
         if (special.key == "Map.getOrDefault/2") { g.load(paramDescs(shape)[1], 2); g.coerce(paramDescs(shape)[1], back) } else if (back == "I") g.int(-1) else g.default(back)
         g.ret(back)
         g.mv.visitLabel(fine)

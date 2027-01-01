@@ -306,9 +306,9 @@ private fun value(to: org.jetbrains.org.objectweb.asm.AnnotationVisitor, name: S
     when (v) {
         is Note -> fill(to.visitAnnotation(name, descOf(v)), v)
         is List<*> -> to.visitArray(name).let { list -> for (e in v) value(list, null, e!!); list.visitEnd() }
-        is EntryValue -> to.visitEnum(name, "L${v.enum.jvmName};", v.name)
+        is EntryValue -> to.visitEnum(name, v.enum.reference, v.name)
         is ClassName -> to.visit(name, org.jetbrains.org.objectweb.asm.Type.getObjectType(v.name))
-        is ClassValue -> to.visit(name, org.jetbrains.org.objectweb.asm.Type.getType(if (v.type.symbol.value) "L${v.type.symbol.jvmName};" else raw(descOf(v.type))))
+        is ClassValue -> to.visit(name, org.jetbrains.org.objectweb.asm.Type.getType(if (v.type.symbol.value) v.type.symbol.reference else raw(descOf(v.type))))
         is UnsignedValue -> to.visit(name, v.number)
         else -> to.visit(name, v)
     }

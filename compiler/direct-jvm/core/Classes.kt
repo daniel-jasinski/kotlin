@@ -309,13 +309,13 @@ internal class FileEmitter(private val whole: ModuleEmitter, val file: SourceFil
         if (c.home == null) return desc
         val body = closures.of(c) ?: decline("local class is not declared")
         val own = desc.substring(1, desc.indexOf(')'))
-        val outer = if (c.needsThis) "L${body.parent!!.cls!!.jvmName};" else ""
+        val outer = if (c.needsThis) body.parent!!.cls!!.reference else ""
         return "($outer$own" + body.captures.joinToString("") { travel(it) } + ")V"
     }
 
     fun localDesc(f: FunctionSymbol): String {
         val b = closures.of(f)
-        return "(" + (if (b.usesThis) "L${b.cls!!.jvmName};" else "") + b.captures.joinToString("") { travel(it) } + f.desc().substring(1)
+        return "(" + (if (b.usesThis) b.cls!!.reference else "") + b.captures.joinToString("") { travel(it) } + f.desc().substring(1)
     }
 
     // ---- facades ----
@@ -526,7 +526,7 @@ internal class FileEmitter(private val whole: ModuleEmitter, val file: SourceFil
             at = 1
             for ((i, d) in paramDescs(spec).withIndex()) { if (i < e.inputs.size && gen.refusesNull(d, settled(e.inputs[i].type))) gen.check(g, at, if (f.intrinsic == "sam") f.params[i].name else "p$i"); at += sizeOf(d) }
             if (f.isSuspend) return@method g.handOver(e.call, at - if (e.suspends) 1 else 0)
-            val to = spec.substringAfter(')')
+            val to = resultOf(spec)
             g.gen(e.call, to)
             g.ret(to)
         }
@@ -938,7 +938,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             g.told("ImplMethodKind", "I")
             g.int(Opcodes.H_INVOKESTATIC)
             g.mv.visitJumpInsn(Opcodes.IF_ICMPNE, invalid)
-            g.expect("FunctionalInterfaceClass", made.desc.substringAfter(')').removeSurrounding("L", ";"), invalid)
+            g.expect("FunctionalInterfaceClass", resultOf(made.desc).removeSurrounding("L", ";"), invalid)
             g.expect("FunctionalInterfaceMethodName", made.method, invalid)
             g.expect("FunctionalInterfaceMethodSignature", made.erased, invalid)
             g.expect("ImplClass", made.code.owner, invalid)
@@ -1004,14 +1004,14 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         if (code != null) {
             mv.visitCode()
             val static = access and STATIC != 0
-            val env = Env(null, if (!static && symbol != null) Self(symbol, 0) else if (self != null) Self(self, 0, if (self.value) selfDesc(self) else "L${self.jvmName};") else if (!static) Self(Anonymous(this.name), 0) else null, Subst.NONE)
+            val env = Env(null, if (!static && symbol != null) Self(symbol, 0) else if (self != null) Self(self, 0, if (self.value) selfDesc(self) else self.reference) else if (!static) Self(Anonymous(this.name), 0) else null, Subst.NONE)
             if (!static) captureFields(env)
             val size = (if (static) 0 else 1) + paramDescs(desc).sumOf { sizeOf(it) } + extra
             val g = MethodGen(this, Code(mv), env, size, desc, name)
             g.inline = inline
             code(g)
             if (access and Opcodes.ACC_BRIDGE == 0) g.variables(
-                if (!static) "this" to "L${this.name};" else if (self == null || name == "constructor-impl") null else if (self.value) "arg0" to raw(selfDesc(self)) else "\$this" to "L${self.jvmName};", size,
+                if (!static) "this" to "L${this.name};" else if (self == null || name == "constructor-impl") null else if (self.value) "arg0" to raw(selfDesc(self)) else "\$this" to self.reference, size,
             )
             mv.visitMaxs(0, 0)
         }
@@ -1089,7 +1089,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             var at = 0
             for (d in paramDescs(full)) { g.load(d, at); at += sizeOf(d) }
             act(g.mv)
-            g.ret(full.substringAfter(')'))
+            g.ret(resultOf(full))
         }
         return own
     }
@@ -1116,13 +1116,13 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
 
     /** What the class of a lambda keeps of the code around it. */
     fun capturedFields(b: Body, outer: ClassSymbol?): List<Pair<String, String>> =
-        listOfNotNull(outer?.let { "this$0" to "L${it.jvmName};" }) + b.captures.map { l -> b.captureNames.getValue(l) to raw(module.travel(l)) }
+        listOfNotNull(outer?.let { "this$0" to it.reference }) + b.captures.map { l -> b.captureNames.getValue(l) to raw(module.travel(l)) }
 
     /** Makes the code of a lambda in a class of its own read from its fields what is not in the lambda. */
     fun lambdaEnv(g: MethodGen, b: Body, outer: ClassSymbol?, from: Env) {
         var self: Self? = null
         if (outer != null) {
-            val d = "L${outer.jvmName};"
+            val d = outer.reference
             val slot = g.alloc(d)
             g.load(OBJECT, 0)
             g.mv.visitFieldInsn(Opcodes.GETFIELD, name, "this$0", d)
@@ -1144,7 +1144,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             if (parent != LAMBDA) g.special(parent, "<init>", "()V") else { g.int(e.frame.inputs.size); g.special(LAMBDA, "<init>", "(I)V") }
             g.ret(NONE)
         }
-        val back = spec.substringAfter(')')
+        val back = resultOf(spec)
         val inputs = e.frame.inputs.map { it.type }
         val signature = if (e.frame.suspends) SignatureWriter().method(emptyList(), inputs + continuation(e.frame.result!!), Builtins.anyOrNull)
             else SignatureWriter().method(emptyList(), inputs, e.frame.result.takeIf { back != NONE }, isBoxed(back))
@@ -1211,7 +1211,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         g.load(OBJECT, 0)
         for ((i, d) in params.withIndex()) { g.load(OBJECT, 1); g.int(i); g.op(Opcodes.AALOAD); g.coerce(OBJECT, d) }
         g.virtual(name, "invoke", spec)
-        g.coerce(spec.substringAfter(')'), OBJECT)
+        g.coerce(resultOf(spec), OBJECT)
         g.ret(OBJECT)
     }
 
@@ -1221,8 +1221,8 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         var at = 1
         for ((d, own) in paramDescs(erased).zip(paramDescs(spec))) { g.load(d, at); g.coerce(d, own); at += sizeOf(d) }
         g.virtual(name, method, spec)
-        g.coerce(spec.substringAfter(')'), erased.substringAfter(')'))
-        g.ret(erased.substringAfter(')'))
+        g.coerce(resultOf(spec), resultOf(erased))
+        g.ret(resultOf(erased))
     }
 
     /** Stands for a class without a symbol, so that its fields can be read. */
@@ -1275,7 +1275,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
     fun header(f: FunctionSymbol, name: String, desc: String, seen: Boolean = true): Header {
         val result = if (f.isSuspend) Builtins.anyOrNull else f.result
         val params = (f.composition?.full ?: f).inputs + listOfNotNull(if (f.isSuspend) continuation(f.result) else null)
-        val back = desc.substringAfter(')')
+        val back = resultOf(desc)
         val hidden = f.isHidden || f.traits?.synthetic == true || f.isInline && f.typeParams.any { it.reified }
         val signature = SignatureWriter(suppresses(f.notes, f.owner)).method(f.typeParams, params, result.takeIf { back != NONE }, isBoxed(back), seen && wildcards(f))
         return Header(if (hidden && !f.isInline) null else if (seen) collectionSignature(f, name, desc, signature) else signature, hints(if (hidden) Visibility.PRIVATE else f.visibility, listOf(result), listOf(back))[0], hints(if (hidden) Visibility.PRIVATE else f.visibility, if (f.receiver == null && asked(f, paramDescs(desc))) params.toMutableList().also { it[0] = it[0].with(true) } else params, paramDescs(desc)), f.notes, hidden = hidden, paramNotes = notes(f), traits = f.traits)
@@ -1295,7 +1295,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             s is FunctionSymbol && s.isSuspend -> w.method(outer + own, types + continuation(known(s.result)), Builtins.anyOrNull)
             s is FunctionSymbol -> w.method(outer + own, types, known(s.result).takeIf { s.resultDesc() != NONE }, !isPrimitive(s.resultDesc()))
             setter -> w.method(outer + own, types + known((s as PropertySymbol).type), null)
-            else -> w.method(outer + own, types, known((s as PropertySymbol).type), !isPrimitive(getterDesc(s).substringAfter(')')))
+            else -> w.method(outer + own, types, known((s as PropertySymbol).type), !isPrimitive(resultOf(getterDesc(s))))
         }
     }
 
@@ -1323,7 +1323,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         val desc = boxDesc(p, getterDesc(p))
         val receiver = (p.composition?.full ?: p).let { if (it is FunctionSymbol) it.inputs else p.inputs }
         val hidden = p.isHidden || p.getter?.traits?.synthetic == true
-        val back = desc.substringAfter(')')
+        val back = resultOf(desc)
         val signature = if (hidden && !p.isInline) null else SignatureWriter(suppresses(emptyList(), p.owner)).method(p.typeParams, receiver, p.type, isBoxed(back))
         return Header(signature, hints(if (hidden) Visibility.PRIVATE else p.visibility, listOf(p.type), listOf(back))[0], hints(if (hidden) Visibility.PRIVATE else p.visibility, receiver, paramDescs(desc)), p.getterNotes, deprecated = p.deprecated, hidden = hidden, traits = p.getter?.traits)
     }
@@ -1360,7 +1360,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             val fine = Label()
             g.load(OBJECT, first + i)
             g.mv.visitJumpInsn(Opcodes.IFNONNULL, fine)
-            val r = f.desc().substringAfter(')')
+            val r = resultOf(f.desc())
             if (f.name == "getOrDefault") { g.load(descs[1], first + 1); g.coerce(descs[1], r) } else if (r == "I") g.int(-1) else g.default(r)
             g.ret(r)
             g.mv.visitLabel(fine)
@@ -1456,7 +1456,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             var at = 1
             for (d in paramDescs(desc)) { g.load(d, at); at += sizeOf(d) }
             g.static(f.owner!!.outer!!.jvmName, name, desc)
-            g.ret(desc.substringAfter(')'))
+            g.ret(resultOf(desc))
         }
         else if (f.isExternal) method(a or Opcodes.ACC_NATIVE, name, desc, null, header = header, code = null)
         else if (f.isSuspend) copy = suspendFunction(f, a, name, desc, header)
@@ -1465,7 +1465,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             bind(g, frame, first, descs)
             absent(g, f, first, descs)
             checks(g, f, first, descs)
-            run(g, frame, desc.substringAfter(')'))
+            run(g, frame, resultOf(desc))
         }
         if (self != null && f.isOverride) onBox(f, a, boxName(f), name, desc, header(f, boxName(f), own))
         if (!f.composable && f.params.any { it.default }) defaults(f, frame, name, desc, copy.takeIf { f.isInline })
@@ -1497,7 +1497,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
                 for (i in 0 until masks(f.params, f.contexts)) pass(composer + 1 + words + i)
                 val to = target.desc()
                 if (isInterface) g.iface(this.name, target.binaryName(), to) else g.virtual(this.name, target.binaryName(), to)
-                g.ret(to.substringAfter(')'))
+                g.ret(resultOf(to))
             }
         }
     }
@@ -1523,7 +1523,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
                 for ((i, d) in wide.withIndex()) if (f.params.getOrNull(i - shift).let { it == null || it in w.params }) pass(d) else g.default(d)
                 g.omit(f) { it !in w.params }
                 g.static(this.name, "$name\$default", defaultDesc(f, desc), isInterface)
-                g.ret(desc.substringAfter(')'))
+                g.ret(resultOf(desc))
             }
         }
     }
@@ -1543,11 +1543,11 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             val a = access(visibility) or STATIC or (if (isInterface) 0 else FINAL) or varargs
             if (native) method(a or Opcodes.ACC_NATIVE, name, desc, null, header = header, code = null)
             else method(a, name, desc, null, header = header) { g ->
-                g.mv.visitFieldInsn(Opcodes.GETSTATIC, this.name, companion.name, "L${companion.jvmName};")
+                g.mv.visitFieldInsn(Opcodes.GETSTATIC, this.name, companion.name, companion.reference)
                 var at = 0
                 for (d in paramDescs(desc)) { g.load(d, at); at += sizeOf(d) }
                 g.virtual(companion.jvmName, name, desc)
-                g.ret(desc.substringAfter(')'))
+                g.ret(resultOf(desc))
             }
         }
         for (f in companion.allDeclaredFunctions) {
@@ -1642,7 +1642,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             var at = 1
             for (d in paramDescs(own)) { g.load(d, at); at += sizeOf(d) }
             g.static(this.name, target, desc)
-            g.ret(desc.substringAfter(')'))
+            g.ret(resultOf(desc))
         }
     }
 
@@ -1677,7 +1677,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             var at = first
             for ((i, d) in descs.withIndex()) { g.load(d, at); g.coerce(d, own[i]); at += sizeOf(d) }
             if (first == 0 || f.onValue) g.static(this.name, name, desc) else if (isInterface) g.iface(this.name, name, desc) else g.virtual(this.name, name, desc)
-            g.ret(desc.substringAfter(')'))
+            g.ret(resultOf(desc))
         }
     }
 
@@ -1796,7 +1796,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             for (d in if (constructor) paramDescs(a.desc) else paramDescs(a.full)) { g.load(d, at); at += sizeOf(d) }
             val isPrivate = !module.nests && (a.opcode == Opcodes.INVOKEVIRTUAL || a.opcode == Opcodes.INVOKEINTERFACE) && a.holder == name && (declared[a.name + raw(a.desc)] ?: 0) and Opcodes.ACC_PRIVATE != 0
             if (isPrivate) g.special(name, a.name, a.desc, a.itf) else if (a.desc[0] == '(') g.mv.visitMethodInsn(a.opcode, a.holder, a.name, a.desc, a.itf) else g.mv.visitFieldInsn(a.opcode, a.holder, a.name, a.desc)
-            g.ret(a.full.substringAfter(')'))
+            g.ret(resultOf(a.full))
         }
     }
 
@@ -1860,7 +1860,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             at += sizeOf(d)
         }
         iface(function, "invoke", "(" + OBJECT.repeat(arity) + ")" + OBJECT)
-        val back = erased.substringAfter(')')
+        val back = resultOf(erased)
         coerce(OBJECT, back)
         ret(back)
     }
@@ -1902,20 +1902,20 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         method(apart or STATIC or varargs(f) or if (isInterface) 0 else FINAL, own, full, null, header = f.notes.takeIf { it.isNotEmpty() }?.let { Header(null, null, emptyList(), it) }, split = split) { g ->
             start(g)
             if (split != null) g.continuation = paramDescs(full).sumOf { sizeOf(it) } - 1
-            run(g, frame, f.unboxedResult() ?: full.substringAfter(')'))
+            run(g, frame, f.unboxedResult() ?: resultOf(full))
         }
         if (f.params.any { it.default }) {
             val descs = paramDescs(full)
             val wide = carried(descs, f.firstParam(descs.size), f)
             val mine = wide.takeLast(paramDescs(f.desc()).size)
-            method((if (isInterface) PUBLIC else 0) or STATIC or SYNTHETIC, "$own\$default", "(" + wide.joinToString("") + "I".repeat((f.params.size + 31) / 32) + OBJECT + ")" + full.substringAfter(')'), null) { g ->
+            method((if (isInterface) PUBLIC else 0) or STATIC or SYNTHETIC, "$own\$default", "(" + wide.joinToString("") + "I".repeat((f.params.size + 31) / 32) + OBJECT + ")" + resultOf(full), null) { g ->
                 val first = start(g)
                 bind(g, frame, first, mine)
                 fill(g, f, frame, first, mine)
                 var at = 0
                 for ((i, d) in wide.withIndex()) { g.load(d, at); g.coerce(d, descs[i]); at += sizeOf(d) }
                 g.static(name, own, full, isInterface)
-                g.ret(full.substringAfter(')'))
+                g.ret(resultOf(full))
             }
         }
     }
@@ -2068,7 +2068,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         var first = if (static) 0 else if (self != null) sizeOf(self) else 1
         p.getter?.let { getter ->
             val desc = getterDesc(p)
-            val result = desc.substringAfter(')')
+            val result = resultOf(desc)
             if (p.modality == Modality.ABSTRACT) return@let method(a or Opcodes.ACC_ABSTRACT, getter.name, desc, null, header = getterHeader(p), code = null)
             val header = getterHeader(p)
             if (self != null && p.isOverride) onBox(p, a or final, boxName(getter), getter.name, desc, header)
@@ -2124,8 +2124,8 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
     fun body(c: SourceClass) {
         val companion = c.companion as SourceClass?
         val local = if (c.home != null) module.closures.of(c) else null
-        if (c.inner) declareField(FINAL or SYNTHETIC, "this$0", "L${c.outer!!.jvmName};", null, null).visitEnd()
-        else if (c.needsThis) declareField(FINAL or SYNTHETIC, "this$0", "L${local!!.parent!!.cls!!.jvmName};", null, null).visitEnd()
+        if (c.inner) declareField(FINAL or SYNTHETIC, "this$0", c.outer!!.reference, null, null).visitEnd()
+        else if (c.needsThis) declareField(FINAL or SYNTHETIC, "this$0", local!!.parent!!.cls!!.reference, null, null).visitEnd()
         local?.captures?.forEach { l -> declareField(FINAL or SYNTHETIC, local.captureNames.getValue(l), raw(module.travel(l)), null, null).visitEnd() }
         if (c.isObject && !c.companionObject) instanceField("INSTANCE", name)
         for ((_, field) in c.delegates + companion?.delegates.orEmpty()) if (field.param == null && field.fieldOwner == name) field(field)
@@ -2197,9 +2197,9 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             if (ownInit) instance(c, g, name, if (c.companionObject) "$\$INSTANCE" else "INSTANCE") {}
             if (moved && !c.isInterface) instance(companion, g, name, companion.name) { serial?.first(this, g) }
             else if (companion != null) {
-                g.mv.visitFieldInsn(Opcodes.GETSTATIC, companion.jvmName, "$\$INSTANCE", "L${companion.jvmName};")
-                g.mv.visitFieldInsn(Opcodes.PUTSTATIC, name, companion.name, "L${companion.jvmName};")
-                if (moved) initialize(companion, g) { g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, companion.name, "L${companion.jvmName};") }
+                g.mv.visitFieldInsn(Opcodes.GETSTATIC, companion.jvmName, "$\$INSTANCE", companion.reference)
+                g.mv.visitFieldInsn(Opcodes.PUTSTATIC, name, companion.name, companion.reference)
+                if (moved) initialize(companion, g) { g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, companion.name, companion.reference) }
             }
             serial?.last(this, g)
             if (mark?.isWritten == true) mark.write(name, g)
@@ -2217,7 +2217,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             g.special(c.jvmName, "<init>", "($MARKER)V")
         }
         g.op(Opcodes.DUP)
-        g.mv.visitFieldInsn(Opcodes.PUTSTATIC, holder, field, "L${c.jvmName};")
+        g.mv.visitFieldInsn(Opcodes.PUTSTATIC, holder, field, c.reference)
         before()
         // The interface around a companion starts the fields that it has for it.
         if (c.companionObject && c.outer!!.isInterface && c.movesFields) g.op(Opcodes.POP) else initialize(c, g) {}

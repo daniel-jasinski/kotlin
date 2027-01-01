@@ -150,7 +150,7 @@ private class Maker(
         if (args.size != f.inputs.size) decline("parameters of a serializer")
         if (holder.visibility == Visibility.PRIVATE && (holder !is SourceClass || holder.file !== file)) decline("private companion object")
         return { g ->
-            g.gen(ObjectRef(holder), "L${holder.jvmName};")
+            g.gen(ObjectRef(holder), holder.reference)
             for (a in args) a(g)
             g.virtual(holder.jvmName, f.binaryName(), f.desc())
         }
@@ -229,7 +229,7 @@ internal fun Serialization.direct(t: Type): ((MethodGen) -> Unit)? {
         if (generateSequence(holder) { it.outer }.any { it.visibility != Visibility.PUBLIC }) return null
         val f = holder.functions("serializer").singleOrNull { it.inputs.size == args.size } ?: return null
         ({ g ->
-            g.gen(ObjectRef(holder), "L${holder.jvmName};")
+            g.gen(ObjectRef(holder), holder.reference)
             for (a in args) a(g)
             g.virtual(holder.jvmName, "serializer", f.desc())
         })
