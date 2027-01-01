@@ -648,7 +648,16 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     /** The JVM type under which a captured variable travels. */
     private fun travel(l: Local): String = out.travel(l)
 
-    /** Loads a variable as a closure takes it: the cell itself, or the value. */
+    /** Loads a variable as a closure takes it: the cell itself, or the value. A lambda may have got a value class in its box. */
+    private fun hand(l: Local): String {
+        loadRaw(l)
+        val to = travel(l)
+        val slot = env.slot(l)!!
+        if (!slot.cell) coerce(slot.desc, to)
+        return to
+    }
+
+    /** Loads the cell of a variable, or the value of one without a cell. */
     fun loadRaw(l: Local) {
         val s = env.slot(l) ?: decline("variable out of reach")
         if (s.property != null) return gen(GetProp(s.property, ThisRef(s.property.owner!!, s.property.owner!!.self), null, s.property.type), s.desc)
@@ -1281,7 +1290,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (f.frame?.isLocalFunction == true) {
             val b = out.closures.of(f)
             if (b.usesThis) { val d = self(b.cls!!); coerce(d, "L${b.cls.jvmName};"); held.add(Held(OBJECT)) }
-            for (l in b.captures) { loadRaw(l); held.add(Held(travel(l))) }
+            for (l in b.captures) held.add(Held(hand(l)))
         } else if (dispatch != null && !f.isStatic) {
             self = instance(dispatch, if (defaults) f.isFree() else f.staticHolder(setter = false) != null)
             if (self != null) {
@@ -1496,7 +1505,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val taken = if (defaults) carried(descs, 0, f) else descs
         arguments(e.args, e.order, e.paramTypes, taken, f.params)
         for (d in taken) held.add(Held(d))
-        if (source != null && source.home != null) out.closures.of(source)?.captures?.forEach { loadRaw(it); held.add(Held(travel(it))) }
+        if (source != null && source.home != null) out.closures.of(source)?.captures?.forEach { held.add(Held(hand(it))) }
         while (held.size > start) held.removeLast()
         back(at)
         if (defaults) {
@@ -2458,7 +2467,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         type(Opcodes.NEW, name)
         op(Opcodes.DUP)
         if (outer != null) coerce(self(outer), "L${outer.jvmName};")
-        for (l in body.captures) loadRaw(l)
+        for (l in body.captures) hand(l)
         op(Opcodes.ACONST_NULL)
         special(name, "<init>", "(" + cls.capturedFields(body, outer).joinToString("") { it.second } + CONTINUATION + ")V")
         return "L$name;"
@@ -2495,14 +2504,14 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                 type(Opcodes.NEW, name)
                 op(Opcodes.DUP)
                 if (outer != null) coerce(self(outer), "L${outer.jvmName};")
-                for (l in body.captures) loadRaw(l)
+                for (l in body.captures) hand(l)
                 special(name, "<init>", "(" + (if (outer == null) "" else "L${outer.jvmName};") + fields.joinToString("") + ")V")
             }
             return "L$owner;"
         }
         val captured = StringBuilder()
         if (body.usesThis) { val k = body.cls ?: env.self!!.cls; coerce(self(k), "L${k.jvmName};"); captured.append("L${k.jvmName};") }
-        for (l in body.captures) { loadRaw(l); captured.append(travel(l)) }
+        for (l in body.captures) captured.append(hand(l))
         val impl = "($captured${own.joinToString("")})$back"
         val name = cls.lambdaMethod(this.name, cls.around[this.name + this.desc] ?: (this.name to this.desc), impl, own, e, body, back, env)
         // An override with a narrower result needs the interface's own bridges.
@@ -2594,7 +2603,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         op(Opcodes.DUP)
         if (body != null && e.bound != null && e.bound.real !is GetLocal && e.bound.real !is Const) decline("receiver beside captured variables")
         if (outer != null) coerce(self(outer), "L${outer.jvmName};")
-        if (body != null) for (l in body.captures) loadRaw(l)
+        if (body != null) for (l in body.captures) hand(l)
         if (e.bound != null) hold(OBJECT) { hold(OBJECT) { bound(e.bound, e.receiver!!.type) } }
         special(name, "<init>", "(" + (if (body == null) "" else cls.capturedFields(body, outer).joinToString("") { it.second }) + (if (e.bound == null) "" else OBJECT) + ")V")
         return result
@@ -2624,7 +2633,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         if (body != null) {
             if (e.bound != null && e.bound.real !is GetLocal && e.bound.real !is Const) decline("receiver beside captured variables")
             if (body.usesThis) { val k = body.cls ?: env.self!!.cls; coerce(self(k), "L${k.jvmName};"); captured.append("L${k.jvmName};") }
-            for (l in body.captures) { loadRaw(l); captured.append(travel(l)) }
+            for (l in body.captures) captured.append(hand(l))
         }
         val receiver = e.receiver?.let { descOf(settled(it.type)) }
         if (receiver != null) { bound(e.bound!!, e.receiver.type, receiver); captured.append(receiver) }

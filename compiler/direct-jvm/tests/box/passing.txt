@@ -11,6 +11,7 @@ compiler/direct-jvm/testData/box/boundsAfterValues.kt
 compiler/direct-jvm/testData/box/buildersInBranches.kt
 compiler/direct-jvm/testData/box/buildersInBuilders.kt
 compiler/direct-jvm/testData/box/capturedTypes.kt
+compiler/direct-jvm/testData/box/capturedValueClasses.kt
 compiler/direct-jvm/testData/box/commonSmartCasts.kt
 compiler/direct-jvm/testData/box/commonSupertypes.kt
 compiler/direct-jvm/testData/box/companionFieldsOfInterfaces.kt
