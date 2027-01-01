@@ -6,9 +6,11 @@ private const val RUNTIME = "androidx/compose/runtime"
 internal fun compose(module: Module, resolved: Collection<SourceFile>, crew: Crew) {
     val runtime = ComposeRuntime(module.library)
     fun extend(f: FunctionSymbol) { if (f.composable) runtime.full(f).let { f.typedDesc = it.desc(); f.mangled = it.binaryName() } }
-    fun extend(c: SourceClass) { c.allDeclaredFunctions.forEach(::extend); c.nestedList.forEach(::extend) }
+    fun extend(p: PropertySymbol) { if (p.composable) runtime.full(runtime.getter(p)) }
+    fun extend(c: SourceClass) { c.writtenFunctions.forEach(::extend); c.allDeclaredProperties.forEach(::extend); c.nestedList.forEach(::extend) }
     for (file in module.files) {
         file.functions.forEach(::extend)
+        file.properties.forEach(::extend)
         file.classes.forEach(::extend)
         file.localClasses.forEach(::extend)
     }
@@ -62,15 +64,14 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
             for (e in (frame.body as? Block)?.body.orEmpty()) if (e is SetField) e.prop.initial = e.value
         }
         for ((_, field) in c.delegates) field.initial = field.initial?.let { map(it, at) }
-        for (f in c.allDeclaredFunctions) function(f, at)
+        for (f in c.writtenFunctions) function(f, at)
         for (p in c.allDeclaredProperties) accessors(p, at)
         for (e in c.entries) e.initial = e.initial?.let { map(it, at) }
         for (n in c.nestedList) members(n, at)
     }
 
     private fun accessors(p: PropertySymbol, outer: Spot?) {
-        if (p.composable) decline("composable property")
-        p.getterFrame?.let { plain(it, outer) }
+        p.getterFrame?.let { if (p.composable) composable(runtime.getter(p), it, outer) else plain(it, outer) }
         p.setterFrame?.let { plain(it, outer) }
     }
 
@@ -203,7 +204,6 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
         val full = runtime.full(f)
         full.frame = frame
         if (f.isSuspend) decline("composable suspend function")
-        if (f.modality != Modality.FINAL && !f.closed && annotated.given.any { it.default }) decline("defaults of a composable function that can be overridden")
         val given = frame.params
         val unit = isUnit(settled(f.result))
         val restarts = unit && !frame.isLocalFunction && !isLocal(f.owner) && !f.isInline && annotated.restarts && !annotated.explicit && !annotated.reads && (f.modality == Modality.FINAL || f.closed)
@@ -229,6 +229,7 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
         for ((l, d) in frame.defaults) defaults[l] = map(d, before).also { if (!isFixed(it)) code.varying.add(l) }
         before.needAll()
         before.settle()
+        if (annotated.forwards) forwarded = frame.body.let { if (it is Return) it.value else (it as Block).body.single() }
         val (body, result) = split(frame.body!!, frame) { map(it, code) }
         frame.defaults.clear()
         frame.params = passed + composer + changed + masks
@@ -690,7 +691,8 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
     }
 
     private fun expandComposable(a: LambdaExpr, p: Param, at: Spot): Expr {
-        if ((at as? Arguments)?.composable != true) decline("composable lambda for an inline function that is not composable")
+        // Another lambda that composes can run the code.
+        if ((at as? Arguments)?.composable != true && !p.crossinline) decline("composable lambda for an inline function that is not composable")
         val frame = a.frame
         val code = lambdaCode(a, at, inlined = true, p)
         val c = code.composer!!
@@ -745,8 +747,45 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
 
     private fun isRuntime(f: FunctionSymbol, name: String): Boolean = f.name == name && f.pack == RUNTIME && f.owner == null
 
+    /** The function that declares the defaults of a composable one that others can override, which may be the one. */
+    private fun declaring(f: FunctionSymbol): FunctionSymbol? = when {
+        f.owner == null || f.owner is FunctionClass || f.visibility == Visibility.LOCAL -> null
+        f.defaultsApart -> f
+        f.isOverride || f.origin != Origin.SOURCE -> f.params.indices.firstNotNullOfOrNull { f.defaultSource(it) }?.symbol?.let { if (it.defaultsApart) it else decline("inherited defaults of a composable function") }
+        else -> null
+    }
+
+    /** The call of the function that gives [root], the one of a call, its defaults. */
+    private fun defaulted(e: Call, root: FunctionSymbol, at: Spot): Expr {
+        if (root.origin == Origin.SOURCE) return composed(e.with(defaultsOf(root), e.dispatch, e.receiver, e.args), at)
+        if (root.origin != Origin.KOTLIN) decline("default of a foreign function")
+        val to = runtime.libraryDefaults(root)
+        if (!to.isStatic) return composed(e.with(to, e.dispatch, e.receiver, e.args), at)
+        // The instance comes first all the same.
+        val first = Local("\$on", root.owner!!.plain(false), false)
+        first.owner = at.code!!.frame
+        val simple = e.dispatch!!.real.let { it is GetLocal && !it.local.isVar || it is ThisRef || it is ObjectRef }
+        if (root.contexts > 0 || e.receiver != null && !simple) decline("receiver of a composable function with defaults")
+        val on = if (simple) e.dispatch else runtime.get(first)
+        val args = arrayOf(*e.args, on, *listOfNotNull(e.receiver).toTypedArray())
+        val call = Call(to, null, null, args, e.type, root.owner!!.params.map { Builtins.anyOrNull } + e.typeArgs).also {
+            it.line = e.line
+            it.paramTypes = root.params.indices.map { i -> e.paramTypes.getOrNull(i) ?: root.params[i].type } + on.type + listOfNotNull(e.receiver?.let { r -> e.receiverType ?: r.type })
+            it.order = e.order?.takeIf { o -> o.isNotEmpty() }?.let { o -> if (e.receiver == null) o + root.params.size else intArrayOf(root.params.size + 1, *o, root.params.size) }
+        }
+        if (simple) return composed(call, at)
+        val value = map(e.dispatch, at)
+        first.type = typeOf(value)
+        initial[first] = value
+        return Block(listOf(runtime.declare(first, value), composed(call, at)), e.type)
+    }
+
+    /** The call that the code being written consists of, if that only gives a function its defaults. */
+    private var forwarded: Expr? = null
+
     private fun composed(e: Call, at: Spot): Expr {
         val f = e.fn
+        if (!e.viaSuper && e !== forwarded) declaring(f)?.let { return defaulted(e, it, at) }
         val reads = f.composition!!.reads
         allow(reads, at)
         val full = runtime.full(f)
@@ -766,12 +805,18 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
             if (f.owner == null || f.isStatic) emptyList() else listOf(on?.let { known(it, at) })
         val more = arrayListOf(runtime.on(c))
         more.addAll(words(known, at))
-        if (f.owner !is FunctionClass && given.any { it.default }) for (w in 0 until (given.size - f.contexts + MASK - 1) / MASK) {
-            var mask = 0
-            for (i in w * MASK until minOf(given.size - f.contexts, w * MASK + MASK)) if (args[i + f.contexts] == null && given[i + f.contexts].default) mask = mask or (1 shl i % MASK)
-            more.add(runtime.int(mask))
-        }
+        more.addAll(masks(f, given) { args[it] == null })
         return e.with(full, on, to, args, more)
+    }
+
+    /** The words that say which parameters of a function take their default. */
+    private fun masks(f: FunctionSymbol, given: List<Param>, omitted: (Int) -> Boolean): List<Expr> {
+        if (f.owner is FunctionClass || f.defaultsApart || given.none { it.default }) return emptyList()
+        return List((given.size - f.contexts + MASK - 1) / MASK) { w ->
+            var mask = 0
+            for (i in w * MASK until minOf(given.size - f.contexts, w * MASK + MASK)) if (omitted(i + f.contexts) && given[i + f.contexts].default) mask = mask or (1 shl i % MASK)
+            runtime.int(mask)
+        }
     }
 
     private fun getter(e: GetProp, at: Spot): Expr {
@@ -781,7 +826,6 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
             Span.composes(at, grouped = false)
             return runtime.on(at.composer!!)
         }
-        if (p.origin == Origin.SOURCE) decline("composable property")
         return composed(Call(runtime.getter(p), e.dispatch, e.receiver, e.contexts.toTypedArray(), e.type, emptyList(), e.viaSuper).also { it.line = e.line; it.owner = e.owner }, at)
     }
 
@@ -862,10 +906,18 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
         return runtime.cached(at.composer!!, invalid, e, at.code!!.frame).also { it.line = e.line; if (same) fixed.add(it) }
     }
 
+    /** The object for a composable functional interface calls a lambda, which the composition keeps with it. */
+    private fun implementation(e: LambdaExpr, sam: ClassType, held: Set<Any>, at: Spot): Expr {
+        e.sam = null
+        retype(e)
+        val made = SamWrap(composableLambda(e, held, Inside(at)), sam).also { it.line = e.line }
+        return if (remembers(at) && canKeep(held)) remembered(made, held.map(::shown), at) else made
+    }
+
     private fun composableLambda(e: LambdaExpr, held: Set<Any>, at: Spot): Expr {
+        e.sam?.let { return implementation(e, it, held, at) }
         val frame = e.frame
         once(frame)
-        if (e.sam != null) decline("composable functional interface")
         val wanted = e.type
         val code = lambdaCode(e, at, inlined = false, null)
         val c = code.composer!!
@@ -896,8 +948,36 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
         return runtime.lambda(if (keeps) at.composer else null, key(), held.isNotEmpty(), e, wanted).also { it.line = e.line; if (keeps) fixed.add(it) }
     }
 
-    private fun reference(e: FunctionRef, at: Spot): Expr {
-        if (e.fn.composable) decline("reference to a composable function")
+    /** A reference to a composable function takes a composer as well. */
+    private fun composed(e: FunctionRef): FunctionRef {
+        val f = e.fn
+        // K2 tells the function of each parameter what the caller knows about the next one.
+        if (e.bound != null && e.inputs.isNotEmpty()) decline("reference to a composable function of a value")
+        val full = runtime.full(f)
+        val given = f.composition!!.given
+        val composer = Local("\$composer", runtime.givenComposer, false)
+        val changed = List(changeWords(e.inputs.size + 1)) { Local(runtime.numbered("\$changed", it), Builtins.int, false) }
+        val call = (e.call as? Discard)?.value ?: e.call
+        call as Call
+        val more = ArrayList<Expr>()
+        more.add(runtime.on(composer))
+        // The function compares the parameters itself.
+        repeat(changeWords(slots(f, given))) { more.add(runtime.int(0)) }
+        more.addAll(masks(f, given) { call.args[it] == null })
+        val whole = call.with(full, call.dispatch, call.receiver, call.args, more)
+        // What starts no group of its own gets one here.
+        val grouped = isUnit(settled(f.result)) && f.modality == Modality.FINAL && !f.isInline && f.visibility != Visibility.LOCAL && !isLocal(f.owner) && f.composition!!.let { it.restarts && !it.explicit && !it.reads }
+        val code = if (grouped) whole else if (isUnit(settled(call.type))) runtime.unit(listOf(runtime.startReplace(composer, key()), whole, runtime.endReplace(composer))) else {
+            val result = Local("\$result", call.type, false)
+            val all = listOf(runtime.startReplace(composer, key()), runtime.declare(result, whole), runtime.endReplace(composer))
+            Block(all + runtime.get(result), call.type)
+        }
+        val type = runtime.functionType((e.inputs + composer + changed).map { it.type }, if (e.call is Discard) Builtins.unit else call.type)
+        return FunctionRef(full, e.bound, type, e.inputs + composer + changed, e.receiver, if (e.call is Discard) Discard(code) else code, e.flags, e.adapted).also { it.line = e.line; it.holder = e.holder; it.name = e.name }
+    }
+
+    private fun reference(made: FunctionRef, at: Spot): Expr {
+        val e = if (made.fn.composable) composed(made) else made
         val held = if (e.fn.visibility == Visibility.LOCAL && at.live) captures.of(e) else emptySet()
         val bound = e.bound?.let { map(it, at) }
         if (bound == null && held.isEmpty()) { fixed.add(e); return e }
@@ -940,7 +1020,7 @@ private class Captures {
             c.initFrame?.let(::frame)
             c.superCall?.let(::visit)
             for ((_, d) in c.delegates) d.initial?.let(::visit)
-            for (f in c.allDeclaredFunctions) f.frame?.let(::frame)
+            for (f in c.writtenFunctions) f.frame?.let(::frame)
             for (p in c.allDeclaredProperties) { p.getterFrame?.let(::frame); p.setterFrame?.let(::frame); p.initial?.let(::visit); p.delegateField?.initial?.let(::visit) }
             for (n in c.nestedList) type(n)
         }

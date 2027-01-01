@@ -73,7 +73,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     protected fun later(check: () -> Unit) { afterwards.add(check) }
     protected val open = ArrayList<InferVar>()
 
-    protected abstract fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, contexts: Int, result: Type?, inlined: Boolean, inPlace: Boolean, kind: LambdaKind): LambdaExpr
+    protected abstract fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, contexts: Int, result: Type?, inlined: Boolean, inPlace: Boolean, kind: LambdaKind?): LambdaExpr
     protected abstract fun reference(n: Int, wanted: Type?): Expr?
 
     /** How a reference can stand where a type is asked for. */
@@ -559,11 +559,11 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val f = method.symbol
         if (f.typeParams.isNotEmpty()) return null
         if (f.contexts > 0) decline("functional interface with context parameters")
-        if (f.composable) decline("composable functional interface")
+        if (f.composition?.let { it.reads || it.explicit || !it.restarts || !it.skips || !it.remembers } == true) decline("annotated method of a composable functional interface")
         val subst = (substOf(method.owner)).then(parameterOf(t))
         val inputs = listOfNotNull(f.receiver).plus(f.params.map { it.type }).map { Arg(Variance.INV, subst(it)) }
         if (inputs.size > (if (f.isSuspend) 21 else 22)) decline("large function type")
-        val function = library.classOrNull((if (f.isSuspend) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + inputs.size) ?: decline("large function type")
+        val function = (if (f.composable) library.composableFunction(inputs.size) else library.classOrNull((if (f.isSuspend) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + inputs.size)) ?: decline("large function type")
         return ClassType(function, inputs + Arg(Variance.INV, subst(f.result)), false, f.receiver != null)
     }
 
@@ -1331,7 +1331,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     /** The lambda that does what the reference [e] does, for an inline function that puts the call in its own code. */
     private fun opened(e: Expr, wanted: Type): Expr {
         val kind = wanted.classType?.symbol as? FunctionClass ?: return e
-        if (!kind.id.startsWith("kotlin/Function")) return e
+        if (!kind.id.startsWith("kotlin/Function") && !kind.isComposableFunction) return e
         val f = Frame(frame, frame.owner, frame.name)
         val inputs: List<Local>
         val body: Expr
@@ -1340,7 +1340,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         when {
             e is FunctionRef && fixed(e.bound) && !e.suspends && e.sam == null -> { inputs = e.inputs; body = e.call }
             // The class of a value is asked of the object that a reference gets, even for a primitive.
-            e is PropertyRef && e.bound == null && e.prop.name != "javaClass" -> {
+            e is PropertyRef && !kind.isComposableFunction && e.bound == null && e.prop.name != "javaClass" -> {
                 val types = infer.zonk(e.type).classType!!.args.map { it.type }
                 inputs = types.dropLast(1).map { Local("p0", it, false) }
                 val self = inputs.firstOrNull()?.let { GetLocal(it, it.type) }
@@ -1351,13 +1351,14 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         for (l in inputs) l.owner = f
         f.isLambda = true
         f.inlined = true
+        f.composable = kind.isComposableFunction
         f.beforeSuper = frame.beforeSuper
         f.params = inputs
         f.result = body.type
         val self = (e as? FunctionRef)?.receiver?.let { l -> l.owner = f; SetLocal(l, e.bound!!, declares = true) }
         val value = if (infer.zonk(body.type) == Builtins.unit) body else Return(f, body)
         f.body = if (self == null) value else Block(listOf(self, value), value.type)
-        val type = ClassType(library.classOrNull("kotlin/Function${inputs.size}")!!, (inputs.map { it.type } + body.type).map { Arg(Variance.INV, it) }, false)
+        val type = ClassType(if (f.composable) library.composableFunction(inputs.size) else library.classOrNull("kotlin/Function${inputs.size}")!!, (inputs.map { it.type } + body.type).map { Arg(Variance.INV, it) }, false)
         return LambdaExpr(f, type).also { it.line = e.line; it.name = if (e is FunctionRef) e.name else (e as PropertyRef).name }
     }
 
@@ -1401,7 +1402,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             val early = p.expr.early
             val definite = p.expr.definite
             if (definite && (early != null || target == null || shape != null)) decline("lambda for an interface of Java with explicit type arguments")
-            val lambda = if (early != null) resolved(early, target!!) else if (target == null) lambda(n, null, false, 0, null, p.inlined, p.inPlace, LambdaKind.PLAIN)
+            val lambda = if (early != null) resolved(early, target!!) else if (target == null) lambda(n, null, false, 0, null, p.inlined, p.inPlace, null)
             else lambda(n, target.args.dropLast(1).map { input(it) }, target.ext, target.contexts, output(target.args.last()).let { if (definite && it is FlexType) it.lower else it }, p.inlined, p.inPlace, target.symbol.lambdaKind)
             if (definite) lambda.frame.result = output(target!!.args.last())
             if (target == null || shape != null) {

@@ -11,7 +11,7 @@ internal const val MASK = 31
 internal fun changeWords(slots: Int): Int = maxOf(1, (slots + SLOTS - 1) / SLOTS)
 
 /** What the annotations [names] of a composable function or getter ask of the code for it. */
-internal class Composition(names: Collection<String> = emptyList()) {
+internal class Composition(private val names: Collection<String> = emptyList()) {
     val restarts = "$RUNTIME/NonRestartableComposable" !in names
     val skips = "$RUNTIME/NonSkippableComposable" !in names
     val remembers = "$RUNTIME/DontMemoize" !in names
@@ -27,6 +27,16 @@ internal class Composition(names: Collection<String> = emptyList()) {
     var full: FunctionSymbol? = null
     var given: List<Param> = emptyList()
 
+    /** The function that gives the parameters their defaults and calls this one, which others can override. */
+    @Volatile
+    var defaults: FunctionSymbol? = null
+
+    /** Whether the function only gives another one its defaults. */
+    var forwards = false
+
+    /** The same for another function. */
+    fun copy(): Composition = Composition(names)
+
     companion object {
         fun of(names: Collection<String>): Composition? = if (COMPOSABLE in names) Composition(names) else null
         fun of(annotations: List<AnnotationData>): Composition? = if (annotations.any { it.name == COMPOSABLE }) Composition(annotations.map { it.name }) else null
@@ -34,7 +44,38 @@ internal class Composition(names: Collection<String> = emptyList()) {
 }
 
 /** How many parameters of a composable function its words describe. The instance comes last. */
-internal fun slots(f: FunctionSymbol, given: List<Param>): Int = given.size + (if (f.receiver != null) 1 else 0) + if (f.owner == null || f.isStatic || f.owner is FunctionClass) 0 else 1
+internal fun slots(f: CallableSymbol, given: List<Param>): Int = given.size + (if (f.receiver != null) 1 else 0) + if (f.owner == null || f.isStatic || f.owner is FunctionClass) 0 else 1
+
+/** Whether the defaults of a composable function are in a function of their own, because others can override this one. */
+internal val CallableSymbol.defaultsApart: Boolean get() =
+    this is FunctionSymbol && composition != null && modality != Modality.FINAL && !isOverride && visibility != Visibility.LOCAL && owner !is FunctionClass && params.any { it.default }
+
+/** A copy of [f] that nothing overrides, and that gives its parameters their defaults. */
+private fun withDefaults(f: FunctionSymbol): FunctionSymbol = FunctionSymbol(f.name).also { n ->
+    n.owner = f.owner; n.pack = f.pack; n.origin = f.origin; n.visibility = f.visibility; n.jvmOwner = f.jvmOwner; n.typeParams = f.typeParams
+    n.receiver = f.receiver; n.contexts = f.contexts; n.file = f.file; n.node = f.node; n.scope = f.scope; n.result = f.result
+    n.params = f.params.map { p -> Param(p.name, p.type, p.default, p.vararg, p.crossinline, p.noinline).also { it.node = p.node; it.expected = p.expected; it.silent = p.silent } }
+    n.composition = f.composition!!.copy().also { it.forwards = true }
+}
+
+/** The function that gives the defaults for the function [f] of the module. */
+internal fun defaultsOf(f: FunctionSymbol): FunctionSymbol = f.composition!!.let { c -> c.defaults ?: synchronized(c) { c.defaults ?: withDefaults(f).also { c.defaults = it } } }
+
+/** The static method of a class of its own by which other modules call [defaultsOf] a function. The instance and the receivers come last. */
+internal fun defaultsMethod(f: FunctionSymbol): FunctionSymbol = FunctionSymbol(f.name + "\$default").also { n ->
+    val owner = f.owner!!
+    n.pack = f.pack; n.origin = f.origin; n.visibility = f.visibility; n.isStatic = true; n.jvmOwner = owner.jvmName + "\$ComposeDefaultImpls"
+    n.typeParams = owner.params + f.typeParams; n.result = f.result; n.file = f.file
+    fun given(p: Param) = Param(p.name, p.type, p.default, p.vararg, p.crossinline, p.noinline)
+    n.params = f.params.drop(f.contexts).map(::given) + Param("\$this", owner.plain(false)) + f.params.take(f.contexts).map(::given) + listOfNotNull(f.receiver?.let { Param("\$receiver", it) })
+    n.composition = f.composition!!.copy()
+}
+
+/** How many words say which parameters take their default. */
+internal fun masks(given: List<Param>, contexts: Int): Int = if (given.none { it.default }) 0 else (given.size - contexts + MASK - 1) / MASK
+
+/** The descriptors of what the JVM passes to a composable function besides what the source [given] has. */
+internal fun composedDesc(f: CallableSymbol, given: List<Param>): String = "L$COMPOSER_CLASS;" + "I".repeat(changeWords(slots(f, given)) + if (f.defaultsApart) 0 else masks(given, f.contexts))
 
 /** The parts of the Compose runtime that compiled code calls, and the code for those calls. */
 internal class ComposeRuntime(private val library: Library) {
@@ -95,10 +136,13 @@ internal class ComposeRuntime(private val library: Library) {
             if (o.packs || o.inputs == 22) decline("large composable function type")
             return library.classOrNull("kotlin/Function${o.inputs}")!!.functions("invoke").single()
         }
+        val apart = f.defaultsApart
+        // An older plugin left the defaults of a function that others can override to all of them.
+        if (f.isOverride) for (i in f.params.indices) f.defaultSource(i)?.symbol?.let { if (it.origin == Origin.KOTLIN && it.composition != null) libraryDefaults(it) }
         val given = f.params
         val all = given.map { p -> Param(p.name, p.type, false, p.vararg, p.crossinline, p.noinline).also { it.notes = p.notes; it.silent = p.silent; it.local = p.local } } +
             Param("\$composer", givenComposer) + List(changeWords(slots(f, given))) { Param(numbered("\$changed", it), Builtins.int) } +
-            List(masks(given, f.contexts)) { Param(numbered("\$default", it), Builtins.int) }
+            List(if (apart) 0 else masks(given, f.contexts)) { Param(numbered("\$default", it), Builtins.int) }
         // Nothing but its own code can see a local function.
         if (f.visibility == Visibility.LOCAL) return f.also { it.params = all }
         val n = FunctionSymbol(f.name)
@@ -111,7 +155,34 @@ internal class ComposeRuntime(private val library: Library) {
         return n
     }
 
-    private fun masks(given: List<Param>, contexts: Int): Int = if (given.none { it.default }) 0 else (given.size - contexts + MASK - 1) / MASK
+    /** What gives the function [f] of a library its defaults. */
+    fun libraryDefaults(f: FunctionSymbol): FunctionSymbol {
+        val c = f.composition!!
+        return c.defaults ?: synchronized(c) { c.defaults ?: makeDefaults(f).also { c.defaults = it } }
+    }
+
+    private fun makeDefaults(f: FunctionSymbol): FunctionSymbol {
+        val own = raw(f.desc())
+        if (f.modality != Modality.ABSTRACT) {
+            // The class has a method for callers that do not know whether others can override the function.
+            val desc = own.replace(")", "I".repeat(masks(f.params, f.contexts)) + ")")
+            val name = compiled(f.jvmOwner, f.binaryName().substringBefore('-'), desc)
+            return withDefaults(f).also { it.jvmName = name; it.explicitName = true; it.jvmDesc = desc; it.body = f.body }
+        }
+        val n = defaultsMethod(f)
+        val descs = paramDescs(own)
+        val given = descs.take(f.contexts + (if (f.receiver != null) 1 else 0))
+        val inputs = given.size + f.params.size - f.contexts
+        n.jvmDesc = "(" + descs.subList(given.size, inputs).joinToString("") + "L${f.jvmOwner};" + given.joinToString("") + composedDesc(n, n.params) + ")" + own.substringAfter(')')
+        n.jvmName = compiled(n.jvmOwner, n.name, n.jvmDesc!!)
+        n.explicitName = true
+        n.origin = Origin.KOTLIN
+        return n
+    }
+
+    /** The name of a method of the library class [owner], which can end with a hash. */
+    private fun compiled(owner: String, name: String, desc: String): String =
+        library.classFile(owner)?.methods?.singleOrNull { it.name.substringBefore('-') == name && it.desc == raw(desc) }?.name ?: decline("missing default method")
 
     fun numbered(name: String, i: Int): String = if (i == 0) name else name + i
 
@@ -122,7 +193,7 @@ internal class ComposeRuntime(private val library: Library) {
     private fun asFunction(p: PropertySymbol): FunctionSymbol = FunctionSymbol(p.name).also { f ->
         f.owner = p.owner; f.pack = p.pack; f.origin = p.origin; f.modality = p.modality; f.visibility = p.visibility; f.receiver = p.receiver; f.typeParams = p.typeParams
         f.contexts = p.contexts; f.params = p.contextParams
-        f.jvmName = p.getter!!.name; f.explicitName = true; f.jvmDesc = p.getter!!.desc; f.jvmOwner = p.jvmOwner; f.body = p.body ?: p.owner?.jvmName; f.isInline = p.isInline || p.inlineOnly
+        f.jvmName = p.getter!!.name; f.explicitName = true; f.jvmDesc = p.getter!!.desc ?: getterDesc(p); f.jvmOwner = p.jvmOwner; f.body = p.body ?: p.owner?.jvmName; f.isInline = p.isInline || p.inlineOnly
         f.composition = p.composition; f.result = p.type; f.file = p.file; f.frame = p.getterFrame; f.isOverride = p.isOverride
     }
 

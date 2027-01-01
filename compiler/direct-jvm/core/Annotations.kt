@@ -136,10 +136,19 @@ internal class Annotations(private val module: Module, private val resolver: (So
     fun variable(file: SourceFile, n: Int, scope: Scope): List<Note> = plain(file, n, scope, "LOCAL_VARIABLE")
 
     fun expression(file: SourceFile, n: Int, scope: Scope) {
+        if (module.library.composes && marked(file, n, scope)) return
         val all = ArrayList<Applied>()
         file.ast.each(n) { if (file.ast.kind(it) == ANNOTATION_ENTRY) all.add(apply(file, it, scope)) }
         distinct(all)
         if (all.any { it.site != null || !it.fits("EXPRESSION") }) decline("annotation of an expression")
+    }
+
+    /** Whether the annotated expression [n] is a lambda with `@Composable` as the only annotation. */
+    fun marked(file: SourceFile, n: Int, scope: Scope): Boolean {
+        val ast = file.ast
+        if (ast.kind(ast.last(n)) != LAMBDA_EXPRESSION) return false
+        val entry = ast.children(n, ANNOTATION_ENTRY).singleOrNull() ?: return false
+        return apply(file, entry, scope).let { it.site == null && it.symbol.id == COMPOSABLE }
     }
 
     fun alias(a: AliasSymbol) {

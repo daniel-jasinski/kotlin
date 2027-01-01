@@ -1,13 +1,13 @@
 package org.jetbrains.kotlin.direct
 
-import org.jetbrains.kotlin.metadata.SerializationPluginMetadataExtensions
 import org.jetbrains.kotlin.metadata.ProtoBuf
+import org.jetbrains.kotlin.metadata.SerializationPluginMetadataExtensions
 import org.jetbrains.kotlin.metadata.deserialization.Flags
-import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmFlags
 import org.jetbrains.kotlin.metadata.deserialization.MetadataVersion
 import org.jetbrains.kotlin.metadata.jvm.JvmModuleProtoBuf
 import org.jetbrains.kotlin.metadata.jvm.JvmProtoBuf
 import org.jetbrains.kotlin.metadata.jvm.deserialization.ClassMapperLite
+import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmFlags
 import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmProtoBufUtil
 import org.jetbrains.kotlin.metadata.jvm.deserialization.PackageParts
 import org.jetbrains.kotlin.metadata.jvm.deserialization.serializeToByteArray
@@ -15,6 +15,7 @@ import org.jetbrains.kotlin.metadata.jvm.serialization.JvmStringTable
 import org.jetbrains.kotlin.metadata.serialization.Interner
 import org.jetbrains.kotlin.metadata.serialization.MutableTypeTable
 import org.jetbrains.kotlin.metadata.serialization.MutableVersionRequirementTable
+import org.jetbrains.kotlin.protobuf.ByteString
 import org.jetbrains.kotlin.serialization.VersionRequirementUtils
 import org.jetbrains.org.objectweb.asm.ClassVisitor
 
@@ -268,6 +269,8 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         if (!nameless && !unnamed && (name != f.name || plain != raw(desc))) result.setExtension(JvmProtoBuf.methodSignature, method(name.takeIf { it != f.name }, desc.takeIf { raw(it) != plain }))
         if (emitter.module.options.checksParameters && checksFunctions(f)) result.addVersionRequirement(VersionRequirementUtils.writeVersionRequirement(1, 3, 50, ProtoBuf.VersionRequirement.VersionKind.COMPILER_VERSION, requirements))
         for (n in notes(f)) if (!n.absent) result.addAnnotation(annotation(n))
+        // The Compose plugin reads from this that a class next to the one of an open function gives the defaults.
+        if (f.defaultsApart && f.modality == Modality.OPEN) result.addCompilerPluginData(ProtoBuf.CompilerPluginData.newBuilder().setPluginId(id("androidx.compose.compiler.plugins.kotlin")).setData(ByteString.copyFrom(byteArrayOf(2, 5))))
         return result
     }
 

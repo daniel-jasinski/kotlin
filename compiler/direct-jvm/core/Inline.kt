@@ -410,7 +410,7 @@ internal class InlinePlans(private val module: Module) {
     private fun below(f: Frame, nested: Boolean) = f.children { visit(it, nested) }
 
     private fun classBodies(c: SourceClass) {
-        for (f in c.allDeclaredFunctions) f.frame?.children { visit(it, true) }
+        for (f in c.writtenFunctions) f.frame?.children { visit(it, true) }
         for (p in c.allDeclaredProperties) {
             p.initial?.let { visit(it, true) }
             p.getterFrame?.children { visit(it, true) }

@@ -81,7 +81,7 @@ private fun copyInto(c: SourceClass, s: CallableSymbol, view: ClassType): Callab
     }
     val copy = when (s) {
         is FunctionSymbol -> FunctionSymbol(s.name).also { f ->
-            f.params = s.params.map { p -> Param(p.name, subst(p.type), p.default, p.vararg?.let { subst(it) }, p.crossinline, p.noinline).also { it.notes = p.notes } }
+            f.params = s.params.map { p -> Param(p.name, subst(p.type), p.default && !s.defaultsApart, p.vararg?.let { subst(it) }, p.crossinline, p.noinline).also { it.notes = p.notes } }
             f.contexts = s.contexts
             f.result = subst(s.result)
             f.isOperator = s.isOperator
@@ -106,6 +106,7 @@ private fun copyInto(c: SourceClass, s: CallableSymbol, view: ClassType): Callab
     }
     copy.typeParams = params
     copy.receiver = s.receiver?.let { subst(it) }
+    copy.composition = s.composition?.copy()
     copy.owner = c
     copy.file = c.file
     copy.pack = c.pack
@@ -319,7 +320,7 @@ internal class DefaultImpls(private val gen: ClassGen, private val c: SourceClas
         if (compatible) for (f in c.allDeclaredFunctions) {
             if (f.visibility == Visibility.PRIVATE) continue
             if (f.modality != Modality.ABSTRACT) for (m in methods(f)) add(m, m)
-            if (f.params.any { it.default }) forward(f.binaryName() + "\$default", gen.module.defaultDesc(f), gen.defaultsHeader(f))
+            if (!f.composable && f.params.any { it.default }) forward(f.binaryName() + "\$default", gen.module.defaultDesc(f), gen.defaultsHeader(f))
         }
         if (compatible) for (p in c.allDeclaredProperties) {
             if (p.modality != Modality.ABSTRACT && p.visibility != Visibility.PRIVATE) for (m in methods(p)) if (!m.setter || p.setterVisibility != Visibility.PRIVATE) add(m, m)

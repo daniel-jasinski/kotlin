@@ -8,35 +8,11 @@ composable.bound
 composable.upper
 recomposition.lambda19
 
-# Annotation of an expression.
-composable.lambda
-composable.theme
-rules.cfromAnnotatedComposableFunInterface
-rules.composableLambdaToAll
-rules.composableReporting002_1
-rules.composableReporting006_1
-rules.composableReporting045
-rules.catching_004
-rules.try_005
-rules.lambdaInTry
-
-# Bridge shape.
-composable.superT
-rules.overrideComposableLambda
-rules.transitiveOverrideComposableLambda
-
 # Class that extends one of composable functions.
 composable.below
 
 # Composable call outside of a composable function.
 rules.initializerOfObject
-
-# Composable functional interface.
-composable.sam
-rules.cfromComposableFunInterfaceArgument
-rules.cfromComposableFunInterface
-rules.cfromComposableTypeAliasFunInterface
-rules.target_funInterfaceInference
 
 # Composable lambda for an inline function that is not composable.
 composable.with
@@ -45,21 +21,7 @@ composable.with
 rules.composableMainFun_2
 
 # Composable property.
-composable.getter
-composable.getterSite
 rules.classDelegateToComposablePropertyInComposable
-rules.cinCPropGetter
-rules.composableReporting050_1
-rules.composableReporting051_2
-rules.composableReporting052_1
-rules.catching_008
-rules.try_009
-
-# Inherited method shape.
-composable.delegate
-composable.delegateA
-composable.inherit
-composable.inheritI
 
 # Reference to a composable function.
 composable.callInherited

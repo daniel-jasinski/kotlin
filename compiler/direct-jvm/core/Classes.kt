@@ -380,13 +380,16 @@ internal class FileEmitter(private val whole: ModuleEmitter, val file: SourceFil
     }
 
     /** The class for the static versions of the methods of an interface. */
-    fun defaultImpls(beside: ClassGen): ClassGen {
-        val name = beside.name + "\$DefaultImpls"
+    fun defaultImpls(beside: ClassGen): ClassGen = companionOf(beside, "DefaultImpls")
+    fun composeDefaults(beside: ClassGen): ClassGen = companionOf(beside, "ComposeDefaultImpls")
+
+    private fun companionOf(beside: ClassGen, short: String): ClassGen {
+        val name = beside.name + "$" + short
         hierarchy.add(name, "java/lang/Object", emptyList(), false)
         val gen = open(name, beside.file, null, PUBLIC or FINAL or Opcodes.ACC_SUPER, "java/lang/Object", emptyList())
         gen.known = true
         join(gen, host(beside.symbol!!))
-        for (g in listOf(beside, gen)) g.cw.visitInnerClass(name, beside.name, "DefaultImpls", PUBLIC or STATIC or FINAL)
+        for (g in listOf(beside, gen)) g.cw.visitInnerClass(name, beside.name, short, PUBLIC or STATIC or FINAL)
         return gen
     }
 
@@ -1305,7 +1308,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
 
     fun getterHeader(p: PropertySymbol): Header {
         val desc = boxDesc(p, getterDesc(p))
-        val receiver = p.inputs
+        val receiver = (p.composition?.full ?: p).let { if (it is FunctionSymbol) it.inputs else p.inputs }
         val hidden = p.isHidden || p.getter?.traits?.synthetic == true
         val back = desc.substringAfter(')')
         val signature = if (hidden && !p.isInline) null else SignatureWriter(suppresses(emptyList(), p.owner)).method(p.typeParams, receiver, p.type, isBoxed(back))
@@ -1454,6 +1457,36 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         if (self != null && f.isOverride) onBox(f, a, boxName(f), name, desc, header(f, boxName(f), own))
         if (!f.composable && f.params.any { it.default }) defaults(f, frame, name, desc, copy.takeIf { f.isInline })
         if (f.traits?.overloads == true) overloads(f, name, desc)
+    }
+
+    /** The class by which other modules give the composable functions of [c] their defaults. */
+    private fun composeDefaults(c: SourceClass) {
+        val out = module.composeDefaults(this)
+        for (f in c.allDeclaredFunctions) if (f.defaultsApart) {
+            if (f.visibility == Visibility.PRIVATE) continue
+            val target = defaultsOf(f).composition!!.full!!
+            val own = defaultsMethod(f)
+            val desc = own.desc()
+            out.method(access(f.visibility.takeIf { it == Visibility.INTERNAL } ?: Visibility.PUBLIC) or STATIC or FINAL, own.binaryName(), desc, null) { g ->
+                val descs = paramDescs(desc)
+                val slots = descs.runningFold(0) { at, d -> at + sizeOf(d) }
+                val inputs = f.params.size - f.contexts
+                fun pass(i: Int) = g.load(descs[i], slots[i])
+                pass(inputs)
+                for (i in inputs + 1 until own.params.size) pass(i)
+                for (i in 0 until inputs) pass(i)
+                val composer = own.params.size
+                pass(composer)
+                val words = changeWords(slots(own, own.params))
+                // What the caller knows about the parameters is where the function looks for it only if there are no receivers.
+                val same = f.contexts == 0 && f.receiver == null
+                for (i in 0 until changeWords(slots(target, f.params))) if (same) pass(composer + 1 + i) else g.int(0)
+                for (i in 0 until masks(f.params, f.contexts)) pass(composer + 1 + words + i)
+                val to = target.desc()
+                if (isInterface) g.iface(this.name, target.binaryName(), to) else g.virtual(this.name, target.binaryName(), to)
+                g.ret(to.substringAfter(')'))
+            }
+        }
     }
 
     /** The methods with fewer parameters that call one with defaults. */
@@ -2106,7 +2139,8 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         for (n in packed(c.notes) + c.javaNotes) write(n) { d, visible -> cw.visitAnnotation(d, visible) }
         if (c.record) for (p in c.allDeclaredProperties) if (p.param != null) cw.visitRecordComponent(p.fieldName!!, raw(fieldDesc(p)), SignatureWriter(suppresses(p.notes, c)).field(p.type, false))
         if (!c.isInterface) for (f in c.constructors) if (c.value) valueConstructor(c, f) else constructor(c, f)
-        for (f in c.allDeclaredFunctions) if (f.intrinsic == null) function(f) else if (f.intrinsic == SERIALIZER) serializer(c, f) else if (c.value) valueMember(c, f) else data(c, f)
+        for (f in c.writtenFunctions) if (f.intrinsic == null) function(f) else if (f.intrinsic == SERIALIZER) serializer(c, f) else if (c.value) valueMember(c, f) else data(c, f)
+        if (c.allDeclaredFunctions.any { it.defaultsApart }) composeDefaults(c)
         if (companion != null) standIns(companion)
         if (c.value) valueClass(c)
         if (c.kind == ClassKind.ENUM) enumMembers(c)

@@ -168,6 +168,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
     /** Checks the annotations of a local variable or of an expression, which nothing keeps. */
     fun checkVariable(file: SourceFile, n: Int, scope: Scope) = annotations.variable(file, n, scope)
     fun checkExpression(file: SourceFile, n: Int, scope: Scope) = annotations.expression(file, n, scope)
+    fun isComposableLambda(file: SourceFile, n: Int, scope: Scope) = module.library.composes && annotations.marked(file, n, scope)
     fun checkBounds(t: Type) = checks.bounds(t)
 
     fun function(f: FunctionSymbol) {
@@ -179,6 +180,20 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
         }
         checks.function(f)
         annotations.function(f)
+        if (f.defaultsApart) defaults(f)
+    }
+
+    /** Resolves the defaults of a composable function that others can override once more, for the function that calls it with them. */
+    private fun defaults(f: FunctionSymbol) {
+        val n = defaultsOf(f)
+        val frame = Frame(null, f.owner, f.name)
+        frame.symbol = n
+        frame.label = f.name
+        n.frame = frame
+        val classes = file.localClasses.size
+        resolver(f.file!!, f.node, f.scope!!, frame).functionBody(n, f.node, frame, calls = f)
+        if (file.localClasses.size != classes) decline("class in a default of a composable function that can be overridden")
+        f.frame!!.defaults.clear()
     }
 
     override fun typeAnnotation(file: SourceFile, n: Int, scope: Scope): TypeAnnotation = annotations.type(file, n, scope)

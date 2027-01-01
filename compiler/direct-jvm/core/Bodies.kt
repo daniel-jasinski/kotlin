@@ -207,7 +207,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 val target = shape ?: expected?.let { functionType(infer.zonk(it), null) }
                 if (target != null && expected !== casting && (shape != null || target === expected?.classType && target.symbol is FunctionClass))
                     lambda(e.node, target.args.dropLast(1).map { if (it.variance == Variance.STAR) decline("star function") else it.type }, target.ext, target.contexts, target.args.last().type, false, false, target.symbol.lambdaKind)
-                else lambda(e.node, hints[e.node], false, 0, null, false, false, LambdaKind.PLAIN)
+                else lambda(e.node, hints[e.node], false, 0, null, false, false, null)
             }
             complete(vars, lambdas)
             return settle(e.actual!!)
@@ -907,8 +907,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     /** Set in a contract, whose lambda never becomes a class. */
     private var stating = false
 
-    /** Resolves parameters, defaults and body of a function into its frame. Returns the result type. */
-    fun functionBody(f: FunctionSymbol, n: Int, into: Frame): Type {
+    /** Resolves parameters, defaults and body of a function into its frame, or its body is only the function that it [calls]. Returns the result type. */
+    fun functionBody(f: FunctionSymbol, n: Int, into: Frame, calls: FunctionSymbol? = null): Type {
         val inner = functionScope(f, into)
         val contexts = (inner as? ContextScope)?.locals.orEmpty()
         if (f.contexts > 0) contextual = true
@@ -932,6 +932,13 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 if (i >= contexts.size || p.name != "_") locals().variables[p.name] = l
             }
             into.params = list
+            if (calls != null) {
+                into.result = f.result
+                val call = Call(calls, ThisRef(f.owner!!, f.owner!!.self), into.receiver?.let { GetLocal(it, it.type) }, Array(list.size) { GetLocal(list[it], list[it].type) }, f.result, f.typeParams.map { it.type })
+                call.paramTypes = f.params.map { it.type }
+                into.body = if (f.result == Builtins.unit) Block(listOf(call), Builtins.unit) else Return(into, call)
+                return@within f.result
+            }
             val block = ast.child(n, BLOCK)
             val expression = ast.after(n, EQ)
             val declared = f.inferred
@@ -2800,7 +2807,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         for (a in ast.children(n, LAMBDA_ARGUMENT)) {
             var lambda = ast.last(a)
-            while (ast.kind(lambda) == LABELED_EXPRESSION || ast.kind(lambda) == ANNOTATED_EXPRESSION) { if (ast.kind(lambda) == ANNOTATED_EXPRESSION) decline("annotated lambda"); lambda = ast.last(lambda) }
+            while (ast.kind(lambda) == LABELED_EXPRESSION || ast.kind(lambda) == ANNOTATED_EXPRESSION) { if (ast.kind(lambda) == ANNOTATED_EXPRESSION && !file.bodies.isComposableLambda(file, lambda, scope)) decline("annotated lambda"); lambda = ast.last(lambda) }
             args.add(CallArg(null, false, Deferred(lambda, Builtins.nothing), true, lambda))
         }
         return args
@@ -3650,7 +3657,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     // ---- lambdas and references ----
 
-    override fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, contexts: Int, result: Type?, inlined: Boolean, inPlace: Boolean, kind: LambdaKind): LambdaExpr {
+    override fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, contexts: Int, result: Type?, inlined: Boolean, inPlace: Boolean, kind: LambdaKind?): LambdaExpr {
+        val marked = ast.parent(n).let { ast.kind(it) == ANNOTATED_EXPRESSION && file.bodies.isComposableLambda(file, it, scope) }
+        val kind = kind ?: if (marked) LambdaKind.COMPOSABLE else LambdaKind.PLAIN
+        if (marked && kind != LambdaKind.COMPOSABLE) decline("composable lambda for another function type")
         if (ast.kind(n) == FUNCTION) decline("anonymous function argument")
         val literal = ast.child(n, FUNCTION_LITERAL)
         val f = Frame(frame, frame.owner, frame.name)
@@ -4203,13 +4213,16 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun functionReference(f: FunctionSymbol, r: Named, subst: Subst, typeArgs: List<Type>, wanted: Type?): Expr? {
         if (f.contexts > 0) decline("reference to a function with context parameters")
-        if (f.composable) decline("reference to a composable function")
         if (f.intrinsic != null && f.origin != Origin.SOURCE && f.owner == null && f.intrinsic != "toString" && f.intrinsic != "enumValueOf" && f.intrinsic != "sam") decline("reference to an intrinsic")
         if (f.isConstructor && f.owner!!.modality.let { it == Modality.ABSTRACT || it == Modality.SEALED }) decline("instance of an abstract class")
         val self = listOfNotNull(r.self)
         val target = wanted?.let { functionType(infer.zonk(it), null) }
         val reflective = target?.symbol?.id?.startsWith("kotlin/reflect/") == true
         if (f.isSuspend && target != null && !target.symbol.isSuspendFunction) return null
+        if (f.composable) {
+            if (target == null) decline("reference to a composable function without an expected type")
+            if (!target.symbol.isComposableFunction) return null
+        }
         if (f.isSuspend && f.isInline) decline("reference to an inline suspend function")
         val converted = !f.isSuspend && target?.symbol?.isSuspendFunction == true
         val result = subst(f.result)
@@ -4265,8 +4278,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         val suspends = f.isSuspend || converted
         if (inputs.size > MOST_INPUTS) decline("large function type")
-        val plain = ClassType(library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + inputs.size)!!, (inputs + if (unit) Builtins.unit else result).map { Arg(Variance.INV, it) }, false)
-        val t = if (adapted) plain else ClassType(library.classOrNull((if (suspends) "kotlin/reflect/KSuspendFunction" else "kotlin/reflect/KFunction") + inputs.size)!!, plain.args, false, ext = f.receiver != null && r.self != null)
+        val plain = ClassType(if (f.composable) library.composableFunction(inputs.size) else library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + inputs.size)!!, (inputs + if (unit) Builtins.unit else result).map { Arg(Variance.INV, it) }, false)
+        val t = if (adapted || f.composable) plain else ClassType(library.classOrNull((if (suspends) "kotlin/reflect/KSuspendFunction" else "kotlin/reflect/KFunction") + inputs.size)!!, plain.args, false, ext = f.receiver != null && r.self != null)
         val sam = target != null && wanted.classType!!.symbol !is FunctionClass
         if (wanted != null && !(if (sam) infer.sub(plain, target) else infer.sub(t, wanted))) return null
         val bound = r.bound?.let { Local("receiver", taken(it, f.receiver?.let(subst::invoke)), false) }

@@ -247,9 +247,15 @@ internal fun FunctionSymbol.binaryName(): String {
     mangled?.let { return it }
     val c = owner
     if (isConstructor) return if (c!!.value) "constructor-impl" else jvmName
-    val hash = hash(inputs, result.takeIf { c != null }, isSuspend)
+    val hash = hash(inputs + composed(params), result.takeIf { c != null }, isSuspend)
     val name = if (hash == null && !onValue || explicitName) jvmName else mangle(jvmName, name, hash)
     return (if (visibility == Visibility.PRIVATE && !explicitName) name + partSuffix else name).also { mangled = it }
+}
+
+/** The types of what the JVM passes to a composable function besides the source [given] has. */
+private fun CallableSymbol.composed(given: List<Param>): List<Type> = when {
+    composition.let { it == null || it.full === this } -> emptyList()
+    else -> List(paramDescs("(" + composedDesc(this, given) + ")").size) { Builtins.int }
 }
 
 /** What ends the parameters of a synthetic constructor. */
@@ -276,6 +282,8 @@ internal fun mangle(jvmName: String, name: String, hash: String?): String {
 
 /** The accessor of a source property, whose name takes the hash once the types are known. */
 internal fun accessor(p: PropertySymbol, base: String, setter: Boolean): Accessor = Accessor(base, null) {
+    // The Compose plugin gives the getter its plain name.
+    if (p.composable && !setter && !p.onValue) return@Accessor org.jetbrains.kotlin.load.java.JvmAbi.getterName(p.name)
     val hash = hash(p.inputs + listOfNotNull(if (setter) p.type else null), p.type.takeIf { !setter && p.owner != null })
     if (hash == null && (!p.onValue || p.isUnderlying())) base
     else mangle(base, if (setter) org.jetbrains.kotlin.load.java.JvmAbi.setterName(p.name) else org.jetbrains.kotlin.load.java.JvmAbi.getterName(p.name), hash)
@@ -331,6 +339,8 @@ internal fun FunctionSymbol.desc(): String {
     // Java would take `remove(int)` for the removal by index.
     if (isOverride && name == "remove" && inputs.size == 1 && raw(descOf(params[0].type)) == "I" && o!!.ancestry.keys.any { it.id == "kotlin/collections/MutableCollection" }) text.append(referenceDesc(params[0].type))
     else for (t in inputs) text.append(descOf(t))
+    // A local function has the parameters itself.
+    composition?.let { if (it.full !== this) text.append(composedDesc(this, params)) }
     if (isSuspend) text.append(if (origin == Origin.BUILTIN) OBJECT else CONTINUATION)
     text.append(')')
     if (isSuspend) text.append(OBJECT)
@@ -365,7 +375,7 @@ private fun typedGetter(p: PropertySymbol): String {
     val self = p.onValue && !p.isUnderlying()
     p.getter?.desc?.let { d -> return if (p.origin == Origin.KOTLIN) marked(d, listOfNotNull(if (self) p.owner!!.self else null) + p.inputs, p.type) else d }
     val r = descOf(p.type)
-    return "(" + (if (self) selfDesc(p.owner!!) else "") + p.inputs.joinToString("") { descOf(it) } + ")" + if (isPrimitive(r) && boxedResult(p)) "L${boxOf(r)};" else r
+    return "(" + (if (self) selfDesc(p.owner!!) else "") + p.inputs.joinToString("") { descOf(it) } + (if (p.composable) composedDesc(p, p.contextParams) else "") + ")" + if (isPrimitive(r) && boxedResult(p)) "L${boxOf(r)};" else r
 }
 
 /** An annotation class has members of the Java types that annotations hold. Null stands for the usual descriptor. */

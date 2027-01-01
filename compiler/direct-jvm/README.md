@@ -376,9 +376,12 @@ their keys differ. `core` has the work in these files:
 The compiler declines:
 
 * what the plugin reports as an error, such as a composable call in a `try`
-* composable properties and delegates of the module, composable functional
-  interfaces, references to composable functions, annotated lambdas, and
-  defaults of a function that can be overridden
+* composable delegates of the module, composable properties of a value
+  class or with a setter, and lambdas with other annotations than
+  `@Composable`
+* a reference to a composable function that holds a value, such as
+  `value::Row`, if the function has parameters. K2 tells it which
+  parameters have changed by the wrong place, so it can keep an old value
 * a composable lambda with 10, 19 or 20 parameters, and a type parameter
   that is bound by a composable function type. K2 crashes for some of them,
   or its code fails when it runs
@@ -406,7 +409,7 @@ cache, or the version that `COMPOSE` names.
 
 K2 could compile 52 of 86 open-source modules around Compose in a test
 with the plugin. 35 of them have composable code, and the compiler accepts
-24 of those, and 14 of the other 17.
+25 of those, and 14 of the other 17.
 
 ## Gradle plugin
 

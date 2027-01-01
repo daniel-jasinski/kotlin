@@ -306,6 +306,9 @@ class SourceClass(
     private val functionList = ArrayList<FunctionSymbol>()
     val allDeclaredProperties: List<PropertySymbol> get() { members(); return propertyList }
     val allDeclaredFunctions: List<FunctionSymbol> get() { members(); return functionList }
+
+    /** The functions of the source, and those that give composable ones their defaults. */
+    val writtenFunctions: List<FunctionSymbol> get() = allDeclaredFunctions.let { all -> if (all.none { it.defaultsApart }) all else all + all.filter { it.defaultsApart }.map(::defaultsOf) }
     private var membersBuilt = false
     private val functionTable = HashMap<String, ArrayList<FunctionSymbol>>()
     private val propertyTable = HashMap<String, ArrayList<PropertySymbol>>()

@@ -205,7 +205,7 @@ internal class Closures(private val inliner: InlinePlans) {
         before(c) { c.superCall?.let { walk(it, init) } }
         before(c.takeIf { !it.isObject }) { for ((_, field) in c.delegates) if (field.param == null) walk(field.initial!!, init) }
         for (f in c.constructors) if (!f.primary) function(f, method())
-        for (f in c.allDeclaredFunctions) function(f, method())
+        for (f in c.writtenFunctions) function(f, method())
         for (p in c.allDeclaredProperties) property(p, c, init)
         val static = method()
         for (e in c.entries) e.initial?.let { walk(it, static) }

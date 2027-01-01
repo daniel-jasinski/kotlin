@@ -978,7 +978,15 @@ class Checks(private val module: Module) {
         if (s.isOverride || c != null && c.kind != ClassKind.ANNOTATION && (c.modality != Modality.FINAL && !s.closed || c.isInterface || c.value)) decline("JVM name of a member that can be overridden")
     }
 
+    /** What the Compose plugin of K2 reports at a composable property, and what the compiler has no code for. */
+    private fun composable(p: PropertySymbol) {
+        if (p.isVar) decline("composable property that can change")
+        if (p.hasField) decline("composable property with a field")
+        if (p.delegated || p.isInline || p.onValue || p.getter?.traits?.static == true) decline("composable property")
+    }
+
     fun property(p: PropertySymbol) {
+        if (p.composable) composable(p) else if (p.setterNotes.any { it.id == COMPOSABLE }) decline("composable setter")
         val ast = p.file!!.ast
         val c = p.owner as SourceClass?
         val quiet = c != null && (c.data || c.kind == ClassKind.ANNOTATION) || ast.has(ast.child(p.node, MODIFIER_LIST), KW_OVERRIDE)

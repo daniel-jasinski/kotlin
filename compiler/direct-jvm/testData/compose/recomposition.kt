@@ -316,3 +316,256 @@ import androidx.compose.runtime.*
 class C { @Composable fun Many(a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int, a7: Int, a8: Int, a9: Int, a10: Int, a11: Int, a12: Int, a13: Int, a14: Int, a15: Int, a16: Int, a17: Int, a18: Int, a19: Int, a20: Int) { Line("cmany ${a0 + a20}") } }
 @Composable fun Main(model: Model) { val n = model.count(); Many(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20); Many(n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n); C().Many(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20) }
 fun box() = recompose { Main(it) }
+// CASE: annotated
+import tree.*
+import androidx.compose.runtime.*
+
+@Composable fun Take(f: @Composable () -> Unit) { Line("take"); f() }
+@Composable fun <T> Any2(f: T): T { Line("any"); return f }
+val top = @Composable { Line("top") }
+val topArg = @Composable { n: Int -> Line("topArg $n"); n * 2 }
+fun make(n: Int) = @Composable { s: String -> Line("made $n $s") }
+@Composable fun Main(model: Model) {
+    val n = model.count()
+    val own = @Composable { Line("own $n") }
+    own(); top(); Line("r ${topArg(n)}"); make(n)("x")
+    Take @Composable { Line("arg $n") }
+    Take(@Composable { Line("arg2") })
+    Take(f = @Composable { Line("named $n") })
+    Any2(@Composable { Line("generic $n") })()
+    val list = listOf(@Composable { Line("one") }, @Composable { Line("two $n") })
+    for (l in list) l()
+    val m: Map<String, @Composable () -> Unit> = mapOf("a" to @Composable { Line("mapped $n") })
+    m.getValue("a")()
+    val maybe = if (n > 1) (@Composable { Line("big") }) else null
+    maybe?.invoke()
+    val w = when { n > 1 -> (@Composable { Line("w1") }); else -> (@Composable { Line("w2") }) }
+    w()
+}
+fun box() = recompose { Main(it) }
+// CASE: properties
+import tree.*
+import androidx.compose.runtime.*
+
+val LocalSize = compositionLocalOf { 1 }
+val size: Int @Composable get() = LocalSize.current * 2
+val only: Int @Composable @ReadOnlyComposable get() = LocalSize.current * 3
+val String.twice: String @Composable get() { val s = remember(this) { log.add("twice $this"); this + this }; Line("in $s"); return s }
+val unit: Unit @Composable get() { Line("unit") }
+private val hidden: Int @Composable get() = remember { 7 }
+interface Colors { val main: String @Composable get; val more: String @Composable get() = "more " + main }
+class Red(val k: Int) : Colors { override val main: String @Composable get() { Line("red $k"); return "red$k" } }
+open class Open { open val v: Int @Composable get() = 1 }
+class Under : Open() { override val v: Int @Composable get() = super.v + size }
+object Theme { val colors: Colors @Composable get() = remember { Red(3) }; @get:Composable val site: Int get() = hidden }
+class Gen<T>(val t: T) { val <U> U.both: String @Composable get() = "$t $this"; @Composable fun go() = 5.both; val nul: T? @Composable get() = t.takeIf { size > 2 } }
+@Composable fun Main(model: Model) {
+    val n = model.count()
+    CompositionLocalProvider(LocalSize provides n) { Line("$size $only"); unit; Line(Theme.colors.more) }
+    Line("s$n".twice); Line("${Under().v} ${Theme.site} ${Gen("g").go()} ${Gen(n).nul}")
+    val f = { "no" }
+    if (n > 1) Line("${size + only}") else unit
+}
+fun box() = recompose { Main(it) }
+// CASE: references
+import tree.*
+import androidx.compose.runtime.*
+
+@Composable fun Foo() { Line("foo") }
+@Composable fun Text(s: String) { Line("text $s") }
+@Composable fun TextD(s: String, n: Int = 5, t: String = s + n) { Line("textd $s $n $t") }
+@Composable fun Num(n: Int): Int { Line("num $n"); return n + 1 }
+@Composable fun Bare(n: Int): Int = remember { n * 2 }
+@Composable inline fun Inl(s: String) { Line("inl $s") }
+@Composable @NonRestartableComposable fun Free(s: String) { Line("free $s") }
+@Composable fun <T> Gen(t: T) { Line("gen $t") }
+@Composable fun Many(vararg s: String) { Line("many ${s.size}") }
+@Composable fun String.Ext(n: Int) { Line("ext $this $n") }
+class K(val k: Int) { @Composable fun Draw(n: Int) { Line("draw $k $n") }; @Composable fun Go(): Int = k; @Composable fun Zip() { Line("zip $k") }; val self2: @Composable () -> Unit = this::Zip; override fun toString() = "K" }
+@Composable fun One(f: @Composable (String) -> Unit) { Line("one"); f("a"); val t: @Composable (String) -> Unit = ::Text; if (f == t) Line("same") else Line("other") }
+@Composable fun Zero(f: @Composable () -> Unit) { f() }
+@Composable fun Ask(f: @Composable (Int) -> Int) { Line("ask ${f(3)}") }
+@Composable inline fun Inside(f: @Composable (String) -> Unit) { Line("<"); f("i"); Line(">") }
+@Composable fun Two(f: @Composable (String, Int) -> Unit) { f("two", 2) }
+@Composable fun OnK(k: K, f: @Composable (K, Int) -> Unit) { f(k, 9) }
+val top: @Composable (String) -> Unit = ::Text
+@Composable fun Main(model: Model) {
+    val n = model.count()
+    One(::Text); One(::TextD); One(::Free); One(::Gen); One(::Inl); One(top)
+    Zero(::Foo); Ask(::Num); Ask(::Bare); Two(::TextD); Two(String::Ext)
+    Inside(::Text); Inside(::Free); Inside(::TextD)
+    val k = remember { K(1) }
+    OnK(k, K::Draw); k.self2()
+    @Composable fun Local(s: String) { Line("local $s $n") }
+    One(::Local)
+    val pick: @Composable (String) -> Unit = if (n > 1) ::Text else ::Free
+    pick("picked")
+    Zero(k::Zip)
+    OneV(n, ::Text); OneV(n, ::TextD); OneV(n, ::Free); OneV(n, ::Gen); OneV(n, ::Local); OneV(n, top); OnV(k, n, K::Draw); OnV(K(n), n, K::Draw); TwoV(n, String::Ext); TwoV(n, ::TextD); AskV(n, ::Num); AskV(n, ::Bare); AskT(n, ::Num)
+    when (n) { 1 -> top("t$n"); else -> pick("q$n") }
+}
+@Composable fun String.Say(s: String) { Line("say $this $s") }
+@Composable fun Ask2(f: @Composable (Int) -> Unit) { f(4) }
+@Composable fun OneV(n: Int, f: @Composable (String) -> Unit) { f("v$n"); f("const") }
+@Composable fun OnV(k: K, n: Int, f: @Composable (K, Int) -> Unit) { f(k, n); f(K(n), 5) }
+@Composable fun TwoV(n: Int, f: @Composable (String, Int) -> Unit) { f("two", n); f("v$n", 2) }
+@Composable fun AskV(n: Int, f: @Composable (Int) -> Int) { Line("askv ${f(n)}") }
+@Composable fun <T> AskT(n: T, f: @Composable (T) -> T) { Line("askt ${f(n)}") }
+fun box() = recompose { Main(it) }
+// CASE: interfaces
+import tree.*
+import androidx.compose.runtime.*
+
+fun interface Sam { @Composable fun Go() }
+fun interface Pres<T> { @Composable fun Show(t: T, n: Int): String }
+fun interface Ctx { @Composable fun String.Say(n: Int) }
+fun interface Deep : Sam { fun plain() = 5 }
+val top = Sam { Line("top") }
+fun make(n: Int) = Sam { Line("made $n"); val k = remember { log.add("rem"); n * 2 }; Line("k $k") }
+@Composable fun Use(s: Sam) { Line("use"); s.Go() }
+@Composable fun <T> UseP(t: T, p: Pres<T>) { Line("usep " + p.Show(t, 3)) }
+@Composable fun UseC(c: Ctx) { with(c) { "x".Say(2) } }
+class Impl(val n: Int) : Sam { @Composable override fun Go() { Line("impl $n") } }
+@Composable fun Foo() { Line("foo") }
+val fn: @Composable () -> Unit = { Line("fn") }
+@Composable fun State(s: MutableState<Int>) { val x = Sam { Line("in ${s.value}") }; Line("state"); x.Go(); Press("inc") { s.value++ } }
+inline fun <reified T : Any> makeR(): Sam = Sam { Line(T::class.simpleName!!) }
+inline fun makeD(crossinline text: () -> String): Sam = Sam { Line(text()) }
+@Composable fun Main(model: Model) {
+    val n = model.count()
+    Use { Line("lam $n") }; Use(Sam { Line("ctor") }); Use(top); Use(Impl(n)); Use(make(n)); Use(::Foo); Use(Sam(fn)); Use(fn)
+    UseP("a") { t, k -> Line("p $t $k"); "r$n" }; UseP(n) { t, k -> remember(t) { "q$t$k" } }
+    UseC { Line("$this $it $n") }
+    val d = Deep { Line("deep") }; Use(d); Line("${d.plain()}")
+    val s: Sam = object : Sam { @Composable override fun Go() { Line("object $n") } }; Use(s)
+    State(remember { mutableStateOf(0) })
+    makeR<String>().Go(); makeD { "decorated $n" }.Go()
+}
+fun box() = recompose { Main(it) }
+// CASE: overridable
+import tree.*
+import androidx.compose.runtime.*
+
+interface Face { @Composable fun Draw(a: String = "da", b: Int = a.length) ; @Composable fun Calc(n: Int = 4): Int; @Composable fun Body(content: @Composable () -> Unit = { Inner() }); @Composable fun Inner() { Line("inner") } }
+abstract class Abs(val k: Int) { @Composable abstract fun Part(x: Int = k, y: String = remember { log.add("part"); "r$k" }) }
+open class Base(private val p: Int) { @Composable open fun Show(t: String = "base$p", f: () -> Int = { p + 1 }) { Line("$t ${f()} $p") }
+  @Composable open fun Num(x: Int = p): Int = x * 2
+  @Composable protected open fun Hidden(x: Int = 7) { Line("hidden $x") }
+  @Composable fun CallHidden(n: Int) { Hidden(); Hidden(n) } }
+class F1(val s: String) : Face { @Composable override fun Draw(a: String, b: Int) { Line("$s $a $b") }; @Composable override fun Calc(n: Int): Int = remember(n) { n * 10 }; @Composable override fun Body(content: @Composable () -> Unit) { Line("body"); content() } }
+class A1(k: Int) : Abs(k) { @Composable override fun Part(x: Int, y: String) { Line("part $x $y $k") } }
+class B1(p: Int) : Base(p) { @Composable override fun Show(t: String, f: () -> Int) { super.Show("sub $t", f); Line("b1") }; @Composable override fun Num(x: Int): Int = super.Num(x) + 1 }
+abstract class Gen<T>(val t: T) { @Composable abstract fun G(x: T = t, n: Int = 2): T }
+class G1 : Gen<String>("gt") { @Composable override fun G(x: String, n: Int): String { Line("g $x $n"); return x + n } }
+@Composable fun Use(f: Face, n: Int) { f.Draw(); f.Draw("x$n"); f.Draw(b = n); f.Draw("c", 3); Line("calc ${f.Calc()} ${f.Calc(n)}"); f.Body(); f.Body { Line("own $n") } }
+@Composable fun Main(model: Model) {
+    val n = model.count()
+    Use(F1("f"), n); Use(remember { F1("g") }, n)
+    val a: Abs = A1(n); a.Part(); a.Part(3); a.Part(y = "yy")
+    val b = Base(n); b.Show(); b.Show("t$n"); b.Show { 99 }; Line("${b.Num()} ${b.Num(n)}"); b.CallHidden(n)
+    val c: Base = B1(n); c.Show(); c.Show("t"); Line("${c.Num()}"); B1(3).Show()
+    val g: Gen<String> = G1(); Line(g.G()); Line(G1().G(n = n))
+}
+fun box() = recompose { Main(it) }
+// CASE: crossinline
+import tree.*
+import androidx.compose.runtime.*
+
+class Rows { val all = ArrayList<@Composable (Int) -> Unit>(); val n = ArrayList<Int>(); fun items(count: Int, f: @Composable (Int) -> Unit) { all.add(f); n.add(count) }; fun item(f: @Composable () -> Unit) { all.add { f() }; n.add(1) } }
+inline fun <T> Rows.each(list: List<T>, crossinline key: (T) -> Any = { 0 }, crossinline content: @Composable Rows.(T) -> Unit) { items(list.size) { key(list[it]); content(list[it]) } }
+inline fun <T> Rows.eachIndexed(list: List<T>, crossinline content: @Composable (Int, T) -> Unit) = items(list.size) { content(it, list[it]) }
+inline fun hold(crossinline f: @Composable () -> Unit): @Composable () -> Unit = { Line("held"); f(); f() }
+inline fun holdN(crossinline f: @Composable (Int) -> Int): @Composable () -> Unit = { Line("n ${f(1)} ${f(2)}") }
+inline fun deep(crossinline f: @Composable () -> Unit) = hold { Line("deep"); f() }
+inline fun two(crossinline a: @Composable () -> Unit, crossinline b: @Composable (String) -> Unit): @Composable () -> Unit = { a(); b("x"); a() }
+@Composable fun Lazy(build: Rows.() -> Unit) { val r = Rows(); r.build(); for (i in r.all.indices) for (k in 0 until r.n[i]) key(i, k) { r.all[i](k) } }
+class Cell(content: @Composable () -> Unit = { }) { @PublishedApi internal var content by mutableStateOf(content); inline fun show(crossinline c: @Composable () -> Unit) { this.content = { c() } }; @Composable fun Place() { content() } }
+@Composable fun Main(model: Model) {
+    val n = model.count(); val list = List(n) { "e$it" }
+    Lazy { each(list) { Line("row $it $n"); if (it == "e1") Line("one") }; each(list, { it.length }) { s -> val k = remember { s + "r" }; Line(k); Line("z") }
+        item { Line("single $n") }; eachIndexed(list) { i, s -> if (i == 0) return@eachIndexed; Line("$i $s") } }
+    hold { Line("a $n") }(); hold { val x = remember(n) { "q$n" }; Line(x) }(); holdN { if (it == 2) return@holdN 7; remember(n) { it + n } }(); deep { Line("d $n") }()
+    two({ Line("t1") }, { Line("$it $n") })()
+    val c = remember { Cell() }; if (n > 1) c.show { val s = remember { "string" }; Line("$s $n") } else c.show { val i = remember { 1 }; Line("$i") }; c.Place()
+}
+fun box() = recompose { Main(it) }
+// CASE: crossinlineLibrary
+// MODULE: library
+// FILE: library.kt
+import tree.*
+import androidx.compose.runtime.*
+
+class Rows { val all = ArrayList<@Composable (Int) -> Unit>(); val n = ArrayList<Int>(); fun items(count: Int, f: @Composable (Int) -> Unit) { all.add(f); n.add(count) }; fun item(f: @Composable () -> Unit) { all.add { f() }; n.add(1) } }
+inline fun <T> Rows.each(list: List<T>, crossinline key: (T) -> Any = { 0 }, crossinline content: @Composable Rows.(T) -> Unit) { items(list.size) { key(list[it]); content(list[it]) } }
+inline fun <T> Rows.eachIndexed(list: List<T>, crossinline content: @Composable (Int, T) -> Unit) = items(list.size) { content(it, list[it]) }
+inline fun hold(crossinline f: @Composable () -> Unit): @Composable () -> Unit = { Line("held"); f(); f() }
+inline fun holdN(crossinline f: @Composable (Int) -> Int): @Composable () -> Unit = { Line("n ${f(1)} ${f(2)}") }
+inline fun deep(crossinline f: @Composable () -> Unit) = hold { Line("deep"); f() }
+inline fun two(crossinline a: @Composable () -> Unit, crossinline b: @Composable (String) -> Unit): @Composable () -> Unit = { a(); b("x"); a() }
+class Cell(content: @Composable () -> Unit = { }) { @PublishedApi internal var content by mutableStateOf(content); inline fun show(crossinline c: @Composable () -> Unit) { this.content = { c() } }; @Composable fun Place() { content() } }
+// MODULE: main(library)
+// FILE: main.kt
+import tree.*
+import androidx.compose.runtime.*
+
+@Composable fun Lazy(build: Rows.() -> Unit) { val r = Rows(); r.build(); for (i in r.all.indices) for (k in 0 until r.n[i]) key(i, k) { r.all[i](k) } }
+@Composable fun Main(model: Model) {
+    val n = model.count(); val list = List(n) { "e$it" }
+    Lazy { each(list) { Line("row $it $n"); if (it == "e1") Line("one") }; each(list, { it.length }) { s -> val k = remember { s + "r" }; Line(k); Line("z") }
+        item { Line("single $n") }; eachIndexed(list) { i, s -> if (i == 0) return@eachIndexed; Line("$i $s") } }
+    hold { Line("a $n") }(); hold { val x = remember(n) { "q$n" }; Line(x) }(); holdN { if (it == 2) return@holdN 7; remember(n) { it + n } }(); deep { Line("d $n") }()
+    two({ Line("t1") }, { Line("$it $n") })()
+    val c = remember { Cell() }; if (n > 1) c.show { val s = remember { "string" }; Line("$s $n") } else c.show { val i = remember { 1 }; Line("$i") }; c.Place()
+}
+fun box() = recompose { Main(it) }
+// CASE: overridableLibrary
+// MODULE: library
+// FILE: library.kt
+import tree.*
+import androidx.compose.runtime.*
+
+interface Face { @Composable fun Draw(a: String = "da", b: Int = a.length) ; @Composable fun Calc(n: Int = 4): Int; @Composable fun Body(content: @Composable () -> Unit = { Inner() }); @Composable fun Inner() { Line("inner") } }
+abstract class Abs(val k: Int) { @Composable abstract fun Part(x: Int = k, y: String = remember { log.add("part"); "r$k" }) }
+open class Base(private val p: Int) { @Composable open fun Show(t: String = "base$p", f: () -> Int = { p + 1 }) { Line("$t ${f()} $p") }
+  @Composable open fun Num(x: Int = p): Int = x * 2
+  @Composable protected open fun Hidden(x: Int = 7) { Line("hidden $x") }
+  @Composable fun CallHidden(n: Int) { Hidden(); Hidden(n) } }
+class F1(val s: String) : Face { @Composable override fun Draw(a: String, b: Int) { Line("$s $a $b") }; @Composable override fun Calc(n: Int): Int = remember(n) { n * 10 }; @Composable override fun Body(content: @Composable () -> Unit) { Line("body"); content() } }
+class A1(k: Int) : Abs(k) { @Composable override fun Part(x: Int, y: String) { Line("part $x $y $k") } }
+class B1(p: Int) : Base(p) { @Composable override fun Show(t: String, f: () -> Int) { super.Show("sub $t", f); Line("b1") }; @Composable override fun Num(x: Int): Int = super.Num(x) + 1 }
+abstract class Gen<T>(val t: T) { @Composable abstract fun G(x: T = t, n: Int = 2): T }
+class G1 : Gen<String>("gt") { @Composable override fun G(x: String, n: Int): String { Line("g $x $n"); return x + n } }
+
+@JvmInline value class Px(val v: Int) { @Composable fun add(n: Int = 2): Px = Px(v + n) }
+interface More { @Composable fun Pad(p: Px = Px(3), q: Int = 1); @Composable fun String.Ext(a: Int = 5); @Composable fun Many(a: Int = 1, b: Int = 2, c: Int = 3, d: Int = 4, e: Int = 5, f: Int = 6, g: Int = 7, h: Int = 8, i: Int = 9, j: Int = 10, k: Int = a + j); @Composable fun With(a: String = "w") { Line("with $a") }; @Composable fun W2(p: Px = Px(8)) { Line("w2 $p") } }
+open class More1(val z: Int) : More { @Composable override fun Pad(p: Px, q: Int) { Line("pad $p $q $z") }; @Composable override fun String.Ext(a: Int) { Line("ext $this $a $z") }; @Composable override fun Many(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int, k: Int) { Line("many $a $b $c $d $e $f $g $h $i $j $k") }
+  @Composable open fun String.OpenExt(a: String = this + z, p: Px = Px(z)) { Line("openext $this $a $p") } }
+@Composable fun free(a: Int = 3, f: @Composable (Int) -> Unit = { Line("free $it") }) { f(a) }
+val Px.wide: Px @Composable get() = Px(v * 2)
+@Composable fun Px.half(): Px = Px(v / 2)
+open class Names { @Composable open fun calc(p: Px): Px = Px(p.v + 1); open val Px.twice: Px @Composable get() = Px(v * 4); @Composable fun fin(p: Px = Px(6)): Px = p }
+internal val hid: Int @Composable get() = 5
+@Composable fun seen(): Int = hid
+// MODULE: main(library)
+// FILE: main.kt
+import tree.*
+import androidx.compose.runtime.*
+
+@Composable fun Use(f: Face, n: Int) { f.Draw(); f.Draw("x$n"); f.Draw(b = n); f.Draw("c", 3); Line("calc ${f.Calc()} ${f.Calc(n)}"); f.Body(); f.Body { Line("own $n") } }
+@Composable fun more(m: More, n: Int) { m.Pad(); m.Pad(Px(n)); m.Pad(q = n); with(m) { "s".Ext(); "t$n".Ext(n) }; m.Many(); m.Many(c = n, k = 9); m.With(); m.With("$n"); m.W2(); m.W2(Px(n)) }
+class Sub(p: Int) : Base(p) { @Composable override fun Hidden(x: Int) { Line("sub hidden $x") }; @Composable fun Call(n: Int) { Hidden(); Hidden(n) } }
+class Sub2 : More { @Composable override fun Pad(p: Px, q: Int) { Line("pad2 $p $q") }; @Composable override fun String.Ext(a: Int) { Line("ext2 $this $a") }; @Composable override fun Many(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int, k: Int) { Line("many2 $a $k") }; @Composable override fun With(a: String) { Line("with2 $a") } }
+class Names2 : Names() { @Composable override fun calc(p: Px): Px = Px(super.calc(p).v * 10); override val Px.twice: Px @Composable get() = Px(v * 5) }
+@Composable fun names(k: Names, n: Int) { Line("${Px(n).add()} ${Px(n).add(n)} ${seen()} ${k.calc(Px(n))} ${k.fin()} ${k.fin(Px(n))} ${Px(n).wide} ${Px(n).half()} ${with(k) { Px(n).twice }}") }
+@Composable fun Main(model: Model) {
+    val n = model.count()
+    names(Names(), n); names(Names2(), n)
+    more(More1(n), n); more(Sub2(), n); with(More1(n)) { "o".OpenExt(); "o".OpenExt("z$n") }; Sub(n).Call(n); free(); free(n); free { Line("mine $it $n") }
+    names(Names(), n); names(Names2(), n)
+    Use(F1("f"), n); Use(remember { F1("g") }, n)
+    val a: Abs = A1(n); a.Part(); a.Part(3); a.Part(y = "yy")
+    val b = Base(n); b.Show(); b.Show("t$n"); b.Show { 99 }; Line("${b.Num()} ${b.Num(n)}"); b.CallHidden(n)
+    val c: Base = B1(n); c.Show(); c.Show("t"); Line("${c.Num()}"); B1(3).Show()
+    val g: Gen<String> = G1(); Line(g.G()); Line(G1().G(n = n))
+}
+fun box() = recompose { Main(it) }
