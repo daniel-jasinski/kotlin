@@ -143,7 +143,7 @@ class Options(internal val arguments: List<String> = emptyList()) {
                     isCompose(jar) -> { compose = true; composesFirst = serialization }
                     else -> decline("option $argument")
                 }
-                "-P" -> if (value.substringBefore('=') !in composing) decline("option $argument")
+                "-P" -> if (value.split(',').any { it.substringBefore('=') !in composing }) decline("option $argument")
                 "-Xno-call-assertions" -> results = false
                 "-Xno-receiver-assertions" -> receivers = false
                 "-Xwarning-level" -> if (!value.endsWith(":warning") && !value.endsWith(":disabled")) decline("option $argument")

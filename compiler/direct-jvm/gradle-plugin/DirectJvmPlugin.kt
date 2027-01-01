@@ -31,6 +31,9 @@ private const val STAGED = "direct"
 
 /** How the names of the compiler plugins start that the compiler knows. Of the second it does a part, and refuses what needs the rest. */
 private val KNOWN = listOf("kotlin-serialization", "kotlin-compose-compiler-plugin")
+
+/** Options that builds give as two arguments. */
+private val SPLIT = setOf("-P", "-opt-in")
 private const val SERVICES = "META-INF/services/"
 private const val PLUGIN = "org.jetbrains.kotlin.compiler.plugin."
 
@@ -151,9 +154,14 @@ internal class DirectAttempt(private val report: Provider<Report>, private val r
         options.add("-Xfriend-paths=" + arguments.friendPaths.joinToString(","))
         val classpath = arguments.classpath.orEmpty().split(File.pathSeparator).filter { it.isNotEmpty() }
         val module = arguments.moduleName ?: refuse("no module name")
-        val (flags, sources) = arguments.freeArgs.partition { it.startsWith("-") }
-        // Such an argument belongs to the option before it.
-        sources.find { !it.endsWith(".kt") && !it.endsWith(".java") }?.let { refuse("argument $it") }
+        val flags = ArrayList<String>()
+        val sources = ArrayList<String>()
+        for (argument in arguments.freeArgs) when {
+            argument.startsWith("-") -> flags += argument
+            flags.lastOrNull() in SPLIT -> flags += "${flags.removeLast()}=$argument"
+            argument.endsWith(".kt") || argument.endsWith(".java") -> sources += argument
+            else -> refuse("argument $argument")
+        }
         // The compiler gives no warnings. All that is left after this is for it to follow or to refuse.
         val default = K2JVMCompilerArguments()
         arguments.jvmTarget = default.jvmTarget
