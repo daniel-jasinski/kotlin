@@ -44,7 +44,7 @@ internal class ModuleEmitter(val module: Module, val version: Int, private val r
     fun written(name: String): ClassGen? = gens[name]
 
     /** The names of the classes that stay as they are. */
-    private val kept = HashSet<String>().apply { before?.files?.forEachIndexed { i, file -> if (i !in outdated) addAll(file.classes) } }
+    private val kept = HashSet<String>().apply { if (before != null) module.files.forEachIndexed { i, file -> if (i !in outdated) addAll(before.known.getValue(file.ast.file).classes) } }
 
     /** The declarations of a class that stays as it is, or null for any other. */
     fun kept(name: String): ClassFile? = if (name in kept) before!!.header(name) else null
@@ -96,12 +96,10 @@ internal class ModuleEmitter(val module: Module, val version: Int, private val r
         shown["META-INF/${fileName(module.name)}.kotlin_module"] = moduleFile(module.files.filter { it.isFacade })
         // All files of such a class have a part in it.
         for (same in module.files.filter { it.multifile != null }.groupBy { it.multifile }.values) for (file in same) file.expands += same - file
-        val places = HashMap<SourceFile, Int>()
-        module.files.forEachIndexed { i, file -> places[file] = i }
         val made = parts.associateBy { it.file }
-        val files = module.files.mapIndexed { i, file ->
-            val part = made[file] ?: return@mapIndexed before!!.files[i]
-            CompiledFile(file.ast, part.gens.keys + listOfNotNull(file.multifile?.takeIf(shared::containsKey)), file.expands.mapTo(HashSet(0), places::getValue))
+        val files = module.files.map { file ->
+            val part = made[file] ?: return@map before!!.known.getValue(file.ast.file)
+            CompiledFile(file.ast, file.fragment?.name, part.gens.keys + listOfNotNull(file.multifile?.takeIf(shared::containsKey)), file.expands.mapTo(HashSet(0)) { it.ast.file })
         }
         return Compiled(shown, key.takeIf { !hidden }, files)
     }

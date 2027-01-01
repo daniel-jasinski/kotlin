@@ -203,7 +203,10 @@ class Options(internal val arguments: List<String> = emptyList()) {
         if (enabled != (flag[0] == '+')) decline("language feature $flag")
     }
 
-    private companion object {
+    companion object {
+        /** Whether the [argument] only names files that are sources anyway. */
+        internal fun listsSources(argument: String) = argument.startsWith("-Xfragment-sources=") || argument.startsWith("-Xcommon-sources=")
+
         /** How the names of features begin that are nothing but errors. */
         val checks = listOf("Forbid", "Prohibit", "Report")
 

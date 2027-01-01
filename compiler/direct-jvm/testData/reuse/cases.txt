@@ -1,0 +1,181 @@
+// Changes that another file feels without a mention of what is different. "file ->" is the file before, "=>" after.
+== a class gets a supertype and a value of it comes from a function
+a.kt -> interface Base; class C; fun make() = C()
+a.kt => interface Base; class C : Base; fun make() = C()
+b.kt -> fun take(x: Any) = 1; fun take(x: String) = 2; val b = take(make())
+c.kt -> fun test(): Boolean = make() is Any
+== an overload that fits better through the supertype
+a.kt -> interface Base; class C; fun make() = C()
+a.kt => interface Base; class C : Base; fun make() = C()
+b.kt -> fun take(x: Any) = 1; fun take(x: Base) = 2
+c.kt -> val b: Int = take(make())
+== the type of a chain of inferred values
+a.kt -> fun first() = 1
+a.kt => fun first() = 1L
+b.kt -> val second = listOf(first())
+c.kt -> fun third() = second.map { it }
+d.kt -> fun test() { println(third()[0]) }
+== a private value behind a public one
+a.kt -> private val hidden = 1; val shown = hidden
+a.kt => private val hidden = "x"; val shown = hidden
+b.kt -> fun test() { println(shown) }
+== an initializer that tells the type of a later property
+a.kt -> class A(val s: String?) { val n: Int = 1; val t = s }
+a.kt => class A(val s: String?) { val n: Int = s!!.length; val t = s }
+b.kt -> fun test(a: A) { println(a.t) }
+== an initializer block that tells the type of a later property
+a.kt -> class A(val s: String?) { init { println(s) }; val t = s }
+a.kt => class A(val s: String?) { init { requireNotNull(s) }; val t = s }
+b.kt -> fun take(x: Any?) = 1; fun take(x: String) = 2
+c.kt -> fun test(a: A) = take(a.t)
+== one more class below a sealed one
+a.kt -> sealed interface S; class A : S; class B : S; fun make(): S = A()
+b.kt -> fun test() = when (val s = make()) { is A -> 1; is B -> 2 }
+c.kt -> class Other
+c.kt => class Other : S
+== one more class below a sealed one through an alias
+a.kt -> sealed interface S; typealias T = S; class A : S; class B : S; fun make(): S = A()
+b.kt -> fun test() = when (val s = make()) { is A -> 1; is B -> 2 }
+c.kt -> class Other
+c.kt => class Other : T
+== the order below a sealed class
+a.kt -> sealed interface S
+b.kt -> class A : S; class B : S
+b.kt => class B : S; class A : S
+== one more entry of an enum
+a.kt -> enum class E { A, B }; fun make() = E.A
+a.kt => enum class E { A, C, B }; fun make() = E.A
+b.kt -> fun test() = when (make()) { E.A -> 1; E.B -> 2 }
+== a member that classes elsewhere have to implement
+a.kt -> interface I
+a.kt => interface I { fun added() }
+b.kt -> class B : I
+== a member with code that classes elsewhere inherit
+a.kt -> interface I
+a.kt => interface I { fun added() = 1 }
+b.kt -> class B : I
+c.kt -> val o = object : I {}
+== a member below a class in between
+a.kt -> interface I
+a.kt => interface I { fun added() = 1 }
+b.kt -> open class B : I
+c.kt -> class C : B()
+== a member of an interface that a class delegates
+a.kt -> interface I
+a.kt => interface I { fun added(): Int }
+b.kt -> abstract class B : I
+c.kt -> class C(i: I) : I by i
+== a functional interface with another method
+a.kt -> fun interface F { fun run(x: Int): Int }; fun take(f: F) = f.run(1)
+a.kt => fun interface F { fun run(x: Long): Int }; fun take(f: F) = f.run(1)
+b.kt -> val b = take { 2 }
+== another order of the parts of a data class
+a.kt -> data class P(val x: Int, val y: String); val all = listOf(P(1, ""))
+a.kt => data class P(val y: String, val x: Int); val all = listOf(P("", 1))
+b.kt -> fun test() { val (a, b) = all.first(); println(a); println(b) }
+== a value class in place of another
+a.kt -> class V(val x: Int); fun make() = V(1); fun take(v: V) = v.x
+a.kt => @JvmInline value class V(val x: Int); fun make() = V(1); fun take(v: V) = v.x
+b.kt -> val b = take(make())
+== an extension behind a new member
+a.kt -> class A
+a.kt => class A { fun f() = 1 }
+b.kt -> fun A.f() = 2
+c.kt -> val c = A().f()
+== a closer declaration of the same name
+a.kt -> package p; fun f(x: Any) = 1
+b.kt -> package p; import p.q.*; val b = g()
+c.kt -> package p.q; fun g() = 1
+d.kt -> package p; val d = 1
+d.kt => package p; fun g() = "nearer"
+== a class named like one of Kotlin
+a.kt -> class Other
+a.kt => class Other; class StringBuilder { fun append(x: Int) = x }
+b.kt -> val b = StringBuilder().append(1)
+== a constant
+a.kt -> const val A = 1
+a.kt => const val A = 2
+b.kt -> const val B = A + 1
+c.kt -> annotation class N(val x: Int); @N(B) class C
+== a default that an override inherits
+a.kt -> open class A { open fun f(x: Int = 1) = x }
+a.kt => open class A { open fun f(x: Int) = x }
+b.kt -> class B : A() { override fun f(x: Int) = 2 }
+c.kt -> val c = B().f(1)
+== a code that an inline function of another file copies
+a.kt -> fun f(): Any = 1
+a.kt => fun f(): String = ""
+b.kt -> inline fun g(h: (Any) -> Unit) = h(f())
+c.kt -> fun test() { g { println(it) } }
+== a marker on the class around another
+a.kt -> @RequiresOptIn annotation class M; class Outer { class Inner }
+a.kt => @RequiresOptIn annotation class M; @M class Outer { class Inner }
+b.kt -> import Outer.Inner; @OptIn(M::class) fun make() = Inner()
+c.kt -> val c = make()
+== a class around another that is private now
+a.kt -> class Outer { class Inner }
+a.kt => private class Outer { class Inner }
+b.kt -> import Outer.Inner; fun make(): Inner? = null
+c.kt -> val c = make()
+== a getter that no cast sees through
+a.kt -> class A { val x: Any = "" }
+a.kt => class A { val x: Any get() = "" }
+b.kt -> fun test(a: A) = if (a.x is String) a.x.length else 0
+== a property that another file changes now
+a.kt -> class A { val x: Any = "" }
+a.kt => class A { var x: Any = "" }
+b.kt -> fun test(a: A) = if (a.x is String) a.x.length else 0
+== a contract
+a.kt -> import kotlin.contracts.*; @OptIn(ExperimentalContracts::class) fun check(x: Any?) { contract { returns() implies (x != null) }; if (x == null) throw Error() }
+a.kt => import kotlin.contracts.*; @OptIn(ExperimentalContracts::class) fun check(x: Any?) { if (x == null) throw Error() }
+b.kt -> fun test(s: String?): Int { check(s); return s.length }
+== another meaning of a type in the same text
+a.kt -> package a; class T { val v = 1 }
+b.kt -> package b; class T { val v = "" }
+c.kt -> package c; import a.T; fun make() = T()
+c.kt => package c; import b.T; fun make() = T()
+d.kt -> package d; import c.make; val d = make().v
+== a package that goes with its file
+a.kt -> package x.y; class A
+a.kt => 
+b.kt -> package z; import x.y.*; class B
+== a package that is there now
+a.kt => package x.y; fun z() = 1
+b.kt -> class X { val y = Y() }; class Y { fun z() = "" }; val x = X(); val b = x.y.z()
+== a name from another file that comes back
+a.kt => class Added { fun f() = 1 }
+b.kt -> fun test() = 1
+== an operator behind a loop
+a.kt -> class R { operator fun iterator() = listOf(1).iterator() }
+a.kt => class R { operator fun iterator() = listOf("").iterator() }
+b.kt -> fun test(r: R) { for (x in r) println(x) }
+== an operator behind a delegate
+a.kt -> class D { operator fun getValue(a: Any?, b: Any?) = 1 }; fun made() = D()
+a.kt => class D { operator fun getValue(a: Any?, b: Any?) = "" }; fun made() = D()
+b.kt -> val b by made()
+== an accessor for an inline function
+a.kt -> class A { private fun p() = 1; internal inline fun q() = r(); fun r() = 2 }
+a.kt => class A { private fun p() = 1; internal inline fun q() = r() + 1; fun r() = 2 }
+b.kt -> fun test() = A().q()
+== an infix call
+a.kt -> infix fun Int.with(x: Int): Any = x
+a.kt => infix fun Int.with(x: Int): String = ""
+b.kt -> fun test() { println(1 with 2) }
+== an alias that means another type
+a.kt -> typealias T = Int; fun make(): T? = null
+a.kt => typealias T = Long; fun make(): T? = null
+b.kt -> fun test() { println(make()) }
+== an import under another name
+a.kt -> package a; fun f() = 1
+a.kt => package a; fun f() = 1L
+b.kt -> package b; import a.f as g; fun h() = g()
+c.kt -> package c; import b.h; val c = h()
+== a receiver of a lambda
+a.kt -> class S { fun x() = 1 }; fun build(f: S.() -> Unit) = S().f()
+a.kt => class S { fun x() = 1 }; class U { fun x() = "" }; fun build(f: U.() -> Unit) = U().f()
+b.kt -> fun test() { build { println(x()) } }
+== a deprecated function
+a.kt -> fun f() = 1
+a.kt => @Deprecated("", level = DeprecationLevel.ERROR) fun f() = 1
+b.kt -> fun g(x: Int = f()) = x
+c.kt -> val c = g()

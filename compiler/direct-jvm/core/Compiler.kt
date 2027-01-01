@@ -50,7 +50,7 @@ class DirectCompiler @JvmOverloads constructor(private val threads: Int = THREAD
     private fun run(classpath: List<Path>, moduleName: String, sources: List<Path>, options: Options, before: Compiled?): Compiled {
         val (java, kotlin) = sources.partition { it.toString().endsWith(".java") }
         val texts = kotlin.map { Files.readString(it).replace("\r\n", "\n").removePrefix("\uFEFF") }
-        val known = before?.files.orEmpty().associateBy { it.ast.file }
+        val known = before?.known.orEmpty()
         val same = kotlin.indices.map { i -> known[kotlin[i].toString()]?.ast?.takeIf { it.text == texts[i] } }
         val fresh = kotlin.indices.filter { same[it] == null }
         fun crew(files: List<Int>) = Crew(if (files.sumOf { texts[it].length } < LARGE) 1 else threads, free)
@@ -69,7 +69,7 @@ class DirectCompiler @JvmOverloads constructor(private val threads: Int = THREAD
             library = library(classpath, options)
             module = module(library)
         }
-        val key = if (stamp == null || hides || module.files.size != trees.size) null else listOf(stamp, moduleName, sources, options.arguments, declared)
+        val key = if (stamp == null || hides || module.files.size != trees.size) null else listOf(stamp, moduleName, java, options.arguments.filterNot(Options::listsSources), declared)
         fun emit(some: Set<Int>?): Compiled {
             val crew = crew(some?.toList() ?: kotlin.indices.toList())
             val resolved = module.resolveBodies(crew, some?.map(module.files::get))
@@ -82,9 +82,10 @@ class DirectCompiler @JvmOverloads constructor(private val threads: Int = THREAD
             }
             return ModuleEmitter(module, options.target + CLASS_VERSIONS, resolved, before.takeIf { some != null }, some.orEmpty()).emit(crew, key)
         }
-        val outdated = if (key != null && key == before?.key) before.outdated(trees) else null
+        val isLike = key != null && key == before?.key && module.files.all { file -> known[file.ast.file].let { it == null || it.home == file.fragment?.name } }
+        val outdated = if (isLike) Changes(before, trees, declared.flatMapTo(HashSet()) { it.split(Changes.SPLIT) }).find() else null
         if (outdated != null) {
-            if (outdated.isEmpty()) return before!!
+            if (outdated.isEmpty() && trees.size == before!!.files.size) return before
             try {
                 return emit(outdated)
             } catch (_: Exception) {

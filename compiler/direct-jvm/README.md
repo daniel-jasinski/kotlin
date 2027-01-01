@@ -135,14 +135,28 @@ rules:
 * The emitter reads the typed tree and does not write to it.
 
 `compile` also takes what came out of an earlier version of the module. It
-then does not parse a file with the same text again. If all changes are in
-bodies that other files cannot see, or in imports that only such bodies can
-use, then it also keeps the classes of the other files. `Outline` decides
-that from the text: everything around the bodies has to be the same, and a
-body counts if the function or accessor is not inline and has its type
-from elsewhere. The module gets new symbols for all declarations, and the
-changed files get their bodies and classes as always. This relies on
-these rules:
+then does not parse a file with the same text again, and keeps the classes
+of all files for which the changes mean nothing. Files can also be new or
+gone. `Changes` finds the files to compile from the sources alone:
+
+* `Outline` lists the declarations of a file, without what no other file
+  sees: the body of a function or accessor that is not inline and has a
+  written type, and the value of a property with one that is not `const`.
+* A declaration is another one if its text is, blanks and comments aside,
+  or if it mentions the name of one that is. So the type that a function
+  gets from its body is followed through the names there.
+* A file is compiled if it mentions such a name, or if it has a class below
+  one that got other members. A change below a sealed class changes that.
+* A private declaration that is still there can only change its own file.
+* Some names work without being written: those of operators, `invoke`,
+  `toString` and a few more. If one of them changes, or a name that the
+  Java files of the module mention, or an annotation of the file, the whole
+  module is compiled. So it is if more than half of it would be.
+
+Any new way for code to depend on a declaration without a mention of its
+name needs a rule in `Changes`. The module gets new symbols for all
+declarations, and the files to compile get their bodies and classes as
+always. This relies on these rules:
 
 * `SourceFile.expands` has every file whose inline functions a file uses,
   or whose classes have an accessor for it. Those files get their bodies
@@ -338,8 +352,8 @@ minutes. All tasks that Gradle runs at once share it, with one thread for
 each module and a second one for a large module while the process has less
 to do than processors. So the modules of a build share one warm compiler and
 the symbols of their libraries. The process remembers the last modules, up
-to 30 million characters of source, and compiles only the changed files of
-one where that is enough. Class files that come out as they were are not
+to 30 million characters of source, and compiles only the files of one that
+a change affects. Class files that come out as they were are not
 written again. When the compiler refuses a module, its time comes on top of
 that of K2.
 
@@ -480,8 +494,9 @@ minute.
 ## Reuse check
 
 Run `bash reuse.sh` from this directory to change `core` and modules made
-of upstream tests step by step. A step adds a statement or an import, or is
-one of the changes of the mutation check. Each version is compiled with what
+of upstream tests step by step. A step adds a statement or an import, adds,
+removes, renames, moves or changes a declaration, removes a file, or is one
+of the changes of the mutation check. Each version is compiled with what
 the one before left and from nothing, which has to give the same bytes or
 the same reason to decline. The arguments are the number of changes for
 each module, 20 by default, and a seed. The output counts how many versions

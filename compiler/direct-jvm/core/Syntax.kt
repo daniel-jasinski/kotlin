@@ -246,6 +246,9 @@ class Ast(val file: String, val text: String, parsers: Parsers) : SyntaxSink {
         return true
     }
 
+    /** What the file says about its declarations. */
+    internal val outline by lazy(LazyThreadSafetyMode.PUBLICATION) { Outline(this) }
+
     private var companions: HashMap<Int, Int>? = null
 
     /** A node for a companion object that the source of the class at [n] does not have. */

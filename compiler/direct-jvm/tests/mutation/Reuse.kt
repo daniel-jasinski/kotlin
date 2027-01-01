@@ -7,12 +7,21 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 import kotlin.system.exitProcess
 import org.jetbrains.kotlin.direct.Ast
+import org.jetbrains.kotlin.direct.COLON
 import org.jetbrains.kotlin.direct.Compiled
 import org.jetbrains.kotlin.direct.Decline
 import org.jetbrains.kotlin.direct.DirectCompiler
+import org.jetbrains.kotlin.direct.EQ
+import org.jetbrains.kotlin.direct.FUNCTION
+import org.jetbrains.kotlin.direct.IDENTIFIER
 import org.jetbrains.kotlin.direct.IMPORT_LIST
+import org.jetbrains.kotlin.direct.KW_INTERFACE
 import org.jetbrains.kotlin.direct.Options
-import org.jetbrains.kotlin.direct.Outline
+import org.jetbrains.kotlin.direct.PACKAGE_DIRECTIVE
+import org.jetbrains.kotlin.direct.PRIMARY_CONSTRUCTOR
+import org.jetbrains.kotlin.direct.PROPERTY
+import org.jetbrains.kotlin.direct.TYPE_REFERENCE
+import org.jetbrains.kotlin.direct.VALUE_PARAMETER_LIST
 
 /** The sources of a module and how to compile it. */
 class Sources(val name: String, val classpath: List<Path>, val files: List<Path>, val options: List<String> = emptyList())
@@ -23,8 +32,8 @@ class Sources(val name: String, val classpath: List<Path>, val files: List<Path>
  * the same bytes or the same reason to decline.
  *
  * Arguments: the classpath, the changes for each module, a seed, the directory
- * of a module and a list of tests. Those with a package of their own make
- * modules of many files.
+ * of a module, a list of tests and one of cases. Tests with a package of their
+ * own make modules of many files.
  */
 fun main(args: Array<String>) {
     val classpath = args[0].split(File.pathSeparator).map { Path.of(it) }
@@ -37,7 +46,49 @@ fun main(args: Array<String>) {
         Sources("tests $i", classpath, own.distinctBy { Files.readString(it).lines().first { line -> line.startsWith("package ") } })
     }
     val count = args[1].toInt()
+    if (!cases(File(args[5]), classpath)) exitProcess(1)
     if (!reuse(listOf(Sources("core", classpath, core)) + some, count, args[2].toLong(), 4)) exitProcess(1)
+}
+
+/**
+ * Compiles the cases in [list], each before and after a change of some files.
+ * A file with a lot of code of its own makes the module large enough to keep most of it.
+ */
+private fun cases(list: File, classpath: List<Path>): Boolean {
+    val compiler = DirectCompiler()
+    val whole = ArrayList<String>()
+    var different = 0
+    var part = 0
+    for (case in list.readText().split(Regex("^== ", RegexOption.MULTILINE)).drop(1)) {
+        val folder = Files.createTempDirectory("reuse")
+        try {
+            val lines = case.lines().filter { it.isNotBlank() }
+            val files = List(2) { LinkedHashMap<String, String>() }
+            for (line in lines.drop(1)) {
+                val (name, arrow, text) = line.split(' ', limit = 3)
+                if (arrow == "->") files[0][name] = text
+                files[1][name] = text
+            }
+            files.forEach { it["rest.kt"] = List(60) { i -> "private fun unrelated$i(a$i: Int): Int { return a$i + $i }" }.joinToString("\n") }
+            fun sources(i: Int): List<Path> {
+                for ((name, text) in files[i]) folder.resolve(name).let { Files.deleteIfExists(it); if (text.isNotEmpty()) Files.writeString(it, text.split("; ").joinToString("\n")) }
+                return files[i].filterValues { it.isNotEmpty() }.keys.map { folder.resolve(it) }
+            }
+            val before = compiler.compile(classpath, "main", sources(0), Options(), null)
+            val after = sources(1)
+            val expected = attempt { compiler.compile(classpath, "main", after, Options(), null) }
+            val made = attempt { compiler.compile(classpath, "main", after, Options(), before) }
+            difference(expected, made)?.let { different++; println("DIFFERENT ${lines[0]}: $it") }
+            if (made is Compiled && made.files.any { it in before.files }) part++ else whole.add(lines[0] + if (made is String) ": $made" else "")
+        } catch (e: Decline) {
+            println("DECLINED before the change: ${case.lines()[0]}: ${e.reason}")
+            different++
+        } finally {
+            folder.toFile().deleteRecursively()
+        }
+    }
+    println("cases: $part compiled in part, $different wrong, as a whole:\n  " + whole.joinToString("\n  "))
+    return different == 0
 }
 
 private fun attempt(compile: () -> Compiled): Any = try { compile() } catch (e: Decline) { e.reason } catch (e: Exception) { "CRASH $e at ${e.stackTrace.firstOrNull()}" }
@@ -63,46 +114,122 @@ fun reuse(modules: List<Sources>, count: Int, seed: Long, threads: Int): Boolean
 private fun check(module: Sources, compiler: DirectCompiler, count: Int, random: Random, note: (String) -> Unit) {
     val folder = Files.createTempDirectory("reuse")
     try {
-        val files = module.files.mapIndexed { i, file -> folder.resolve("$i").resolve(file.fileName.toString()).also { Files.createDirectories(it.parent); Files.copy(file, it) } }
-        val kotlin = files.filter { it.toString().endsWith(".kt") }
-        val options = placed(module.options, module.files.map { it.toString() }.zip(files).toMap())
-        fun compile(before: Compiled?) = attempt { compiler.compile(module.classpath, "main", files, Options(options), before) }
+        val first = module.files.mapIndexed { i, file -> folder.resolve("$i").resolve(file.fileName.toString()).also { Files.createDirectories(it.parent); Files.copy(file, it) } }
+        val texts = first.associateWithTo(LinkedHashMap()) { Files.readString(it) }
+        var options = placed(module.options, module.files.map { it.toString() }.zip(first).toMap())
+        fun compile(before: Compiled?) = attempt { compiler.compile(module.classpath, "main", texts.keys.toList(), Options(options), before) }
         val base = compile(null)
         if (base !is Compiled) { note("declined modules"); return }
         var before: Compiled = base
-        /** Compiles the module with [changed] in [file] and compares. The result is null if it is declined. */
-        fun step(file: Path, rule: String, changed: String): Compiled? {
-            val text = Files.readString(file)
-            Files.writeString(file, changed)
+
+        /** Compiles the module with the files [changed], of which some can be new and one without a text goes, and compares. */
+        fun step(rule: String, changed: Map<Path, String?>, keep: (Compiled?) -> Boolean) {
+            fun put(all: Map<Path, String?>) = all.forEach { (path, text) -> if (text == null) { Files.delete(path); texts.remove(path) } else { Files.createDirectories(path.parent); Files.writeString(path, text); texts[path] = text } }
+            val order = texts.toMap()
+            val settings = options
+            val old = changed.mapValues { texts[it.key] }
+            for (path in changed.keys) if (path !in texts) options = options.map { option ->
+                // A new file belongs where the one it comes from does.
+                val homes = option.removePrefix(SOURCE_SETS).split(',')
+                val home = homes.find { home -> changed.keys.any { it in texts && home.endsWith(":$it") } }
+                if (!option.startsWith(SOURCE_SETS) || home == null || homes.any { it.endsWith(":$path") }) option else "$option,${home.substringBefore(':')}:$path"
+            }
+            put(changed)
             val expected = compile(null)
             val made = compile(before)
             val kept = if (made is Compiled) made.files.count { it in before.files } else 0
-            val source = module.files[files.indexOf(file)]
-            if (made is String && made.startsWith("CRASH")) println("${module.name} $source: $made")
+            val what = module.name + " " + changed.keys.map { path -> first.indexOf(path).let { if (it < 0) "new" else module.files[it].fileName } } + " $rule"
+            if (made is String && made.startsWith("CRASH")) println("$what: $made")
             note(if (made is String) (if (made.startsWith("CRASH")) "crashed" else "declined") else if (kept == 0) "compiled as a whole" else "compiled in part")
-            if (kept > 0) repeat(kotlin.size - kept) { note("files compiled for a part") }
+            if (made is Compiled) note("$rule " + if (kept == 0) "whole" else "part")
+            if (kept > 0) repeat(made.let { (it as Compiled).files.size } - kept) { note("files compiled for a part") }
             difference(expected, made)?.let {
                 note("DIFFERENT")
-                println("DIFFERENT ${module.name} $source, $rule: $it\n  " + text.lines().zip(changed.lines()).find { (a, b) -> a != b })
+                println("DIFFERENT $what: $it")
+                for ((path, text) in changed) if (text != null && old[path] != null) println("  " + old[path]!!.lines().zip(text.lines()).find { (a, b) -> a != b })
             }
-            return made as? Compiled
+            if (keep(made as? Compiled)) before = made as Compiled else {
+                put(old)
+                // A file that comes back has its place.
+                if (texts.keys.toList() != order.keys.toList()) { texts.clear(); texts.putAll(order) }
+                options = settings
+            }
         }
         repeat(count) {
+            val kotlin = texts.keys.filter { it.toString().endsWith(".kt") }
             val file = kotlin[random.nextInt(kotlin.size)]
-            val text = Files.readString(file)
-            if (random.nextInt(4) == 0) {
-                // The code comes back to a module that has compiled without it, and with it all that it needs from other files.
-                before = step(file, "empty bodies", emptied(before.files[kotlin.indexOf(file)].ast)) ?: before
-                before = step(file, "bodies back", text) ?: error("the module is declined now")
-                return@repeat
+            val text = texts.getValue(file)
+            when (random.nextInt(12)) {
+                0, 1 -> {
+                    // The code comes back to a module that has compiled without it, and with it all that it needs from other files.
+                    step("empty bodies", mapOf(file to emptied(before.files.first { it.ast.file == file.toString() }.ast))) { it != null }
+                    step("bodies back", mapOf(file to text)) { it != null }
+                }
+                2 -> mutate(text, random)?.let { (rule, changed) -> step(rule, mapOf(file to changed)) { it != null && random.nextBoolean() } }
+                3, 4 -> add(text, random)?.let { (rule, changed) -> step(rule, mapOf(file to changed)) { it != null && random.nextBoolean() } }
+                else -> {
+                    val trees = before.files.associate { Path.of(it.ast.file) to it.ast }
+                    declare(trees, file, random, it)?.let { (rule, changed) ->
+                        var accepted = false
+                        step(rule, changed) { made -> (made != null).also { accepted = it } }
+                        // Going back is a change too.
+                        val back = changed.keys.associateWith { if (it in trees) trees.getValue(it).text else null }
+                        if (accepted && random.nextBoolean()) step("$rule back", back) { it != null }
+                    }
+                }
             }
-            val (rule, changed) = (if (random.nextInt(3) == 0) mutate(text, random) else add(text, random)) ?: return@repeat
-            val made = step(file, rule, changed)
-            // The next change comes on top of this one, or takes its place.
-            if (made != null && random.nextBoolean()) before = made else Files.writeString(file, text)
         }
     } finally {
         folder.toFile().deleteRecursively()
+    }
+}
+
+/** Changes what a file says about its declarations. */
+private fun declare(trees: Map<Path, Ast>, file: Path, random: Random, round: Int): Pair<String, Map<Path, String?>>? {
+    val ast = trees.getValue(file)
+    val text = ast.text
+    val declarations = ast.outline.parts.filter { !it.isLocal && it.nodes[0] > 0 }
+    val part = declarations.randomOrNull(random) ?: return null
+    val node = part.nodes[0]
+    fun cut(from: Int, to: Int, by: String) = mapOf<Path, String?>(file to text.replaceRange(from, to, by))
+    fun result(): Int { var found = -1; ast.each(node) { if (ast.kind(it) == TYPE_REFERENCE && found < 0 && it > ast.child(node, if (ast.kind(node) == FUNCTION) VALUE_PARAMETER_LIST else IDENTIFIER)) found = it }; return found }
+    return when (random.nextInt(12)) {
+        0, 1, 2 -> {
+            // Another declaration of some name that the module uses somewhere.
+            val name = if (random.nextBoolean()) "added$round" else trees.values.random(random).outline.words.filter { it.all(Char::isLetterOrDigit) && it !in words }.sorted().randomOrNull(random) ?: return null
+            val added = listOf(
+                "fun $name(x: Int) = x", "private fun $name() {}", "fun $name(): String = \"\"", "val $name = 1", "private val $name: Int = 2", "class $name", "open fun $name() {}", "abstract fun $name()",
+                "private class $name(val x: Int)", "object $name", "internal fun <T> T.$name(): T = this", "interface $name { fun $name() }", "companion object { fun $name() {} }", "inline fun $name(f: () -> Unit) = f()", "typealias $name = String",
+            ).random(random)
+            "add " + added.replace(name, "_") to cut(ast.end(node), ast.end(node), "\n$added\n")
+        }
+        3 -> "remove" to cut(ast.start(node), ast.end(node), "")
+        4, 5 -> {
+            if (!part.name.all(Char::isLetterOrDigit) || part.name.isEmpty()) return null
+            val whole = Regex("\\b${part.name}\\b")
+            "rename" to trees.filterValues { part.name in it.text }.mapValues { (_, tree) -> tree.text.replace(whole, part.name + "New") }
+        }
+        6 -> result().let { if (it < 0 || ast.child(node, EQ) < 0 && ast.kind(node) != PROPERTY) null else "drop type" to cut(ast.start(ast.child(node, COLON).let { c -> if (c < 0) it else c }), ast.end(it), "") }
+        7 -> {
+            val params = ast.child(node, VALUE_PARAMETER_LIST).let { if (it < 0) ast.child(ast.child(node, PRIMARY_CONSTRUCTOR), VALUE_PARAMETER_LIST) else it }
+            if (params < 0) null else "add parameter" to cut(ast.end(params) - 1, ast.end(params) - 1, (if (ast.first(params) < 0 || text.substring(0, ast.end(params) - 1).trimEnd().endsWith(",")) "" else ", ") + "added: Int = 0")
+        }
+        8 -> {
+            // A class below another one of the module.
+            val above = trees.values.flatMap { tree -> tree.outline.parts.filter { it.isOpen && it.owner == null && tree.outline.frame() == ast.outline.frame() }.map { it to tree } }.randomOrNull(random) ?: return null
+            val isInterface = above.second.has(above.first.nodes[0], KW_INTERFACE)
+            "add subclass" to cut(text.length, text.length, "\nclass Below$round : ${above.first.name}${if (isInterface) "" else "()"}\n")
+        }
+        9 -> {
+            // A file of its own for a declaration.
+            val top = declarations.filter { it.owner == null && !it.isPrivate }.randomOrNull(random) ?: return null
+            val n = top.nodes[0]
+            val head = text.substring(0, ast.child(0, IMPORT_LIST).let { if (it < 0) ast.end(ast.child(0, PACKAGE_DIRECTIVE).coerceAtLeast(0)) else ast.end(it) })
+            if ("@file" in head) return null
+            "move to a new file" to cut(ast.start(n), ast.end(n), "") + (file.resolveSibling("New$round.kt") to head + "\n\n" + text.substring(ast.start(n), ast.end(n)) + "\n")
+        }
+        10 -> if (trees.size > 2) "remove file" to mapOf(file to null) else null
+        else -> "comment" to cut(ast.start(node), ast.start(node), "/** Says more about it. */\n")
     }
 }
 
@@ -118,7 +245,7 @@ private val statements = listOf("println(1)", "val added = 2", "fun added() = 3"
 /** The file without what its functions and accessors do. */
 private fun emptied(ast: Ast): String {
     val result = StringBuilder(ast.text)
-    for (n in Outline.hidden(ast).asReversed()) if (ast.kind(n) != IMPORT_LIST) result.replace(ast.start(n), ast.end(n), if (ast.text[ast.start(n)] == '{') "{ throw Error() }" else "throw Error()")
+    for (n in ast.outline.bodies.sortedDescending()) result.replace(ast.start(n), ast.end(n), if (ast.text[ast.start(n)] == '{') "{ throw Error() }" else "throw Error()")
     return result.toString()
 }
 
