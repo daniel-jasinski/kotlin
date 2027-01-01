@@ -194,3 +194,7 @@ fun f() = when (a) { is B<*>, null -> c; in d -> e; D.E -> f }
 val a = b?.c(d)?.e; val f get() = g; val h: I @J get() = k
 
 operator fun A.get(b: C) = d; infix fun A.b(c: D) = e; tailrec external fun f()
+
+@file:[A B(c)] @[D E.F<G>(h)] class I(@field:[J K] val l: @[M N] O) { @get:[P] @Q @[R] val s = @[T U] v }
+
+fun f(@[A] b: @[C] (D) -> E) { @[F G(h)] val i = @[J] { k }; @[L] m() }

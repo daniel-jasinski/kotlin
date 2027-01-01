@@ -152,6 +152,9 @@ class Ast(val file: String, val text: String, parsers: Parsers) : SyntaxSink {
     /** Names of language annotations that an import of the file gives to other classes. */
     val foreign = HashSet<String>(0)
 
+    /** Whether annotations share brackets somewhere. */
+    private var listed = false
+
     /** The annotation entries of the whole file. */
     val annotations = ArrayList<Int>(0)
 
@@ -163,6 +166,45 @@ class Ast(val file: String, val text: String, parsers: Parsers) : SyntaxSink {
             decline("syntax: ${e.message}")
         }
         unknown?.let { decline("syntax node $it") }
+        unfold()
+    }
+
+    /** Makes of every `@field:[A B]` what `@field:A @field:B` is. */
+    internal fun unfold() {
+        if (!listed) return
+        val kinds = kinds
+        val starts = starts
+        val ends = ends
+        val nexts = nexts
+        // An annotation has more nodes than the target that it gets.
+        begin(size * 2)
+        annotations.clear()
+        size = 0
+        fun copy(n: Int, parent: Int, target: Int) {
+            open = parent
+            val i = add(kinds[n], starts[n], ends[n])
+            if (target >= 0) copy(target, i, -1)
+            var c = n + 1
+            while (c < nexts[n]) {
+                if (kinds[c].toInt() != ANNOTATION) copy(c, i, -1) else {
+                    var site = -1
+                    var part = c + 1
+                    while (part < nexts[c]) {
+                        when (kinds[part].toInt()) {
+                            ANNOTATION_TARGET -> site = part
+                            ANNOTATION_ENTRY -> copy(part, i, site)
+                        }
+                        part = nexts[part]
+                    }
+                    if (site >= 0 && kinds[site + 1].toInt() == KW_ALL) decline("list of annotations for all targets")
+                }
+                c = nexts[c]
+            }
+            this.nexts[i] = size
+        }
+        copy(0, -1, -1)
+        open = -1
+        listed = false
     }
 
     override fun begin(capacity: Int) {
@@ -188,7 +230,7 @@ class Ast(val file: String, val text: String, parsers: Parsers) : SyntaxSink {
             while (parent >= 0 && free[parent] == parent + 1) parent = parents[parent]
             val place = if (parent < 0) 0 else free[parent] - length
             if (parent >= 0) free[parent] = place
-            if (kind == ANNOTATION_ENTRY) annotations.add(place)
+            if (kind == ANNOTATION_ENTRY) annotations.add(place) else if (kind == ANNOTATION) listed = true
             kinds[place] = kind.toShort()
             starts[place] = nodes[at + 1]
             ends[place] = nodes[at + 2]
@@ -230,7 +272,7 @@ class Ast(val file: String, val text: String, parsers: Parsers) : SyntaxSink {
 
     private fun add(kind: Short, start: Int, end: Int): Int {
         val i = size++
-        if (kind.toInt() == ANNOTATION_ENTRY) annotations.add(i)
+        if (kind.toInt() == ANNOTATION_ENTRY) annotations.add(i) else if (kind.toInt() == ANNOTATION) listed = true
         kinds[i] = kind
         starts[i] = start
         ends[i] = end

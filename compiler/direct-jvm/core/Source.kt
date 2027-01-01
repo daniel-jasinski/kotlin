@@ -157,11 +157,8 @@ internal fun arrayType(module: Module, ast: Ast, n: Int, scope: Scope, type: (In
     return ClassType(c, listOf(Arg(Variance.INV, element)), false)
 }
 
-/** The annotations of a file, also those that share one `@file:[...]`. */
-internal fun fileAnnotations(ast: Ast): List<Int> {
-    val list = ast.child(0, FILE_ANNOTATION_LIST)
-    return ast.children(list, ANNOTATION_ENTRY) + ast.children(list, ANNOTATION).flatMap { ast.children(it, ANNOTATION_ENTRY) }
-}
+/** The annotations of a file. */
+internal fun fileAnnotations(ast: Ast): List<Int> = ast.children(ast.child(0, FILE_ANNOTATION_LIST), ANNOTATION_ENTRY)
 
 internal fun annotationName(ast: Ast, n: Int): String {
     val type = ast.child(ast.child(ast.child(n, CONSTRUCTOR_CALLEE), TYPE_REFERENCE), USER_TYPE)
@@ -776,7 +773,6 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
                 KW_EXTERNAL -> if (ast.kind(n) != FUNCTION) decline("external")
                 CONTEXT_PARAMETER_LIST -> if (ast.kind(n) != FUNCTION && ast.kind(n) != PROPERTY) decline("context parameters")
                 CONTEXT_RECEIVER_LIST -> decline("context receivers")
-                ANNOTATION -> decline("annotation list")
                 KW_COMPANION -> if (ast.kind(n) != OBJECT_DECLARATION) decline("companion member")
             }
         }

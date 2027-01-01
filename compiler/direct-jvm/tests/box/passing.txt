@@ -1,6 +1,7 @@
 # Upstream box tests that pass with the direct compiler. box.sh fails when a listed test
 # stops passing or an unlisted test passes; "--update" adds tests and never removes one.
 compiler/direct-jvm/testData/box/aliasConstructors.kt
+compiler/direct-jvm/testData/box/annotationLists.kt
 compiler/direct-jvm/testData/box/annotationsFromJava.kt
 compiler/direct-jvm/testData/box/annotationsOfMissingAccessors.kt
 compiler/direct-jvm/testData/box/argumentsFromJavaSubclass.kt
@@ -8543,6 +8544,7 @@ compiler/testData/codegen/boxJvm/reflection/annotations/repeatable/inheritedJava
 compiler/testData/codegen/boxJvm/reflection/annotations/repeatable/inheritedRepeatableAnnotation.kt
 compiler/testData/codegen/boxJvm/reflection/annotations/repeatable/javaAnnotation.kt
 compiler/testData/codegen/boxJvm/reflection/annotations/repeatable/jvmRepeatableKotlinAnnotation.kt
+compiler/testData/codegen/boxJvm/reflection/annotations/repeatable/kotlinAnnotation.kt
 compiler/testData/codegen/boxJvm/reflection/annotations/repeatable/kt49335.kt
 compiler/testData/codegen/boxJvm/reflection/annotations/repeatable/kt53279_explicitContainer.kt
 compiler/testData/codegen/boxJvm/reflection/annotations/repeatable/kt53279_implicitContainer.kt

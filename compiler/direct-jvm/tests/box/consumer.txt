@@ -1,4 +1,5 @@
 # Tests of several modules or files that pass when K2 compiles the code that uses the output of the direct compiler.
+compiler/direct-jvm/testData/box/annotationLists.kt
 compiler/direct-jvm/testData/box/annotationsFromJava.kt
 compiler/direct-jvm/testData/box/assignedInConditions.kt
 compiler/direct-jvm/testData/box/buildersInBuilders.kt

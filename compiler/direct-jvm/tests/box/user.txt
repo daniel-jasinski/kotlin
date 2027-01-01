@@ -3,6 +3,7 @@ compiler/direct-jvm/testData/box/annotatedBounds.kt
 compiler/direct-jvm/testData/box/annotatedByChecker.kt
 compiler/direct-jvm/testData/box/annotatedByJetBrains.kt
 compiler/direct-jvm/testData/box/annotatedTypeParameters.kt
+compiler/direct-jvm/testData/box/annotationLists.kt
 compiler/direct-jvm/testData/box/annotationsFromJava.kt
 compiler/direct-jvm/testData/box/argumentsFromJavaSubclass.kt
 compiler/direct-jvm/testData/box/assignedInConditions.kt

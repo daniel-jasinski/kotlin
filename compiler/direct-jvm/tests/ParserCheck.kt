@@ -22,8 +22,8 @@ private class Check(private val output: File) {
         val problem = try {
             when {
                 !own.parse(text, actual) -> { (if (expected == null) refused else left).incrementAndGet(); return }
-                expected == null -> "K2 refuses it: $reason"
-                else -> difference(expected, actual, text) ?: run { same.incrementAndGet(); return }
+                expected == null -> try { actual.unfold(); "K2 refuses it: $reason" } catch (_: Decline) { refused.incrementAndGet(); return }
+                else -> difference(expected, actual.also { it.unfold() }, text) ?: run { same.incrementAndGet(); return }
             }
         } catch (e: RuntimeException) {
             e.stackTraceToString()
@@ -48,7 +48,7 @@ private val PIECES = Regex("[A-Za-z_][A-Za-z_0-9]*|[0-9]+|\"\"\"|//[^\n]*|/\\*|\
 private val NAMES = ("catch finally by get set where out in field file import init constructor companion open data inner context enum suspend dynamic " +
         "contract value vararg receiver delegate all fun val var class interface object typealias this super if else when is as try for while do return " +
         "throw null true").split(' ')
-private val SIGNS = ("\n|\n\n| |@A |@A(1) |private |suspend |in |out |!|!!|?|?.|?:|.|;|,|:|(|)|[|]|{|}|<|>|= |==|->|l@ |@l|::|context(a: A) |context(a) |<T>|()|{}|" +
+private val SIGNS = ("\n|\n\n| |@A |@A(1) |@[A B] |@field:[A] |private |suspend |in |out |!|!!|?|?.|?:|.|;|,|:|(|)|[|]|{|}|<|>|= |==|->|l@ |@l|::|context(a: A) |context(a) |<T>|()|{}|" +
         "/** d */|/* c */|// x\n|\"|\"\"|\"\"\"|\$|\${|1|1.|1.5|'c'|a |`a b`|*|&|&&|as? |..|..<|+|++|-|#|;;").split('|') + "||"
 
 private fun <T> Random.of(list: List<T>) = list[nextInt(list.size)]

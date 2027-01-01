@@ -70,7 +70,6 @@ class SourceClass(
                 KW_EXPECT, KW_ACTUAL -> if (module.fragment == null || home != null || has(KW_EXPECT) && has(KW_ACTUAL)) decline("expect or actual")
                 KW_EXTERNAL -> decline("external")
                 ANNOTATION_ENTRY -> Unit
-                ANNOTATION -> decline("annotation list")
                 CONTEXT_PARAMETER_LIST, CONTEXT_RECEIVER_LIST -> decline("context parameters")
             }
         }

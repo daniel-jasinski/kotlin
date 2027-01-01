@@ -363,6 +363,16 @@ internal class Parser : Lexer() {
             node(ANNOTATION_TARGET, target, used - 1)
             advance()
         }
+        if (cur != LBRACKET) return entry(token, first, place)
+        advance()
+        do entry(pos, used, ANYWHERE) while (cur.has(NAME))
+        expect(RBRACKET)
+        node(ANNOTATION, token, first)
+        return true
+    }
+
+    /** Reads an annotation from its class on. */
+    private fun entry(token: Int, first: Int, place: Int): Boolean {
         val type = pos
         val start = used
         userType()
