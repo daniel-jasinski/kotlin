@@ -729,8 +729,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (lazy != null && lazy.symbol.id == "kotlin/Lazy") infer.sub(lazy.args[0].type, declared)
             else if (p.isVar || variables(infer.zonk(holder.type)).any { infer.solve(it) == null }) {
                 val open = variables(infer.zonk(holder.type)).any { infer.solve(it) == null }
-                val (get, owner) = lazy?.let { t -> members(t, "getValue") { c, m -> c.allFunctions(m) } }?.singleOrNull { it.first.receiver == null && it.first.typeParams.isEmpty() } ?: if (open) lazy?.let { extensionGetter(holder, it, on) } ?: decline("delegate inference") else (null to null)
+                val (get, owner) = lazy?.let { t -> members(t, "getValue") { c, m -> c.allFunctions(m) } }?.singleOrNull { it.first.receiver == null && it.first.typeParams.isEmpty() } ?: if (open) lazy?.let { extensionAccessor("getValue", 2, holder, it, on) } ?: decline("delegate inference") else (null to null)
                 if (get != null) infer.sub((if (get.receiver == null) substOf(owner!!) else Subst.of(get.typeParams, owner!!.args.map { it.type }))(get.result), declared)
+                // A setter asks the same when it is an extension.
+                if (p.isVar && lazy != null && lazy.args.all { it.variance == Variance.INV } && (get == null || get.receiver != null) && members(lazy, "setValue") { c, m -> c.allFunctions(m) }.isEmpty())
+                    extensionAccessor("setValue", 3, holder, lazy, on)?.let { (set, o) -> infer.sub(declared, Subst.of(set.typeParams, o.args.map { it.type })(set.params.last().type)) }
                 if (get != null && get.receiver == null && p.isVar) members(lazy!!, "setValue") { c, m -> c.allFunctions(m) }.singleOrNull { it.first.receiver == null }?.let { (set, o) -> infer.sub(declared, substOf(o)(set.params.last().type)) }
             }
         }
@@ -742,10 +745,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return holder to { h -> delegateRead(h, self, ref, declared) }
     }
 
-    /** The extension `getValue` that suits a delegate whose type arguments are open, and a type with the values of its type parameters. */
-    private fun extensionGetter(holder: Expr, asked: ClassType, on: Type): Pair<FunctionSymbol, ClassType>? {
-        for (level in extensionLevels("getValue", holder)) {
-            val fits = level.map { it.fn }.filter { f -> f.isOperator && f.contexts == 0 && f.params.size == 2 && f.receiver?.classType?.let { asked.symbol.ancestry.containsKey(it.symbol) } == true }
+    /** The extension [name] that suits a delegate whose type arguments are open, and a type with the values of its type parameters. */
+    private fun extensionAccessor(name: String, inputs: Int, holder: Expr, asked: ClassType, on: Type): Pair<FunctionSymbol, ClassType>? {
+        for (level in extensionLevels(name, holder)) {
+            val fits = level.map { it.fn }.filter { f -> f.isOperator && f.contexts == 0 && f.params.size == inputs && f.receiver?.classType?.let { asked.symbol.ancestry.containsKey(it.symbol) } == true }
             if (fits.isEmpty()) continue
             val f = fits.singleOrNull() ?: decline("delegate inference")
             val vars = f.typeParams.map { InferVar(it, f) }

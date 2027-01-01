@@ -24,6 +24,7 @@ compiler/direct-jvm/testData/box/dataObjects.kt
 compiler/direct-jvm/testData/box/declaredTypesOfComponents.kt
 compiler/direct-jvm/testData/box/delegatedExtensions.kt
 compiler/direct-jvm/testData/box/delegatedJavaMembers.kt
+compiler/direct-jvm/testData/box/delegatesTypedBySetters.kt
 compiler/direct-jvm/testData/box/deprecationLevels.kt
 compiler/direct-jvm/testData/box/destructuringByName.kt
 compiler/direct-jvm/testData/box/destructuringForms.kt
