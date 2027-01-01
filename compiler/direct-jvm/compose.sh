@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compile programs with the Compose plugin with both compilers and compare what they do and how the classes are marked.
+# Compile programs with the Compose plugin with both compilers and compare what they do, what they recompose and how the classes are marked.
 # Arguments are programs, by default all in testData/compose. COMPOSE names the version of the library, TARGET that of the JVM.
 set -euo pipefail
 programs=()
@@ -18,22 +18,33 @@ library=${COMPOSE_CP:-$(cached androidx.compose.runtime/runtime-desktop/$version
 coroutines=$(tr : '\n' <<< "$KOTLIN_CP" | awk '/\/kotlinx-coroutines-core-jvm-/{print;exit}')
 [[ ${#programs[@]} -gt 0 ]] || programs=("$root"/testData/compose/*.kt)
 "${compiler[@]}" -Werror -classpath "$KOTLIN_CP:core.jar" "$root/tests/Plugins.kt" -d programs.jar & tool=$!
-"${compiler[@]}" -Werror -Xplugin="$plugin" -classpath "$stdlib:$library" "$root/testData/compose/support/Support.kt" -d support.jar
-wait $tool
-java "${access[@]}" -Xmx4g -Dkotlin.environment.keepalive=true -Dkind=compose -Dplugins="$plugin" -Dtarget="${TARGET:-25}" -Dlibraries="$out/support.jar:$stdlib:$coroutines:$library" \
-    -cp "programs.jar:core.jar:frontend.jar:$KOTLIN_CP" PluginsKt programs "$root/tests/compose/refused.txt" "${programs[@]}"
+"${compiler[@]}" -Werror -Xfriend-paths=core.jar -classpath "$KOTLIN_CP:core.jar:frontend.jar" "$root"/tests/mutation/{Reuse,Libraries,Halves,Mutation}.kt -d reuse.jar & edits=$!
+"${compiler[@]}" -Werror -Xplugin="$plugin" -classpath "$stdlib:$coroutines:$library" "$root"/testData/compose/support/*.kt -d support.jar
+wait $tool; wait $edits
+
+plugins() {
+    java "${access[@]}" -Xmx3g -Dkotlin.environment.keepalive=true -Dkind="$1" -Dplugins="$2" -Dtarget="${TARGET:-25}" -Dlibraries="$3" \
+        -cp "programs.jar:core.jar:frontend.jar:$KOTLIN_CP" PluginsKt "$4" "$root/tests/compose/refused.txt" "${@:5}"
+}
+
+# What an earlier version left does not change the marks.
+reuse() {
+    cd "$root/../.."
+    java "${access[@]}" -Xss16m -Xmx4g -Doptions="-Xplugin=$plugin" -cp "$out/reuse.jar:$out/core.jar:$out/frontend.jar:$KOTLIN_CP" ReuseKt \
+        "$KOTLIN_CP:$out/frontend.jar:$library" 10 1 "$root/core" "$root/tests/box/passing.txt" "$root/testData/compose/reuse.txt" "$root/testData/reuse/layers"
+    echo "PASS reuse with marks"
+}
 
 # The plugins see the code of each other, in the order in which they come.
 serializing=$(cached org.jetbrains.kotlin/kotlin-serialization-compiler-plugin-embeddable/2.5.0)
 serialization=$(cached org.jetbrains.kotlinx/kotlinx-serialization-core-jvm/1.11.0):$(cached org.jetbrains.kotlinx/kotlinx-serialization-json-jvm/1.11.0)
-for both in "$plugin:$serializing" "$serializing:$plugin"; do
-    java "${access[@]}" -Xmx4g -Dkotlin.environment.keepalive=true -Dkind="both plugins" -Dplugins="$both" -Dtarget="${TARGET:-25}" -Dlibraries="$stdlib:$coroutines:$library:$serialization" \
-        -cp "programs.jar:core.jar:frontend.jar:$KOTLIN_CP" PluginsKt both "$root/tests/compose/refused.txt" "$root"/testData/compose/serialization/*.kt
-done
-
-# What an earlier version left does not change the marks.
-"${compiler[@]}" -Werror -Xfriend-paths=core.jar -classpath "$KOTLIN_CP:core.jar:frontend.jar" "$root"/tests/mutation/{Reuse,Libraries,Halves,Mutation}.kt -d reuse.jar
-cd "$root/../.."
-java "${access[@]}" -Xss16m -Xmx4g -Doptions="-Xplugin=$plugin" -cp "$out/reuse.jar:$out/core.jar:$out/frontend.jar:$KOTLIN_CP" ReuseKt \
-    "$KOTLIN_CP:$out/frontend.jar:$library" 10 1 "$root/core" "$root/tests/box/passing.txt" "$root/testData/compose/reuse.txt" "$root/testData/reuse/layers"
-echo "PASS reuse with marks"
+both="$stdlib:$coroutines:$library:$serialization"
+parts=()
+plugins compose "$plugin" "$out/support.jar:$stdlib:$coroutines:$library" programs "${programs[@]}" > programs.log 2>&1 & parts+=($!)
+plugins "both plugins" "$plugin:$serializing" "$both" both "$root"/testData/compose/serialization/*.kt > both.log 2>&1 & parts+=($!)
+plugins "both plugins, the other first" "$serializing:$plugin" "$both" other "$root"/testData/compose/serialization/*.kt > other.log 2>&1 & parts+=($!)
+reuse > reuse.log 2>&1 & parts+=($!)
+failed=0
+for part in "${parts[@]}"; do wait "$part" || failed=1; done
+cat programs.log both.log other.log reuse.log
+exit $failed

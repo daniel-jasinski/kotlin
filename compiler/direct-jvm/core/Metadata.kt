@@ -67,12 +67,14 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
                 if (!expand && written?.alias != null) return alias(written)
                 val result = ProtoBuf.Type.newBuilder()
                 val suspends = (t.symbol as? FunctionClass)?.takeIf { it.suspends && !it.reflective }
-                val plain = suspends?.plain(t) ?: t
+                val composes = t.symbol.isComposableFunction
+                val plain = suspends?.plain(t) ?: if (composes) ClassType(emitter.module.library.classOrNull("kotlin/Function${t.args.size - 1}")!!, t.args, t.nullable, t.ext, contexts = t.contexts) else t
                 if (suspends != null) result.flags = Flags.getTypeFlags(true, false)
                 result.className = classId(plain.symbol)
                 fill(result, plain.symbol, plain.args, expand)
                 if (t.nullable) result.nullable = true
                 noted(result, t.notes)
+                if (composes) result.addAnnotation(ProtoBuf.Annotation.newBuilder().setId(strings.getQualifiedClassNameIndex(COMPOSABLE, false)))
                 if (name != null) result.addAnnotation(parameterName(name))
                 if (t.ext) result.addAnnotation(ProtoBuf.Annotation.newBuilder().setId(strings.getQualifiedClassNameIndex("kotlin/ExtensionFunctionType", false)))
                 if (t.contexts > 0) result.addAnnotation(contextual(t.contexts))

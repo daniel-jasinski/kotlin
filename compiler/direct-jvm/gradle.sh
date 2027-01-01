@@ -58,7 +58,7 @@ main=app/src/main/kotlin/Main.kt
 library=lib/src/main/kotlin/Library.kt
 edit() { sed "$1" "$2" > edited; mv edited "$2"; }
 
-build first '^Direct JVM compiler: 6 of 8 ' '^K2 compiled :design:compileTestKotlin: composable code' '^stable: 0, changing: 8$' '^K2 compiled :refused:compileKotlin: other actions' '^after the compilation' '^Hello, world' '^0!1!2!$' '^12$' '^tests pass' '^JVM: JVM 5$' --
+build first '^Direct JVM compiler: 7 of 8 ' '^stable: 0, changing: 8$' '^bold of 7$' '^K2 compiled :refused:compileKotlin: other actions' '^after the compilation' '^Hello, world' '^0!1!2!$' '^12$' '^tests pass' '^JVM: JVM 5$' --
 build unchanged '^Reusing configuration cache' '^> Task :lib:compileKotlin UP-TO-DATE' '^> Task :app:compileKotlin UP-TO-DATE' --
 cp -r lib/build/classes/kotlin/main before
 
@@ -116,7 +116,7 @@ process "${archived:-}" > /dev/null || { echo "FAIL the process does not use the
 kill "$(process '')"
 edit 's/append(action(i + 3))/append(action(i + 2))/' $library
 # Gradle compiles all of it again then.
-CI=true build server '^Direct JVM compiler: 6 of 8 ' '^2!3!4!$' --
+CI=true build server '^Direct JVM compiler: 7 of 8 ' '^2!3!4!$' --
 process -XX:TieredStopAtLevel=1 > /dev/null || { echo "FAIL the process on a build server"; exit 1; }
 if [[ -n ${archived:-} ]]; then
     kill "$(process '')"
@@ -124,7 +124,7 @@ if [[ -n ${archived:-} ]]; then
     cp ../home/caches/direct-jvm/*.archive ../broken.archive
     # Not one that the build cache has.
     edit 's/append(action(i + 2))/append(action(i + 9))/' $library
-    build broken '^Direct JVM compiler: [36] of [38] ' '^9!10!11!$' --
+    build broken '^Direct JVM compiler: [37] of [38] ' '^9!10!11!$' --
     for _ in $(seq 60); do cmp -s ../home/caches/direct-jvm/*.archive ../broken.archive || break; sleep 1; done
     ! cmp -s ../home/caches/direct-jvm/*.archive ../broken.archive || { echo "FAIL the broken archive is still there"; exit 1; }
 fi

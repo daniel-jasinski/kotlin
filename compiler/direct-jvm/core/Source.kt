@@ -459,6 +459,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val ast = file.ast
         if (modifiers < 0) return typeOf(file, type, scope)
         val entries = ast.children(modifiers, ANNOTATION_ENTRY)
+        val composes = library.composes && entries.any { annotationClass(file, it, scope)?.id == COMPOSABLE }
         val suspends = ast.children(modifiers, KW_SUSPEND).size
         var count = 0
         ast.each(modifiers) { count++ }
@@ -470,8 +471,28 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
             file.bodies.typeAnnotation(file, it, scope)
         }
         if (notes.size > 1 && entries.mapTo(HashSet()) { annotationName(ast, it) }.size != notes.size) decline("repeated annotation")
+        if (composes) return composableType(file, type, scope, suspends, notes)
         val result = typeOf(file, type, scope, suspends = suspends > 0)
         return if (notes.isEmpty()) result else annotated(result, notes)
+    }
+
+    /** A function type with `@Composable` among its [notes]. The annotation can stand before the parentheses of one that can be null. */
+    private fun composableType(file: SourceFile, type: Int, scope: Scope, suspends: Int, notes: List<TypeAnnotation>): Type {
+        val ast = file.ast
+        var inner = type
+        var nullable = false
+        while (ast.kind(inner) != FUNCTION_TYPE) {
+            if (ast.kind(inner) != NULLABLE_TYPE && ast.kind(inner) != TYPE_REFERENCE || ast.has(inner, MODIFIER_LIST)) decline("composable type that is no function type")
+            nullable = nullable || ast.kind(inner) == NULLABLE_TYPE
+            var next = -1
+            ast.each(inner) { if (ast.kind(it) != QUEST) next = it }
+            inner = next
+        }
+        if (suspends > 0) decline("composable suspend function")
+        val t = typeOf(file, inner, scope) as ClassType
+        val result = ClassType(library.composableFunction(t.args.size - 1), t.args, nullable, t.ext, contexts = t.contexts)
+        val others = notes.filter { it.note?.id != COMPOSABLE }
+        return if (others.isEmpty()) result else annotated(result, others)
     }
 
     /** Set while the variance rules look at a type, which skip what has `@UnsafeVariance`. */
@@ -733,6 +754,7 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
                 val bounds = ArrayList<Type>()
                 ast.child(nodes[i], TYPE_REFERENCE).let { if (it >= 0) bounds.add(typeOf(file, it, inner)) }
                 for (c in constraints) if (ast.name(ast.child(c, REFERENCE_EXPRESSION)) == p.name) bounds.add(typeOf(file, ast.child(c, TYPE_REFERENCE), inner))
+                checkBounds(bounds)
                 if (bounds.any { it is ParamType && it.param === p }) decline("cyclic bound")
                 bounds.ifEmpty { listOf(Builtins.anyOrNull) }
             }
@@ -809,7 +831,10 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         val type = typeOf(file, ast.child(n, TYPE_REFERENCE), scope)
         val vararg = ast.modifier(n, KW_VARARG)
         val whole = if (!vararg) type else arrayOf(type)
-        return Param(ast.name(n), whole, ast.has(n, EQ), if (vararg) type else null, ast.modifier(n, KW_CROSSINLINE), ast.modifier(n, KW_NOINLINE)).also { it.node = n }
+        return Param(ast.name(n), whole, ast.has(n, EQ), if (vararg) type else null, ast.modifier(n, KW_CROSSINLINE), ast.modifier(n, KW_NOINLINE)).also {
+            it.node = n
+            if (library.composes) it.silent = ast.children(ast.child(ast.child(n, TYPE_REFERENCE), MODIFIER_LIST), ANNOTATION_ENTRY).any { a -> annotationClass(file, a, scope)?.id == SILENT }
+        }
     }
 
     fun arrayOf(element: Type): Type {
@@ -974,9 +999,14 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         f.scope = inner
         if (f.isOverride && owner != null) inheritFlags(f, owner, ast, n)
         f.published = published(file, n, scope)
+        if (library.composes) f.composition = composition(file, ast.children(ast.child(n, MODIFIER_LIST), ANNOTATION_ENTRY), scope)
         if (f.visibility == Visibility.INTERNAL && owner != null && "JvmName" !in notes && !f.published) f.jvmName = f.name + "\$" + sanitize(name)
         return f
     }
+
+    /** What the annotations of a declaration tell the Compose plugin, null if they do not make it composable. */
+    private fun composition(file: SourceFile, entries: List<Int>, scope: Scope): Composition? =
+        if (entries.isEmpty()) null else Composition.of(entries.mapNotNullTo(HashSet()) { annotationClass(file, it, scope)?.id })
 
     private fun inheritFlags(f: FunctionSymbol, owner: SourceClass, ast: Ast, n: Int) {
         for (parent in owner.supertypes) for (m in parent.symbol.allFunctions(f.name)) {
@@ -1053,6 +1083,10 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
                 p.visibility = m.symbol.visibility
                 if (setter < 0 || !explicitVisibility(ast, setter)) p.setterVisibility = if (m.symbol.isVar) m.symbol.setterVisibility else p.visibility
             }
+        }
+        if (library.composes) {
+            val entries = ast.children(ast.child(n, MODIFIER_LIST), ANNOTATION_ENTRY).filter { site(ast, it) == "get" } + if (getter < 0) emptyList() else ast.children(ast.child(getter, MODIFIER_LIST), ANNOTATION_ENTRY)
+            p.composition = composition(file, entries, scope)
         }
         names(p, owner?.jvmName ?: file.facade)
         if (owner == null && p.visibility != Visibility.PRIVATE) p.jvmOwner = file.multifile ?: file.facade

@@ -51,6 +51,7 @@ internal class ModuleEmitter(val module: Module, val version: Int, private val r
 
     /** The next compilation with the same [key] can take over what it does not change. */
     fun emit(crew: Crew, key: Any?, inquiries: Inquiries?): Compiled {
+        if (module.options.compose) compose(module, resolved, crew)
         for (file in module.files) {
             for (f in file.functions) if (f.isInline) plans.analyze(f)
             file.properties.forEach(plans::analyze)
@@ -1257,7 +1258,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
 
     fun header(f: FunctionSymbol, name: String, desc: String, seen: Boolean = true): Header {
         val result = if (f.isSuspend) Builtins.anyOrNull else f.result
-        val params = f.inputs + listOfNotNull(if (f.isSuspend) continuation(f.result) else null)
+        val params = (f.composition?.full ?: f).inputs + listOfNotNull(if (f.isSuspend) continuation(f.result) else null)
         val back = desc.substringAfter(')')
         val hidden = f.isHidden || f.traits?.synthetic == true || f.isInline && f.typeParams.any { it.reified }
         val signature = SignatureWriter(suppresses(f.notes, f.owner)).method(f.typeParams, params, result.takeIf { back != NONE }, isBoxed(back), seen && wildcards(f))
@@ -1356,6 +1357,8 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         var at = first
         for ((i, t) in f.inputs.withIndex()) {
             val receiver = i == f.contexts && f.receiver != null
+            // A composable function gives a parameter its default itself.
+            if (f.composable && !receiver && f.params.getOrNull(if (f.receiver != null && i > f.contexts) i - 1 else i)?.default == true) { at += sizeOf(descs[i]); continue }
             if (refusesNull(descs[i], t) && (receiver || !private || !f.isOperator)) check(g, at, if (receiver) receiverName(f, f.binaryName()) else inputName(f.params, if (f.receiver != null && i > f.contexts) i - 1 else i, f.contexts))
             at += sizeOf(descs[i])
         }
@@ -1449,7 +1452,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             run(g, frame, desc.substringAfter(')'))
         }
         if (self != null && f.isOverride) onBox(f, a, boxName(f), name, desc, header(f, boxName(f), own))
-        if (f.params.any { it.default }) defaults(f, frame, name, desc, copy.takeIf { f.isInline })
+        if (!f.composable && f.params.any { it.default }) defaults(f, frame, name, desc, copy.takeIf { f.isInline })
         if (f.traits?.overloads == true) overloads(f, name, desc)
     }
 

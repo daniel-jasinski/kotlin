@@ -4,9 +4,10 @@ import org.jetbrains.org.objectweb.asm.Opcodes
 
 private const val RUNTIME = "androidx/compose/runtime/"
 internal const val COMPOSABLE = RUNTIME + "Composable"
+internal const val COMPOSER_CLASS = RUNTIME + "Composer"
 
-/** Takes the place of the composer in the JVM signature of a composable function. */
-internal const val COMPOSER = "L${RUNTIME}Composer;"
+/** Stands on the type of a parameter whose lambda must not compose anything. */
+internal const val SILENT = RUNTIME + "DisallowComposableCalls"
 private const val STABILITY = RUNTIME + "internal/StabilityInferred"
 private const val STABLE_MARKER = RUNTIME + "StableMarker"
 private const val IMMUTABLE = "com/google/errorprone/annotations/Immutable"
@@ -31,7 +32,7 @@ private val stableClasses: Map<String, Int> = HashMap<String, Int>().apply {
 }
 
 /** What decides whether a value is stable. */
-private sealed class Stability {
+internal sealed class Stability {
     class Known(val stable: Boolean) : Stability()
 
     /** The mark of the class says it when the program runs. */
@@ -49,6 +50,7 @@ private sealed class Stability {
     }
 
     val isStable: Boolean get() = this is Known && stable || this is All && parts.all { it.isStable }
+    val isUnstable: Boolean get() = this is Known && !stable || this is All && parts.any { it.isUnstable }
 
     /** One list of what matters. This is where several open classes are less of a doubt than one. */
     fun flat(): Stability {
@@ -155,6 +157,9 @@ internal class StabilityMarks(private val file: SourceFile) {
 
     private fun annotations(c: ClassSymbol): List<AnnotationData> = if (c.origin == Origin.BUILTIN) emptyList() else library.classFile(c.jvmName)?.annotations.orEmpty()
 
+    /** What decides whether the values of a type are stable, which no class has as its mark. */
+    fun of(type: Type): Stability = of(type, emptyMap(), emptySet())
+
     private fun own(c: ClassSymbol): List<TypeParam> = if (c.inner) c.params.dropLast(c.outer!!.params.size) else c.params
 
     private fun of(type: Type, arguments: Map<TypeParam, Arg>, open: Set<Key>): Stability = when (type) {
@@ -232,7 +237,7 @@ internal class StabilityMarks(private val file: SourceFile) {
         fun check(library: Library) {
             val version = library.classFile(RUNTIME + "ComposeVersion")?.fields?.find { it.name == "version" }?.value as? Int
             if (version == null || version < OLDEST_RUNTIME) decline("version of the Compose runtime")
-            for (name in listOf(COMPOSABLE, RUNTIME + "Composer", STABILITY)) if (!library.hasClass(name)) decline("missing class $name")
+            for (name in listOf(COMPOSABLE, COMPOSER_CLASS, STABILITY)) if (!library.hasClass(name)) decline("missing class $name")
         }
     }
 }

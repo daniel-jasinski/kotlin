@@ -64,3 +64,61 @@ lib2.kt => annotation class Sure
 a.kt -> class A(val b: B)
 lib.kt -> class B { fun f() = 1 }
 lib.kt => class B { fun f() = 2 }
+== the stability of what a composable function gets (part)
+a.kt -> import androidx.compose.runtime.*; @Composable fun A(m: M) { B(m) }; @Composable fun B(m: M) { }
+b.kt -> class M(val n: Int)
+b.kt => class M(var n: Int)
+== the stability of what a composable function passes on (part)
+a.kt -> import androidx.compose.runtime.*; @Composable fun A(m: M) { B(m, 1) }
+b.kt -> import androidx.compose.runtime.*; @Composable fun B(m: M, n: Int) { }
+c.kt -> class M(val n: Int)
+c.kt => class M(var n: Int)
+== the stability of what a lambda holds (part)
+a.kt -> import androidx.compose.runtime.*; @Composable fun A(m: M) { B { m.n } }
+b.kt -> import androidx.compose.runtime.*; @Composable fun B(f: () -> Int) { }
+c.kt -> class M(val n: Int)
+c.kt => @Keep class M(var n: Int); annotation class Keep
+== a function becomes composable
+a.kt -> import androidx.compose.runtime.*; @Composable fun A() { b() }
+b.kt -> fun b() { }
+b.kt => import androidx.compose.runtime.*; @Composable fun b() { }
+== a composable function that only reads (part)
+a.kt -> import androidx.compose.runtime.*; @Composable fun A(n: Int): Int { if (n > 1) b(); return 1 }
+b.kt -> import androidx.compose.runtime.*; @Composable fun b() = 1
+b.kt => import androidx.compose.runtime.*; @Composable @ReadOnlyComposable fun b() = 1
+== a composable function gets a default (part)
+a.kt -> import androidx.compose.runtime.*; @Composable fun A() { b(1) }
+b.kt -> import androidx.compose.runtime.*; @Composable fun b(x: Int) { }
+b.kt => import androidx.compose.runtime.*; @Composable fun b(x: Int, y: Int = 2) { }
+== a parameter takes composable code (part)
+a.kt -> import androidx.compose.runtime.*; @Composable fun A() { b { } }
+b.kt -> import androidx.compose.runtime.*; @Composable fun b(f: () -> Unit) { }
+b.kt => import androidx.compose.runtime.*; @Composable fun b(f: @Composable () -> Unit) { }
+== an inline function that does not let its lambda compose
+a.kt -> import androidx.compose.runtime.*; @Composable fun A() { b { C() } }; @Composable fun C() { }
+b.kt -> inline fun b(f: () -> Unit) { f() }
+b.kt => import androidx.compose.runtime.*; inline fun b(f: @DisallowComposableCalls () -> Unit) { f() }
+== an inline composable function with another body (part)
+a.kt -> import androidx.compose.runtime.*; @Composable fun A(n: Int) { b { C(n) } }; @Composable fun C(n: Int) { }
+b.kt -> import androidx.compose.runtime.*; @Composable inline fun b(f: @Composable () -> Unit) { f() }
+b.kt => import androidx.compose.runtime.*; @Composable inline fun b(f: @Composable () -> Unit) { key(1) { f() } }
+== a supertype with a composable member (part)
+a.kt -> import androidx.compose.runtime.*; class A : B() { @Composable override fun Draw() { } }
+b.kt -> import androidx.compose.runtime.*; abstract class B { @Composable abstract fun Draw() }
+b.kt => import androidx.compose.runtime.*; abstract class B { @Composable open fun Draw() { } }
+== a composable function of a library that only reads (part)
+a.kt -> import androidx.compose.runtime.*; @Composable fun A(n: Int): Int { if (n > 1) b(); return 1 }
+lib.kt -> import androidx.compose.runtime.*; @Composable fun b() = 1
+lib.kt => import androidx.compose.runtime.*; @Composable @ReadOnlyComposable fun b() = 1
+== an inline function of a library whose lambda cannot compose
+a.kt -> import androidx.compose.runtime.*; @Composable fun A() { b { C() } }; @Composable fun C() { }
+lib.kt -> inline fun b(f: () -> Unit) { f() }
+lib.kt => import androidx.compose.runtime.*; inline fun b(f: @DisallowComposableCalls () -> Unit) { f() }
+== the stability of a class of a library in composable code
+a.kt -> import androidx.compose.runtime.*; @Composable fun A(m: M) { B(m) }; @Composable fun B(m: M) { }
+lib.kt -> class M(val n: Int)
+lib.kt => class M(var n: Int)
+== a default of a composable function of a library (part)
+a.kt -> import androidx.compose.runtime.*; @Composable fun A() { b(1) }
+lib.kt -> import androidx.compose.runtime.*; @Composable fun b(x: Int) { }
+lib.kt => import androidx.compose.runtime.*; @Composable fun b(x: Int, y: Int = 2) { }

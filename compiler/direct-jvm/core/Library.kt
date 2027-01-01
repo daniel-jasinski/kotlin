@@ -132,7 +132,6 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
     private val builtinPackages = listOf("kotlin", "kotlin/collections", "kotlin/annotation", "kotlin/ranges")
 
     private fun load(id: String): ClassSymbol? {
-        if (composes && id == COMPOSABLE) decline("composable code")
         functionClass(id)?.let { return it }
         // A builtin class that has a class file of its own says there what the JVM calls its members.
         if (parent == null) compiled(id)?.let { return it }
@@ -173,6 +172,7 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
     }
 
     private fun functionFamily(id: String): Pair<String, Int>? {
+        if (composes && id.startsWith(COMPOSABLE_FUNCTION)) return COMPOSABLE_FUNCTION to 4
         if (!id.startsWith("kotlin/")) return null
         return when {
             id.startsWith("kotlin/Function") -> "kotlin/Function" to 0
@@ -182,6 +182,8 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
             else -> null
         }
     }
+
+    fun composableFunction(arity: Int): ClassSymbol = classOrNull(COMPOSABLE_FUNCTION + arity) ?: decline("large function type")
 
     private fun functionClass(id: String): ClassSymbol? {
         val (prefix, kind) = functionFamily(id) ?: return null
@@ -319,12 +321,12 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
 
         fun functions(name: String): List<FunctionSymbol> {
             val found = functionIndex[name] ?: return above?.functions(name).orEmpty()
-            return functions.getOrPut(name) { above?.functions(name).orEmpty() + found.map { (s, f) -> if (composes && s.composes(f)) decline("composable code: $name") else s.function(f, null).also { it.pack = this.name } } }
+            return functions.getOrPut(name) { above?.functions(name).orEmpty() + found.map { (s, f) -> s.function(f, null).also { it.pack = this.name } } }
         }
 
         fun properties(name: String): List<PropertySymbol> {
             val found = propertyIndex[name] ?: return above?.properties(name).orEmpty()
-            return properties.getOrPut(name) { above?.properties(name).orEmpty() + found.map { (s, p) -> if (composes && s.composes(p)) decline("composable code: $name") else s.property(p, null).also { it.pack = this.name } } }
+            return properties.getOrPut(name) { above?.properties(name).orEmpty() + found.map { (s, p) -> s.property(p, null).also { it.pack = this.name } } }
         }
 
         fun alias(name: String): AliasSymbol? = above?.alias(name) ?: aliases[name]

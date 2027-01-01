@@ -319,6 +319,9 @@ class Param(
     var local: Local? = null
     var notes: List<Note> = emptyList()
 
+    /** Whether a lambda for it must not compose anything, which its type says. */
+    var silent = false
+
     /** The default value, for a parameter of an annotation class. */
     var constant: Any? = null
 }
@@ -382,6 +385,10 @@ sealed class CallableSymbol(name: String) {
 
     /** Whether a caller should use the result, or null when nobody asked yet. */
     var returnStatus: org.jetbrains.kotlin.metadata.ProtoBuf.ReturnValueStatus? = null
+
+    /** What makes a function or the getter of a property composable, null for any other. */
+    internal var composition: Composition? = null
+    val composable: Boolean get() = composition != null
     var notes: List<Note> = emptyList()
     val deprecated: Boolean get() = notes.any { it.id == "kotlin/Deprecated" }
 

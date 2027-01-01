@@ -190,6 +190,9 @@ class Frame(val parent: Frame?, val owner: ClassSymbol?, val name: String) {
     /** The code runs in a coroutine: it is that of a suspend function or lambda. */
     var suspends = false
 
+    /** The code is that of a composable function or lambda. */
+    var composable = false
+
     /** Whether the code calls a suspend function. */
     var awaits = false
     val boundary: Boolean get() = !isLambda && !isLocalFunction
@@ -317,6 +320,144 @@ internal inline fun Expr.children(visit: (Expr) -> Unit) {
         is ClassLit -> value?.let(visit)
         is Const, is GetLocal, is ThisRef, is SuperRef, is ObjectRef, is Jump, is LambdaExpr, is DeclareClass, is DeclareFunction, is Qualifier, is Deferred -> Unit
     }
+}
+
+/**
+ * The expression with what [visit] makes of the expressions directly under it.
+ * It is another object if one of them is. A loop stays the same, since jumps
+ * point to it. Bodies of lambdas, local functions and classes are not part of it.
+ */
+internal fun Expr.mapped(visit: (Expr) -> Expr): Expr {
+    fun all(list: List<Expr>): List<Expr> {
+        var result: ArrayList<Expr>? = null
+        for ((i, e) in list.withIndex()) {
+            val n = visit(e)
+            if (n !== e && result == null) result = ArrayList(list)
+            result?.set(i, n)
+        }
+        return result ?: list
+    }
+    fun all(args: Array<Expr?>): Array<Expr?> {
+        var result: Array<Expr?>? = null
+        for ((i, e) in args.withIndex()) {
+            val n = visit(e ?: continue)
+            if (n !== e && result == null) result = args.copyOf()
+            result?.set(i, n)
+        }
+        return result ?: args
+    }
+    return when (this) {
+        is SetLocal -> visit(value).let { if (it === value) this else SetLocal(local, it, declares) }
+        is GetProp -> {
+            val on = dispatch?.let(visit)
+            val before = all(contexts)
+            val to = receiver?.let(visit)
+            if (on === dispatch && before === contexts && to === receiver) this
+            else GetProp(prop, on, to, type, viaSuper).also { it.declared = declared; it.owner = owner; it.contexts = before; it.unset = unset }
+        }
+        is SetProp -> {
+            val on = dispatch?.let(visit)
+            val before = all(contexts)
+            val to = receiver?.let(visit)
+            val v = visit(value)
+            if (on === dispatch && before === contexts && to === receiver && v === value) this else SetProp(prop, on, to, v, viaSuper).also { it.contexts = before }
+        }
+        is GetField -> dispatch?.let(visit).let { if (it === dispatch) this else GetField(prop, it, type) }
+        is SetField -> {
+            val on = dispatch?.let(visit)
+            val v = visit(value)
+            if (on === dispatch && v === value) this else SetField(prop, on, v)
+        }
+        is Call -> {
+            val on = dispatch?.let(visit)
+            val to = receiver?.let(visit)
+            val given = all(args)
+            if (on === dispatch && to === receiver && given === args) this else with(fn, on, to, given)
+        }
+        is New -> {
+            val on = outer?.let(visit)
+            val given = all(args)
+            if (on === outer && given === args) this else New(ctor, on, given, type).also { it.order = order; it.paramTypes = paramTypes }
+        }
+        is ArrayOf -> all(items).let { if (it === items) this else ArrayOf(element, it, spread, type).also { a -> a.taken = taken } }
+        is Block -> all(body).let { if (it === body) this else Block(it, type) }
+        is If -> {
+            val c = visit(condition)
+            val a = visit(then)
+            val b = otherwise?.let(visit)
+            if (c === condition && a === then && b === otherwise) this else with(c, a, b)
+        }
+        is Loop -> also { test = test?.let(visit); body = visit(body); step = step?.let(visit) }
+        is Return -> value?.let(visit).let { if (it === value) this else Return(target, it) }
+        is NoMatch -> subject?.let(visit).let { if (it === subject) this else NoMatch(it) }
+        is Throw -> visit(value).let { if (it === value) this else Throw(it) }
+        is Try -> {
+            val b = visit(body)
+            val c = catches.map { c -> visit(c.body).let { if (it === c.body) c else Catch(c.local, it) } }
+            val f = finally?.let(visit)
+            Try(b, c, f, type).also { it.asked = asked }
+        }
+        is Is -> visit(value).let { if (it === value) this else Is(it, target, negated) }
+        is Cast -> visit(value).let { if (it === value) this else Cast(it, target, safe, type) }
+        is NotNull -> visit(value).let { if (it === value) this else NotNull(it, type) }
+        is Concat -> all(parts).let { if (it === parts) this else Concat(it) }
+        is Not -> visit(value).let { if (it === value) this else Not(it) }
+        is Logic -> {
+            val a = visit(left)
+            val b = visit(right)
+            if (a === left && b === right) this else Logic(and, a, b)
+        }
+        is Equals -> {
+            val a = visit(left)
+            val b = visit(right)
+            if (a === left && b === right) this else Equals(a, b, identity, negated)
+        }
+        is Compare -> {
+            val a = visit(left)
+            val b = visit(right)
+            if (a === left && b === right) this else Compare(op, a, b, byCall)
+        }
+        is Step -> visit(value).let { if (it === value) this else Step(it, by) }
+        is Discard -> visit(value).let { if (it === value) this else Discard(it) }
+        is FunctionRef -> bound?.let(visit).let { if (it === bound) this else with(it) }
+        is PropertyRef -> bound?.let(visit).let { if (it === bound) this else PropertyRef(prop, it, type).also { r -> r.owner = owner; r.holder = holder; r.name = name; r.taken = taken } }
+        is SamWrap -> visit(value).let { if (it === value) this else SamWrap(it, type) }
+        is SuspendWrap -> visit(value).let { if (it === value) this else SuspendWrap(it, type, number) }
+        is SamOrLambda -> visit(value).let { if (it === value) this else SamOrLambda(it, type) }
+        is ClassLit -> value?.let(visit).let { if (it === value) this else ClassLit(of, it, type) }
+        is Const, is GetLocal, is ThisRef, is SuperRef, is ObjectRef, is Jump, is LambdaExpr, is DeclareClass, is DeclareFunction, is Qualifier, is Deferred -> this
+    }.also {
+        if (it === this) return@also
+        it.type = type
+        it.line = line
+        it.yes = yes
+        it.no = no
+        it.present = present
+        it.captured = captured
+    }
+}
+
+/** The call with other operands, and with [fn] that takes [more] than them. */
+internal fun Call.with(fn: FunctionSymbol, dispatch: Expr?, receiver: Expr?, args: Array<Expr?>, more: List<Expr> = emptyList()): Call =
+    Call(fn, dispatch, receiver, if (more.isEmpty()) args else arrayOf(*args, *more.toTypedArray()), type, typeArgs, viaSuper).also {
+        it.line = line
+        it.order = order?.takeIf { o -> o.isNotEmpty() || more.isEmpty() }?.let { o -> o + IntArray(more.size) { i -> args.size + i } }
+        it.paramTypes = if (more.isEmpty()) paramTypes else args.indices.map { i -> paramTypes.getOrNull(i) ?: fn.params[i].type } + more.map { e -> e.type }
+        it.receiverType = receiverType
+        it.owner = owner
+        it.written = written
+        it.tail = tail
+    }
+
+internal fun If.with(condition: Expr, then: Expr, otherwise: Expr?): If = If(condition, then, otherwise, type).also { it.line = line; it.asked = asked }
+
+internal fun FunctionRef.with(bound: Expr?): FunctionRef = FunctionRef(fn, bound, type, inputs, receiver, call, flags, adapted).also {
+    it.line = line
+    it.sam = sam
+    it.holder = holder
+    it.reshaped = reshaped
+    it.taken = taken
+    it.name = name
 }
 
 internal inline fun Frame.children(visit: (Expr) -> Unit) {

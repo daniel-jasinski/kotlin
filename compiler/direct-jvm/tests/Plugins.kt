@@ -33,7 +33,7 @@ private val plugins = System.getProperty("plugins").split(File.pathSeparator).ma
  * and with the Compose plugin also how their classes are marked.
  * A program of several modules is also put together from the output of both.
  *
- * Arguments: an output directory, a file with the names of the files whose programs are valid and the direct compiler refuses, and the files.
+ * Arguments: an output directory, a file that names the files, or the programs in them, that are valid and the direct compiler refuses, and the files.
  */
 fun main(args: Array<String>) {
     val out = Path.of(args[0])
@@ -44,7 +44,7 @@ fun main(args: Array<String>) {
     pool.shutdown()
     val wrong = ArrayList<String>()
     for ((program, result) in programs.zip(results)) {
-        val expected = program.name.substringBefore('.') in refused
+        val expected = program.name.substringBefore('.') in refused || program.name in refused
         when {
             result.startsWith("declined") -> if (!expected) wrong += "${program.name}: $result"
             result != "same" && !result.startsWith("invalid") -> wrong += "${program.name}: $result"
@@ -58,7 +58,7 @@ fun main(args: Array<String>) {
     Runtime.getRuntime().halt(if (wrong.isEmpty()) 0 else 1)
 }
 
-private const val WORKERS = 4
+private val WORKERS = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(4)
 
 /** The program in a [file], or each of several that start with a line `// CASE: name`. */
 private fun read(file: File, out: Path): List<Program> {

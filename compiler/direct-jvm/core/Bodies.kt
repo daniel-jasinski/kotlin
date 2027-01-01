@@ -200,14 +200,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val sam = interfaceOf(expected)
             e.actual = if (ast.kind(e.node) == CALLABLE_REFERENCE_EXPRESSION) if (sam != null) decline("type mismatch") else reference(e.node, expected) ?: decline("callable reference")
             else if (sam != null) {
-                val made = lambda(e.node, sam.args.dropLast(1).map { it.type }, sam.ext, sam.contexts, sam.args.last().type, false, false, sam.symbol.isSuspendFunction)
+                val made = lambda(e.node, sam.args.dropLast(1).map { it.type }, sam.ext, sam.contexts, sam.args.last().type, false, false, sam.symbol.lambdaKind)
                 SamOrLambda(convertOrDecline(made, sam), infer.zonk(expected!!).with(false))
             } else {
                 val shape = expected?.let { shape(it) }
                 val target = shape ?: expected?.let { functionType(infer.zonk(it), null) }
                 if (target != null && expected !== casting && (shape != null || target === expected?.classType && target.symbol is FunctionClass))
-                    lambda(e.node, target.args.dropLast(1).map { if (it.variance == Variance.STAR) decline("star function") else it.type }, target.ext, target.contexts, target.args.last().type, false, false, target.symbol.isSuspendFunction)
-                else lambda(e.node, hints[e.node], false, 0, null, false, false, false)
+                    lambda(e.node, target.args.dropLast(1).map { if (it.variance == Variance.STAR) decline("star function") else it.type }, target.ext, target.contexts, target.args.last().type, false, false, target.symbol.lambdaKind)
+                else lambda(e.node, hints[e.node], false, 0, null, false, false, LambdaKind.PLAIN)
             }
             complete(vars, lambdas)
             return settle(e.actual!!)
@@ -3650,13 +3650,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     // ---- lambdas and references ----
 
-    override fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, contexts: Int, result: Type?, inlined: Boolean, inPlace: Boolean, suspends: Boolean): LambdaExpr {
+    override fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, contexts: Int, result: Type?, inlined: Boolean, inPlace: Boolean, kind: LambdaKind): LambdaExpr {
         if (ast.kind(n) == FUNCTION) decline("anonymous function argument")
         val literal = ast.child(n, FUNCTION_LITERAL)
         val f = Frame(frame, frame.owner, frame.name)
         f.isLambda = true
         f.inlined = inlined
-        f.suspends = suspends
+        f.suspends = kind == LambdaKind.SUSPEND
+        f.composable = kind == LambdaKind.COMPOSABLE
         f.exactlyOnce = postponedOnce(n)
         val outer = ast.parent(n)
         // `suspend { }` looks like a modifier, so K2 gives it no label.
@@ -3742,7 +3743,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (inPlace && f.exactlyOnce) if (flow.dead && !before.dead) leave(n) else passed.add(n)
         flow = if (inPlace) (if (f.exactlyOnce) flow else before.withAssignments(Flow(before.facts, before.assigned, before.touched + flow.touched, implied = before.implied))).let { if (f.exactlyOnce && it.dead) Flow(before.facts, before.assigned, before.touched, before.dead, before.written + it.written) else it } else before
         val arity = types.size
-        val symbol = library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + arity) ?: decline("large function type")
+        val symbol = library.classOrNull(kind.family + arity) ?: decline("large function type")
         val type = ClassType(symbol, types.map { Arg(Variance.INV, it) } + Arg(Variance.INV, f.result!!), false, f.receiver != null, contexts = contexts)
         f.end = ast.line(ast.end(n) - 1)
         return LambdaExpr(f, type).also { it.line = ast.line(ast.start(n)); if (!stating) it.name = file.localNames.of(n) }
@@ -4202,6 +4203,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun functionReference(f: FunctionSymbol, r: Named, subst: Subst, typeArgs: List<Type>, wanted: Type?): Expr? {
         if (f.contexts > 0) decline("reference to a function with context parameters")
+        if (f.composable) decline("reference to a composable function")
         if (f.intrinsic != null && f.origin != Origin.SOURCE && f.owner == null && f.intrinsic != "toString" && f.intrinsic != "enumValueOf" && f.intrinsic != "sam") decline("reference to an intrinsic")
         if (f.isConstructor && f.owner!!.modality.let { it == Modality.ABSTRACT || it == Modality.SEALED }) decline("instance of an abstract class")
         val self = listOfNotNull(r.self)

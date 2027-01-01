@@ -77,6 +77,7 @@ class ProtoSource(
                 val symbol = if (lenient && library.isLargeFunction(function)) AbsentClass(function, inputs.size).also { lacking = function } else library.classOrNull(function)!!
                 return ClassType(symbol, inputs, p.nullable, extension(p), contexts = contexts(p))
             }
+            if (library.composes && id.startsWith("kotlin/Function") && annotated(p) { names(it) == COMPOSABLE }) return ClassType(library.composableFunction(args.size - 1), args, p.nullable, extension(p), contexts = contexts(p))
             val symbol = (if (lenient && library.isLargeFunction(id)) null else library.classOrNull(id)) ?: if (lenient) AbsentClass(id, args.size).also { lacking = id } else decline("missing class $id")
             if (args.size != symbol.parameterCount) decline("different classes of one name")
             if (annotated(p) { library.isScopeMarker("L${names(it)};") }) decline("scope marker on a type")
@@ -111,7 +112,7 @@ class ProtoSource(
         return scope.type(p)
     }
 
-    private fun noted(p: ProtoBuf.Type): Boolean = annotated(p) { names.getQualifiedClassName(it.id) !in structural } || p.argumentList.any { a -> a.type(table)?.let { noted(it) } == true }
+    private fun noted(p: ProtoBuf.Type): Boolean = annotated(p) { a -> names.getQualifiedClassName(a.id).let { it !in structural && !(library.composes && it == COMPOSABLE) } } || p.argumentList.any { a -> a.type(table)?.let { noted(it) } == true }
 
     /** Annotations that say what a type is. */
     private val structural = setOf("kotlin/ExtensionFunctionType", CONTEXTUAL, "kotlin/ParameterName", "kotlin/UnsafeVariance")
@@ -119,23 +120,6 @@ class ProtoSource(
     /** Whether a type is that of a composable function, or has one in it. */
     fun composes(p: ProtoBuf.Type): Boolean = annotated(p) { names.getQualifiedClassName(it.id) == COMPOSABLE } || p.hasClassName() && COMPOSABLE_TYPE in names.getQualifiedClassName(p.className) ||
         p.argumentList.any { a -> a.type(table)?.let(::composes) == true } || p.flexibleUpperBound(table)?.let(::composes) == true || p.outerType(table)?.let(::composes) == true
-
-    private fun composes(params: List<ProtoBuf.TypeParameter>, inputs: List<ProtoBuf.ValueParameter>, types: List<ProtoBuf.Type?>): Boolean =
-        params.any(::composes) || inputs.any { composes(it.type(table)) } || types.any { it != null && composes(it) }
-
-    fun composes(p: ProtoBuf.TypeParameter): Boolean = p.upperBounds(table).any(::composes)
-
-    /** Whether the code behind a declaration wants a composer, or its type is one of composable functions. */
-    fun composes(f: ProtoBuf.Function): Boolean =
-        composes(f.typeParameterList, f.contextParameterList + f.valueParameterList, listOf(f.receiverType(table), f.returnType(table))) || JvmProtoBufUtil.getJvmMethodSignature(f, names, table)?.let { composes(it.name, it.desc) } == true
-
-    fun composes(p: ProtoBuf.Property): Boolean =
-        composes(p.typeParameterList, p.contextParameterList, listOf(p.receiverType(table), p.returnType(table))) ||
-            p.hasExtension(JvmProtoBuf.propertySignature) && p.getExtension(JvmProtoBuf.propertySignature).let { s -> listOf(s.getter, s.setter).any { it.hasName() && composes(names.getString(it.name), names.getString(it.desc)) } }
-
-    fun composes(c: ProtoBuf.Constructor): Boolean = c.valueParameterList.any { composes(it.type(table)) }
-
-    private fun composes(name: String, desc: String): Boolean = COMPOSER in desc || file?.method(name, file.descriptor(name, desc))?.annotations?.any { it.name == COMPOSABLE } == true
 
     /** Compilers before annotations became part of the core format write them as an extension. */
     private fun annotated(p: ProtoBuf.Type, test: (ProtoBuf.Annotation) -> Boolean): Boolean =
@@ -152,7 +136,7 @@ class ProtoSource(
             TypeParam(names.getString(it.name), variance, it.reified)
         }
         val scope = Scope(own, IntArray(params.size) { params[it].id }, own.map { it.name }, parent, lenient)
-        for (i in params.indices) own[i].bounds = params[i].upperBounds(table).map { scope.type(it) }.ifEmpty { listOf(Builtins.anyOrNull) }
+        for (i in params.indices) own[i].bounds = params[i].upperBounds(table).map { scope.type(it) }.ifEmpty { listOf(Builtins.anyOrNull) }.also(::checkBounds)
         return scope
     }
 
@@ -178,7 +162,7 @@ class ProtoSource(
         return Param(
             names.getString(p.name), scope.type(p.type(table)), Flags.DECLARES_DEFAULT_VALUE.get(p.flags), vararg,
             Flags.IS_CROSSINLINE.get(p.flags), Flags.IS_NOINLINE.get(p.flags),
-        )
+        ).also { if (library.composes) it.silent = annotated(p.type(table)) { a -> names.getQualifiedClassName(a.id) == SILENT } }
     }
 
     private fun reached(version: Any?): Boolean {
@@ -275,6 +259,7 @@ class ProtoSource(
                 if (symbol.isInline && !library.inlines(file)) symbol.optIn = symbol.optIn + NEWER
                 (held ?: file.method(signature.name, desc))?.let { m ->
                     annotate(symbol, m.annotations)
+                    if (library.composes) symbol.composition = Composition.of(m.annotations)
                     if (m.annotations.any { it.desc == static }) symbol.traits = Traits().also { it.static = true }
                     // An inline-only function is private in the class file. A call has no choice but to inline it.
                     symbol.inlineOnly = m.access and org.jetbrains.org.objectweb.asm.Opcodes.ACC_PRIVATE != 0
@@ -344,6 +329,7 @@ class ProtoSource(
                 symbol.isInline = Flags.IS_INLINE_ACCESSOR.get(p.getterFlags)
                 symbol.inlineOnly = it.access and org.jetbrains.org.objectweb.asm.Opcodes.ACC_PRIVATE != 0
                 symbol.body = file.name
+                if (library.composes) symbol.composition = Composition.of(it.annotations)
             }
         }
         if (signature.hasSetter()) symbol.setter = accessor(file, signature.setter)
@@ -459,14 +445,7 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
         mapped?.let { library.idOf(it).replace('.', '$') } ?: id.replace('.', '$')
     } else source.file?.name ?: id.replace('.', '$')
 
-    /** The names of the members that only code of the Compose plugin can use. */
-    private val composed: Set<String> = if (!library.composes) emptySet() else {
-        if (proto.supertypes(source.table).any(source::composes) || proto.typeParameterList.any(source::composes)) decline("composable code: $id")
-        (proto.functionList.filter(source::composes).map { it.name } + proto.propertyList.filter(source::composes).map { it.name }).mapTo(HashSet()) { source.names.getString(it) } +
-            if (proto.constructorList.any(source::composes)) setOf("<init>") else emptySet()
-    }
-
-    private fun checkUse(name: String) { if (composed.isNotEmpty() && name in composed) decline("composable code: $name of $id") }
+    init { if (library.composes && proto.supertypes(source.table).any(source::composes)) decline("class of composable functions: $id") }
 
     internal val scope: ProtoSource.Scope by lazy(LazyThreadSafetyMode.PUBLICATION) {
         source.scope(proto.typeParameterList, if (inner) (outer as KotlinClass).scope else null)
@@ -480,7 +459,7 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
         if (isArray(this)) library.classOrNull("kotlin/Cloneable")?.let { list.add(it.plain(false)) }
         list.ifEmpty { if (id == "kotlin/Any" || id == "kotlin/Nothing") emptyList() else listOf(Builtins.any) }
     }
-    override val constructors: List<FunctionSymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) { checkUse("<init>"); proto.constructorList.map { source.constructor(it, this) } }
+    override val constructors: List<FunctionSymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) { proto.constructorList.map { source.constructor(it, this) } }
     private val functions: Map<String, List<FunctionSymbol>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val declared = proto.functionList.map { source.function(it, this) }
         if (data) shareMarkers(declared)
@@ -515,12 +494,10 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     }
 
     override fun functions(name: String): List<FunctionSymbol> {
-        checkUse(name)
         return functions[name] ?: platform?.mappedFunctions(name, this).orEmpty()
     }
     internal fun platformFunctions(name: String): List<FunctionSymbol> = platform?.mappedFunctions(name, this, all = true).orEmpty()
     override fun properties(name: String): List<PropertySymbol> {
-        checkUse(name)
         return properties[name].orEmpty()
     }
     private val nestedNames = proto.nestedClassNameList.mapTo(HashSet()) { source.names.getString(it) }
@@ -537,12 +514,7 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     override fun alias(name: String): AliasSymbol? = if (proto.typeAliasCount == 0) null else aliases[name]
     override val companion: ClassSymbol? get() = if (proto.hasCompanionObjectName()) nested(source.names.getString(proto.companionObjectName)) else null
 
-    /** Leaves out the composable members that a class below this one has without any code for them. */
-    override val memberNames: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        val all = functions.keys + properties.keys
-        if (composed.isEmpty() || isInterface) all
-        else all - composed.filterTo(HashSet()) { n -> functions[n].orEmpty().none { it.modality == Modality.ABSTRACT } && properties[n].orEmpty().none { it.modality == Modality.ABSTRACT } }
-    }
+    override val memberNames: Set<String> get() = functions.keys + properties.keys
     override val entries: List<PropertySymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         entryNames.map { entry ->
             PropertySymbol(entry).also {
@@ -607,15 +579,16 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
 /** The most parameters of a function type. The arguments of a call have to leave room for the receiver. */
 internal const val MOST_INPUTS = 250
 
-/** `FunctionN`, `KFunctionN`, `SuspendFunctionN` and `KSuspendFunctionN`, which have no declaration. */
+/** `FunctionN`, `KFunctionN`, `SuspendFunctionN`, `KSuspendFunctionN` and `ComposableFunctionN`, which have no declaration. */
 class FunctionClass(id: String, val arity: Int, private val family: Int, private val library: Library) : ClassSymbol(id, Origin.BUILTIN) {
-    val suspends get() = family >= 2
+    val suspends get() = family == 2 || family == 3
+    val composable get() = family == 4
 
     /** Whether it is the type of a reference to a function. */
     val reflective get() = family == 1 || family == 3
 
     /** How many parameters the JVM method has. */
-    val inputs get() = if (suspends) arity + 1 else arity
+    val inputs get() = if (suspends) arity + 1 else if (composable) arity + 1 + changeWords(arity + 1) else arity
 
     /** The JVM has one interface for all function types with more parameters than this. Its method takes them in an array. */
     val packs get() = inputs > 22
@@ -644,6 +617,7 @@ class FunctionClass(id: String, val arity: Int, private val family: Int, private
         f.returnStatus = ProtoBuf.ReturnValueStatus.MUST_USE
         f.stableNames = false
         f.isSuspend = suspends
+        if (composable) f.composition = Composition()
         f.params = params.dropLast(1).map { Param(it.name.lowercase(), it.type) }
         f.result = params.last().type
     }
@@ -656,8 +630,15 @@ class FunctionClass(id: String, val arity: Int, private val family: Int, private
     /** The same function type without what only a reference has. */
     fun simple(t: ClassType): ClassType = if (!reflective) t else ClassType(library.classOrNull((if (suspends) "kotlin/coroutines/SuspendFunction" else "kotlin/Function") + arity)!!, t.args, t.nullable, t.ext, contexts = t.contexts)
 
-    /** The function type behind a suspend function type: one more parameter for the continuation, and a result that can say that the call has suspended. */
+    /**
+     * The function type behind another kind of function type. One that suspends has one more parameter for the continuation, and
+     * a result that can say that the call has suspended. A composable one takes the composer and what is known about the arguments.
+     */
     fun plain(t: ClassType): ClassType {
+        if (composable) {
+            val added = listOf(library.classOrNull(COMPOSER_CLASS)!!.plain(false)) + List(changeWords(arity + 1)) { Builtins.int }
+            return ClassType(library.classOrNull("kotlin/Function$inputs")!!, t.args.dropLast(1) + added.map { Arg(Variance.INV, it) } + t.args.last(), t.nullable, t.ext, contexts = t.contexts)
+        }
         val continuation = ClassType(library.classOrNull("kotlin/coroutines/Continuation")!!, listOf(t.args.last()), false)
         return ClassType(library.classOrNull("kotlin/Function$inputs")!!, t.args.dropLast(1) + Arg(Variance.INV, continuation) + Arg(Variance.INV, Builtins.anyOrNull), t.nullable, t.ext, contexts = t.contexts)
     }

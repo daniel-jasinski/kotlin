@@ -235,6 +235,7 @@ internal class Pairs(private val module: Module) {
 
     private fun functions(e: FunctionSymbol, a: FunctionSymbol, view: Subst, of: Subst, inherited: Boolean, around: SourceClass?) {
         if (!e.isConstructor && !alike(view(e.result), of(a.result))) decline("actual function with another result")
+        if (e.composable != a.composable) decline("actual function that is composable on one side")
         if (e.isSuspend != a.isSuspend || e.isInfix && !a.isInfix || e.isInline && !a.isInline || e.isOperator && !a.isOperator) decline("actual function with other modifiers")
         if (e.params.size != a.params.size) return
         for ((i, x) in e.params.withIndex()) {
@@ -252,6 +253,7 @@ internal class Pairs(private val module: Module) {
 
     private fun properties(e: PropertySymbol, a: PropertySymbol, view: Subst, of: Subst, closed: Boolean) {
         if (!alike(view(e.type), of(a.type))) decline("actual property with another type")
+        if (e.composable != a.composable) decline("actual property that is composable on one side")
         if (e.isVar != a.isVar || e.isLateinit != a.isLateinit || e.isConst && !a.isConst) decline("actual property with other modifiers")
         if (e.isVar && !fits(e.setterVisibility, a.setterVisibility, closed)) decline("actual property with another visibility")
         if (e.contextParams.indices.any { e.contextParams[it].name != a.contextParams[it].name }) decline("actual property with other parameter names")

@@ -73,7 +73,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     protected fun later(check: () -> Unit) { afterwards.add(check) }
     protected val open = ArrayList<InferVar>()
 
-    protected abstract fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, contexts: Int, result: Type?, inlined: Boolean, inPlace: Boolean, suspends: Boolean): LambdaExpr
+    protected abstract fun lambda(n: Int, inputs: List<Type>?, receiver: Boolean, contexts: Int, result: Type?, inlined: Boolean, inPlace: Boolean, kind: LambdaKind): LambdaExpr
     protected abstract fun reference(n: Int, wanted: Type?): Expr?
 
     /** How a reference can stand where a type is asked for. */
@@ -559,6 +559,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val f = method.symbol
         if (f.typeParams.isNotEmpty()) return null
         if (f.contexts > 0) decline("functional interface with context parameters")
+        if (f.composable) decline("composable functional interface")
         val subst = (substOf(method.owner)).then(parameterOf(t))
         val inputs = listOfNotNull(f.receiver).plus(f.params.map { it.type }).map { Arg(Variance.INV, subst(it)) }
         if (inputs.size > (if (f.isSuspend) 21 else 22)) decline("large function type")
@@ -930,8 +931,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         if (ast.kind(e.node) != LAMBDA_EXPRESSION) decline("overload by lambda result")
         // K2 mixes up what the lambda gives with what a builder around it has found out.
         if (builders.isNotEmpty() && (args.map { it.expr } + all.flatMap { listOf(it.candidate.dispatch, it.candidate.receiver) }).any { it != null && it !is Deferred && infer.zonk(it.type).mentionsVar() }) decline("overload by lambda result")
-        class Shape(val inputs: List<Type>, val ext: Boolean, val suspends: Boolean, val inlined: Boolean, val once: Int) {
-            fun same(o: Shape) = inputs == o.inputs && ext == o.ext && suspends == o.suspends && inlined == o.inlined && once == o.once
+        class Shape(val inputs: List<Type>, val ext: Boolean, val kind: LambdaKind, val inlined: Boolean, val once: Int) {
+            fun same(o: Shape) = inputs == o.inputs && ext == o.ext && kind == o.kind && inlined == o.inlined && once == o.once
         }
         fun <T> tried(a: Applied, use: (Applied, ClassType) -> T): T {
             val m = infer.mark()
@@ -946,7 +947,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 val inputs = target.args.dropLast(1).map { input(it) }
                 if (inputs.any { it.mentionsVar() }) decline("overload by lambda result")
                 if (target.contexts > 0) decline("overload by the result of a lambda with context parameters")
-                Shape(inputs, target.ext, target.symbol.isSuspendFunction, expands(a.candidate.fn, slot), inPlace(a.candidate.fn, slot))
+                Shape(inputs, target.ext, target.symbol.lambdaKind, expands(a.candidate.fn, slot), inPlace(a.candidate.fn, slot))
             }
         }
         if (shapes.any { !it.same(shapes[0]) }) decline("overload by lambda result")
@@ -958,7 +959,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val literally = infer.literally
         val outer = open.size
         yielding = ast.child(ast.child(e.node, FUNCTION_LITERAL), BLOCK).let { if (it < 0) -1 else ast.last(it) }
-        val lambda = lambda(e.node, shape.inputs, shape.ext, 0, null, shape.inlined && !all[0].candidate.fn.params[all[0].slots[at]].crossinline, shape.once > 0, shape.suspends)
+        val lambda = lambda(e.node, shape.inputs, shape.ext, 0, null, shape.inlined && !all[0].candidate.fn.params[all[0].slots[at]].crossinline, shape.once > 0, shape.kind)
         e.early = Deferred.Early(lambda, start, flow, infer.literally != literally, open.subList(outer, open.size).toList())
         while (open.size > outer) open.removeLast()
         flow = before
@@ -1400,8 +1401,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             val early = p.expr.early
             val definite = p.expr.definite
             if (definite && (early != null || target == null || shape != null)) decline("lambda for an interface of Java with explicit type arguments")
-            val lambda = if (early != null) resolved(early, target!!) else if (target == null) lambda(n, null, false, 0, null, p.inlined, p.inPlace, false)
-            else lambda(n, target.args.dropLast(1).map { input(it) }, target.ext, target.contexts, output(target.args.last()).let { if (definite && it is FlexType) it.lower else it }, p.inlined, p.inPlace, target.symbol.isSuspendFunction)
+            val lambda = if (early != null) resolved(early, target!!) else if (target == null) lambda(n, null, false, 0, null, p.inlined, p.inPlace, LambdaKind.PLAIN)
+            else lambda(n, target.args.dropLast(1).map { input(it) }, target.ext, target.contexts, output(target.args.last()).let { if (definite && it is FlexType) it.lower else it }, p.inlined, p.inPlace, target.symbol.lambdaKind)
             if (definite) lambda.frame.result = output(target!!.args.last())
             if (target == null || shape != null) {
                 if (!infer.sub(lambda.type, wanted)) decline("type mismatch")

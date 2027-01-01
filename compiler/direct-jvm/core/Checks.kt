@@ -684,6 +684,7 @@ class Checks(private val module: Module) {
         for (m in above) {
             val g = m.symbol as FunctionSymbol
             if (g.isSuspend != f.isSuspend) decline("override of a suspend function")
+            if (g.composable != f.composable) decline("override of a composable function")
             if (g.hidden) decline("hidden member override")
         }
         if (f.isInline && f.isOverride) decline("inline override")
@@ -693,6 +694,7 @@ class Checks(private val module: Module) {
         // A field of Java, such as `size` in `HashMap`, is not a property that one of Kotlin could override.
         val above = overridden(c, p).filter { it.symbol.origin != Origin.JAVA || (it.symbol as PropertySymbol).getter != null }
         common(c, p, above)
+        if (above.any { it.symbol.composable != p.composable }) decline("override of a composable property")
         // A property and a function of a Java supertype can share an accessor.
         for (t in c.supertypes) for (accessor in listOfNotNull(p.getter?.name, p.setter?.name)) {
             if (t.symbol.allFunctions(accessor).any { it.symbol.origin == Origin.JAVA && it.symbol.params.size <= 1 }) decline("accidental override")
@@ -814,7 +816,15 @@ class Checks(private val module: Module) {
         if (file.imports.any { it !== i && !it.star && (it.alias ?: it.path.substringAfterLast('/')) == alias && it.path != i.path && module.classifierByPath(it.path) != null && module.classifierByPath(i.path) != null }) decline("conflicting imports")
     }
 
+    /** What the Compose plugin of K2 reports at the head of a composable function. */
+    private fun composable(f: FunctionSymbol) {
+        if (f.isSuspend) decline("composable suspend function")
+        if (f.jvmName == "main" && f.inputs.size < 2 && isUnit(f.result)) decline("composable main function")
+        if (f.isOperator && f.name == "setValue") decline("composable delegate")
+    }
+
     fun function(f: FunctionSymbol) {
+        if (f.composable) composable(f)
         val ast = f.file!!.ast
         val c = f.owner as SourceClass?
         val m = modifiers(ast, f.node, functionModifiers)

@@ -11,6 +11,16 @@ private const val RUNTIME = "kotlin/coroutines/jvm/internal/"
 
 /** `SuspendFunctionN`. For the JVM it is a `FunctionN+1` whose last parameter is the continuation. */
 internal val ClassSymbol.isSuspendFunction: Boolean get() = this is FunctionClass && suspends
+internal val ClassSymbol.isComposableFunction: Boolean get() = this is FunctionClass && composable
+
+/** K2 erases a type parameter with such a bound to a class that is not there. */
+internal fun checkBounds(all: List<Type>) { if (all.any { it.classType?.symbol?.isComposableFunction == true }) decline("bound that is a composable function type") }
+
+/** What calls a lambda, with the name of the function types for it. */
+enum class LambdaKind(val family: String) { PLAIN("kotlin/Function"), SUSPEND("kotlin/coroutines/SuspendFunction"), COMPOSABLE(COMPOSABLE_FUNCTION) }
+
+/** How a lambda is called that has this function type. */
+internal val ClassSymbol.lambdaKind: LambdaKind get() = if (isSuspendFunction) LambdaKind.SUSPEND else if (isComposableFunction) LambdaKind.COMPOSABLE else LambdaKind.PLAIN
 
 internal val FunctionSymbol.isIntercepted: Boolean get() = origin == Origin.KOTLIN && name == "suspendCoroutineUninterceptedOrReturn" && pack == "kotlin/coroutines/intrinsics"
 internal val PropertySymbol.isCoroutineContext: Boolean get() = origin == Origin.KOTLIN && name == "coroutineContext" && pack == "kotlin/coroutines"

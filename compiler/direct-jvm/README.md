@@ -4,9 +4,8 @@ This is a standalone research compiler for a subset of Kotlin/JVM. Keep
 the standard Kotlin compiler for builds: this one rejects many valid
 programs and can accept invalid ones. It does not run compiler plugins and
 has no diagnostics or incremental compilation. It does the work of the
-plugin for kotlinx.serialization itself, and that of the Compose plugin in
-modules without composable functions. "Gradle plugin" describes how a build
-tries it and falls back to the standard compiler.
+plugins for kotlinx.serialization and Compose itself. "Gradle plugin"
+describes how a build tries it and falls back to the standard compiler.
 
 There are two compilers here. `core` is the one under development, and
 "The core compiler" describes it. The older one resolves with `src` and
@@ -358,37 +357,56 @@ Gradle cache.
 
 ## Compose
 
-With `-Xplugin` and the jar of the Compose plugin, `core` accepts modules
-that have no composable code and use none. Like the serialization plugin,
-it goes by the name of the file and follows the plugin of Kotlin 2.5.0.
-What is left of the plugin's work in such a module are the marks that tell
-the Compose runtime which classes are stable: a field `$stable` and the
-annotation `StabilityInferred`. `core/Stability.kt` has the rules for
-them. A wrong mark would make the code of another module skip work that it
-has to do, so the marks have to be the same as those of K2. The compiler
-declines:
+With `-Xplugin` and the jar of the Compose plugin, `core` rewrites
+composable code as the plugin of Kotlin 2.5.0 does, and marks which classes
+are stable. Like the serialization plugin, it goes by the name of the file.
+The code runs and recomposes the same parts as with K2, but the groups and
+their keys differ. `core` has the work in these files:
 
-* a composable function, property, lambda or type in the module
-* a use of one from a library. A class can extend one with composable
-  members if it is no interface and they are not abstract
+* `Composing.kt`: the code of composable functions and lambdas, and the
+  calls in them
+* `ComposeSpots.kt`: what the code around a place asks of it, such as a
+  group for a branch
+* `ComposeRuntime.kt`: what the JVM sees of a composable function, and the
+  calls of the runtime
+* `Stability.kt`: the field `$stable` and the annotation
+  `StabilityInferred` of a class. A wrong mark would make the code of
+  another module skip work that it has to do, so the marks are those of K2
+
+The compiler declines:
+
+* what the plugin reports as an error, such as a composable call in a `try`
+* composable properties and delegates of the module, composable functional
+  interfaces, references to composable functions, annotated lambdas, and
+  defaults of a function that can be overridden
+* a composable lambda with 10, 19 or 20 parameters, and a type parameter
+  that is bound by a composable function type. K2 crashes for some of them,
+  or its code fails when it runs
 * a class whose mark depends on one without a mark. K2 writes code that
   reads the missing field and fails when it runs
 * a runtime that is too old for the plugin, and a class path without one
 * `stabilityConfigurationPath` and the options for metrics, reports,
   decoys and live literals
 
+It writes no source information and no trace markers, so tools such as a
+layout inspector or a system trace do not see the names of composable
+functions. It infers no targets either, for which K2 only warns.
+
 With both plugins the serializers get marks too. Those of generic classes
 depend on the order of the two `-Xplugin` options, as with K2.
 
 Run `bash compose.sh` from this directory to compile the programs in
 `testData/compose` with both compilers and to compare what they print and
-all marks. It also checks that marks are right after a change. It needs
-`runtime-desktop` 1.13.0 in the local Gradle cache, or the version that
-`COMPOSE` names.
+all marks. Those in `recomposition.kt` also tell what each change of the
+state runs again, and `rules.kt` has the valid and invalid programs of the
+plugin's own tests. `tests/compose/refused.txt` lists the valid ones that
+the compiler leaves to K2. The script also checks that an earlier output
+changes nothing. It needs `runtime-desktop` 1.13.0 in the local Gradle
+cache, or the version that `COMPOSE` names.
 
 K2 could compile 52 of 86 open-source modules around Compose in a test
-with the plugin. 35 of them have composable code, and the compiler
-declines them all. It accepts 14 of the other 17, with the marks of K2.
+with the plugin. 35 of them have composable code, and the compiler accepts
+24 of those, and 14 of the other 17.
 
 ## Gradle plugin
 
