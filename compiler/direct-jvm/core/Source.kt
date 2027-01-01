@@ -66,7 +66,7 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int, val fragment
             val alias = ast.child(n, IMPORT_ALIAS).let { if (it < 0) null else ast.name(it) }
             imports.add(Import(parts, alias, star, ast.line(ast.start(n))))
             val seen = alias ?: parts.substringAfterLast('/')
-            if (!star && !parts.startsWith("kotlin/") && (seen in ignoredAnnotations || seen in jvmAnnotations)) ast.foreign.add(seen)
+            if (!star && !parts.startsWith("kotlin/") && (seen in ignoredAnnotations || seen in jvmAnnotations) && !(seen in aliasable && names(parts, seen))) ast.foreign.add(seen)
             if (star && parts == "kotlinx/serialization") ast.foreign.add("Transient")
         }
         var custom: String? = null
@@ -91,6 +91,10 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int, val fragment
         facade = if (multifile != null) "${name}__$own" else name
         if (multifile != null) notes = emptyList()
     }
+
+    /** Whether the import is another name that a library has for the annotation of the standard library. */
+    private fun names(path: String, annotation: String): Boolean =
+        ((module.library.packageScope(path.substringBeforeLast('/', "")).alias(path.substringAfterLast('/'))?.target as? ClassType)?.symbol?.id == "kotlin/jvm/$annotation")
 
     fun path(n: Int): List<String> = when (ast.kind(n)) {
         REFERENCE_EXPRESSION -> listOf(ast.name(n))
@@ -1029,9 +1033,12 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         p.hidden = hides(ast, notes)
         if ("JvmName" in notes) decline("JVM annotation")
         annotate(p, ast, n)
+        // An extension has no field, and a getter that gives the property its type sees none. The name means whatever else has it there.
+        val extends = p.receiver != null
+        val elsewhere = extends || !initialized && !ast.has(n, TYPE_REFERENCE) && getter >= 0 && !ast.has(getter, TYPE_REFERENCE)
         p.hasField = !p.isExpect && !p.delegated && !p.explicitField && p.modality != Modality.ABSTRACT && owner?.kind != ClassKind.INTERFACE &&
-            (initialized || !p.customGetter || p.isVar && !hasBody(setter) || mentionsField(ast, getter, p.receiver != null) || mentionsField(ast, setter, p.receiver != null))
-        if (initialized && p.customGetter && !(p.isVar && !hasBody(setter)) && !mentionsField(ast, getter, p.receiver != null) && !mentionsField(ast, setter, p.receiver != null)) decline("initializer without a field")
+            (initialized || !p.customGetter || p.isVar && !hasBody(setter) || mentionsField(ast, getter, elsewhere) || mentionsField(ast, setter, extends))
+        if (initialized && p.customGetter && !(p.isVar && !hasBody(setter)) && !mentionsField(ast, getter, elsewhere) && !mentionsField(ast, setter, extends)) decline("initializer without a field")
         p.getterNode = getter
         if (getter >= 0 && contractCall(ast, ast.child(getter, BLOCK)) >= 0) p.contracted = lazy(LazyThreadSafetyMode.PUBLICATION) { file.bodies.contract(p) }
         p.setterNode = setter
@@ -1052,10 +1059,9 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         return p
     }
 
-    private fun mentionsField(ast: Ast, n: Int, extends: Boolean): Boolean {
+    private fun mentionsField(ast: Ast, n: Int, elsewhere: Boolean): Boolean {
         if (n < 0) return false
-        // An extension has no field, and the name means whatever else has it.
-        if (extends) return false
+        if (elsewhere) return false
         var found = false
         for (i in n until ast.next(n)) {
             if (ast.kind(i) in named && ast.name(i) == "field") decline("variable with the name of a backing field")
@@ -1107,6 +1113,9 @@ private val selections = KindSet(DOT_QUALIFIED_EXPRESSION, SAFE_ACCESS_EXPRESSIO
 private val ignoredAnnotations = setOf("Suppress", "OptIn", "UnsafeVariance", "Deprecated")
 private val fileSerials = setOf("UseSerializers", "UseContextualSerialization", "ContextualSerialization")
 private val jvmAnnotations = setOf("JvmName", "JvmStatic", "JvmField", "JvmOverloads", "Throws", "Synchronized", "Volatile", "Transient", "JvmInline", "JvmRecord", "JvmSynthetic", "JvmMultifileClass")
+
+/** Those that K2 knows by another name too, because it does not look for them before it resolves types. */
+private val aliasable = setOf("JvmStatic", "JvmField", "JvmOverloads", "JvmName", "JvmSynthetic")
 
 private val atomicNames = mapOf("load" to "get", "store" to "set", "exchange" to "getAndSet", "compareAndSet" to "compareAndSet", "fetchAndAdd" to "getAndAdd", "addAndFetch" to "addAndGet")
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compile programs that use the serialization plugin with both compilers and compare what they do.
-# Arguments are programs, by default all in testData/serialization. SERIALIZATION names the version of the library.
+# Arguments are programs, by default all in testData/serialization. SERIALIZATION names the version of the library, TARGET that of the JVM.
 set -euo pipefail
 programs=()
 for program in "$@"; do programs+=("$(realpath "$program")"); done
@@ -19,5 +19,5 @@ library=${SERIALIZATION_CP:-$(cached org.jetbrains.kotlinx/kotlinx-serialization
 "${compiler[@]}" -Werror -classpath "$KOTLIN_CP:core.jar" "$root/tests/serialization/Serial.kt" -d serial.jar & tool=$!
 "${compiler[@]}" -Werror -classpath "$stdlib:$library" "$root/testData/serialization/support/Support.kt" -d support.jar
 wait $tool
-java "${access[@]}" -Xmx4g -Dkotlin.environment.keepalive=true -Dplugin="$plugin" -Dlibraries="$out/support.jar:$stdlib:$library" \
+java "${access[@]}" -Xmx4g -Dkotlin.environment.keepalive=true -Dplugin="$plugin" -Dtarget="${TARGET:-25}" -Dlibraries="$out/support.jar:$stdlib:$library" \
     -cp "serial.jar:core.jar:frontend.jar:$KOTLIN_CP" SerialKt programs "$root/tests/serialization/refused.txt" "${programs[@]}"

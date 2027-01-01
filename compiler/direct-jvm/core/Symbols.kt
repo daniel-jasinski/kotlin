@@ -244,7 +244,34 @@ internal fun matches(f: FunctionSymbol, fs: Subst, g: FunctionSymbol, gs: Subst)
     if (f.params.size != g.params.size || f.typeParams.size != g.typeParams.size || (f.receiver == null) != (g.receiver == null)) return false
     if (f.contexts != g.contexts) return false
     if (f.origin == Origin.JAVA && g.origin == Origin.JAVA && f.jvmDesc != null && f.jvmDesc == g.jvmDesc && f.isStatic == g.isStatic && f.owner !== g.owner) return true
-    return sameParams(f, fs, g, gs)
+    return sameParams(f, fs, g, gs) && (f.typeParams.isEmpty() || if (f.origin == Origin.JAVA) sameErasure(f, g) else sameBounds(f, fs, g, Subst.of(g.typeParams, f.typeParams.map { it.type }).then(gs)))
+}
+
+/** Java overrides by erasure, where a parameter of the type of a type parameter is one of its first bound. */
+private fun sameErasure(f: FunctionSymbol, g: FunctionSymbol): Boolean = f.params.indices.all { i ->
+    val a = bareParam(f.params[i].type)
+    val b = bareParam(g.params[i].type)
+    a == null || b == null || a !in f.typeParams || b !in g.typeParams || firstBound(a) === firstBound(b)
+}
+
+private fun bareParam(t: Type): TypeParam? = when (t) {
+    is FlexType -> bareParam(t.lower)
+    is ParamType -> t.param
+    is InterType -> t.parts.firstNotNullOfOrNull { bareParam(it) }
+    is ClassType -> if (t.symbol.id == "kotlin/Array") t.args.singleOrNull()?.takeIf { it.variance != Variance.STAR }?.let { bareParam(it.type) } else null
+    else -> null
+}
+
+private fun firstBound(p: TypeParam): Any? = when (val b = p.bounds.firstOrNull()?.let { if (it is FlexType) it.lower else it }) {
+    null -> Builtins.any.symbol
+    is ClassType -> b.symbol
+    is ParamType -> firstBound(b.param)
+    else -> b
+}
+
+private fun sameBounds(f: CallableSymbol, fs: Subst, g: CallableSymbol, generic: Subst): Boolean = f.typeParams.indices.all { i ->
+    val bounds = g.typeParams[i].bounds.map { generic(it) }
+    f.typeParams[i].bounds.size == bounds.size && f.typeParams[i].bounds.all { b -> bounds.any { sameParam(fs(b), it) } }
 }
 
 internal fun sameParams(f: FunctionSymbol, fs: Subst, g: FunctionSymbol, gs: Subst): Boolean {
@@ -258,10 +285,7 @@ internal fun matchesProperty(f: PropertySymbol, fs: Subst, g: PropertySymbol, gs
     // A Java field hides a field, but no property.
     if (f.origin == Origin.JAVA && f.getter == null && (g.origin != Origin.JAVA || g.getter != null)) return false
     val generic = if (g.typeParams.size != f.typeParams.size) return false else Subst.of(g.typeParams, f.typeParams.map { it.type }).then(gs)
-    return f.inputs.indices.all { sameParam(fs(f.inputs[it]), generic(g.inputs[it])) } && f.typeParams.indices.all { i ->
-        val bounds = g.typeParams[i].bounds.map { generic(it) }
-        f.typeParams[i].bounds.size == bounds.size && f.typeParams[i].bounds.all { b -> bounds.any { sameParam(fs(b), it) } }
-    }
+    return f.inputs.indices.all { sameParam(fs(f.inputs[it]), generic(g.inputs[it])) } && sameBounds(f, fs, g, generic)
 }
 
 /** Parameter types agree for overriding when they are equal up to the uncertainty of a Java type. */

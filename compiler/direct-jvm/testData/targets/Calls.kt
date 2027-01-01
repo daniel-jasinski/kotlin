@@ -1,7 +1,10 @@
+import library.direct
 import library.plain
+import library.twice
 
 sealed interface Shape {
     object Point : Shape
 }
 
-fun use() = plain()
+// These stand beside inline functions, whose code the compiler must not copy here.
+fun use() = plain() + twice(direct)

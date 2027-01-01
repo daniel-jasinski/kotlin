@@ -9,10 +9,10 @@ wait $tools
 compile() {
     "${vm[@]}" -Doptions="-jvm-target=$1" -cp "self.jar:core.jar:frontend.jar:$KOTLIN_CP" SelfKt "$KOTLIN_CP:$out/library" "$2-$1" "$data/$2.kt" > "$2-$1.log" 2>&1
 }
-for target in 11 17 21; do
+for target in 1.8 11 17 21; do
     compile $target Calls || { cat Calls-$target.log; exit 1; }
     version=$(od -An -j7 -N1 -tu1 Calls-$target/CallsKt.class)
-    [[ $version -eq $((target + 44)) ]] || { echo "FAIL the class files for Java $target have version $version"; exit 1; }
+    [[ $version -eq $((${target#1.} + 44)) ]] || { echo "FAIL the class files for Java $target have version $version"; exit 1; }
 done
 for user in Function Getter Setter; do
     compile 21 $user || { cat $user-21.log; exit 1; }

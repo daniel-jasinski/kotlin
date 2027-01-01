@@ -86,9 +86,7 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
     }
 
     /** K2 does not copy code that is newer than the class files it writes. */
-    fun checkInlined(file: ClassFile) {
-        if (file.version > newest) decline("inline function for a newer JVM")
-    }
+    fun inlines(file: ClassFile): Boolean = file.version <= newest
 
     /** The library without the sources of a module, whose classes stay the same. */
     open val base: Library get() = this

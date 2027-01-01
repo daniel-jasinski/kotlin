@@ -162,7 +162,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     protected fun memberFunctions(receiver: Expr, name: String, viaSuper: Boolean = false): List<Candidate> {
         val t = infer.zonk(receiver.type)
         if (mayBeNull(t)) return emptyList()
-        return members(t, name) { c, n -> c.allFunctions(n) }
+        return membersOf(receiver, t, name) { c, n -> c.allFunctions(n) }
             .filter { (f, _) -> f.receiver == null && canSee(f, receiver) }.map { (f, owner) -> Candidate(f, owner, receiver, null, viaSuper) }
     }
 
@@ -438,13 +438,13 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     }
 
     /** The type that a value has without what the code before it has shown. */
-    protected fun plainType(e: Expr): Type? = when (e) { is GetLocal -> e.local.type; is ThisRef -> e.owner.self; else -> null }
+    protected fun plainType(e: Expr): Type? = when (e) { is GetLocal -> e.local.type; is ThisRef -> e.owner.self; is GetProp -> e.declared; else -> null }
 
     /** Members of a value. Those of its own type that the class it turned out to be does not inherit count as well. */
     protected fun <S : CallableSymbol> membersOf(e: Expr, t: Type, name: String, find: (ClassSymbol, String) -> List<Member<S>>): List<Pair<S, ClassType>> {
         val found = members(t, name, find)
         val plain = plainType(e)?.takeIf { it is ClassType && it.symbol.origin == Origin.SOURCE && !it.nullable && it != t } ?: return found
-        return found + members(plain, name, find).filter { (s, _) -> s.visibility == Visibility.PRIVATE && found.none { it.first === s } }
+        return found + members(plain, name, find).filter { m -> m.first.visibility == Visibility.PRIVATE && found.none { it.first === m.first || sameMember(it, m) } }
     }
 
     private fun extension(f: FunctionSymbol, receiver: Expr?): Candidate {
@@ -913,6 +913,9 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         return fitting.singleOrNull { !it.candidate.fn.lambdaOverload } ?: decline("overload by lambda result")
     }
 
+    /** The value of a lambda that chooses a function. What it leaves open is up to that function. */
+    protected var yielding = -1
+
     /** The flow after the arguments of the call at hand, where its lambdas start. */
     protected var afterArguments: Flow? = null
 
@@ -953,8 +956,11 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         val start = flow
         if (shape.once == 2) runsOnce(e.node)
         val literally = infer.literally
+        val outer = open.size
+        yielding = ast.child(ast.child(e.node, FUNCTION_LITERAL), BLOCK).let { if (it < 0) -1 else ast.last(it) }
         val lambda = lambda(e.node, shape.inputs, shape.ext, 0, null, shape.inlined && !all[0].candidate.fn.params[all[0].slots[at]].crossinline, shape.once > 0, shape.suspends)
-        e.early = Deferred.Early(lambda, start, flow, infer.literally != literally)
+        e.early = Deferred.Early(lambda, start, flow, infer.literally != literally, open.subList(outer, open.size).toList())
+        while (open.size > outer) open.removeLast()
         flow = before
         val result = lambda.frame.result!!
         if (builders.isNotEmpty() && infer.zonk(result).mentionsVar()) decline("overload by lambda result")
@@ -1055,12 +1061,13 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
      * postponed since [firstLambda]. A lambda is resolved as soon as its
      * inputs are known, because its result can determine other variables.
      */
-    protected fun complete(firstVar: Int, firstLambda: Int) {
-        if (open.size > firstVar || postponed.size > firstLambda) settle(firstVar, firstLambda)
+    protected fun complete(firstVar: Int, firstLambda: Int, loose: Boolean = false) {
+        if (open.size > firstVar || postponed.size > firstLambda) settle(firstVar, firstLambda, loose)
         if (open.isEmpty() && afterwards.isNotEmpty()) { val checks = ArrayList(afterwards); afterwards.clear(); for (check in checks) check() }
     }
 
-    private fun settle(firstVar: Int, firstLambda: Int) {
+    /** With [loose], what nothing determines stays open. */
+    private fun settle(firstVar: Int, firstLambda: Int, loose: Boolean) {
         while (true) {
             val ready = (firstLambda until postponed.size).firstOrNull { i -> inputsKnown(postponed[i]) }
             if (ready != null) {
@@ -1107,6 +1114,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                     else if (!infer.fix(first[0], infer.solve(first[0])!!)) decline("type mismatch")
                     continue
                 }
+                if (loose) { open.removeAll { it.fixed != null }; return }
                 // The lambda around the call can still determine these.
                 fun touches(v: InferVar) = (v.lowers + v.equals + v.uppers.drop(v.bounds)).any { building(it) } || builders.any { b -> b.fixed == null && (b.lowers + b.equals + b.uppers).any { mentions(infer.zonk(it), v) } }
                 if (!vars.all { touches(it) }) decline("not enough information to infer a type")
@@ -1440,6 +1448,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     private fun resolved(early: Deferred.Early, target: ClassType): LambdaExpr {
         val lambda = early.lambda
         val result = output(target.args.last())
+        open.addAll(early.open)
         // What only literals say can still become a number of another type.
         val given = lambda.frame.returned.map { infer.zonk(it) }.let { all -> if (infer.onlyLiterals(all)) infer.joinValues(all) else lambda.frame.result!! }
         if (!infer.sub(given, result)) decline("type mismatch")

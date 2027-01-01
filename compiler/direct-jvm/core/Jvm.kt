@@ -257,6 +257,7 @@ internal fun FunctionSymbol.binaryName(): String {
 internal const val LAMBDA = "kotlin/jvm/internal/Lambda"
 internal const val ENTRY_LIST = "Lkotlin/enums/EnumEntries;"
 internal const val ASSERTIONS_DISABLED = "${'$'}assertionsDisabled"
+internal const val BUILDER = "java/lang/StringBuilder"
 internal const val MARKER = "Lkotlin/jvm/internal/DefaultConstructorMarker;"
 
 /** The name of the instance method of a value class that stands for the static one, for what sees only the box. */

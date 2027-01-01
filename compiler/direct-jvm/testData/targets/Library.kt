@@ -6,6 +6,8 @@ fun plain() = cell
 
 inline fun twice(action: () -> Unit) { action(); action() }
 
+fun twice(number: Int) = 2 * number
+
 inline val <T> List<T>.head: T get() = this[0]
 
 var direct: Int

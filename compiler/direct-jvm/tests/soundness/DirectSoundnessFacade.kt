@@ -48,9 +48,10 @@ internal object K2Reference {
     private val verdicts = File(System.getProperty("direct.jvm.k2.verdicts")).also { it.mkdirs() }
     private val compiler = File(K2JVMCompiler::class.java.protectionDomain.codeSource.location.toURI())
     private val jars = ConcurrentHashMap<File, ByteArray>()
+    private const val BY_NAME = "-XXLanguage:+EnableNameBasedDestructuringShortForm"
 
     /** The options for K2, which takes no option for some features even when it has them anyway. */
-    private fun options(input: DirectInput) = input.options.filter { !it.startsWith("-XXLanguage:") }
+    private fun options(input: DirectInput) = input.options.mapNotNull { if (it == BY_NAME) "-Xname-based-destructuring=complete" else if (it.startsWith("-XXLanguage:")) null else it }
 
     /** The first error K2 reports, or null when it compiles the module. */
     fun rejection(input: DirectInput): String? {

@@ -276,8 +276,8 @@ class Deferred(val node: Int, override var type: Type) : Expr() {
     /** The code named the result of the Java interface, which cannot be null then. */
     var definite = false
 
-    /** A lambda whose result chose the function, with the flow [before] and [after] it. */
-    class Early(val lambda: LambdaExpr, val before: Flow, val after: Flow, val decided: Boolean)
+    /** A lambda whose result chose the function, with the flow [before] and [after] it, and what that function decides about the result. */
+    class Early(val lambda: LambdaExpr, val before: Flow, val after: Flow, val decided: Boolean, val open: List<InferVar>)
     var early: Early? = null
 }
 

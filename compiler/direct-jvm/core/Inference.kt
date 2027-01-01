@@ -38,6 +38,9 @@ class InferVar(val param: TypeParam, private val callee: CallableSymbol? = null)
 
     /** The types of the values themselves among the [lowers], once for each value. */
     val values = ArrayList<Type>(0)
+
+    /** Projected types of the result of a call, each followed by what it is as the argument of another call. */
+    val arguments = ArrayList<Type>(0)
     val type = VarType(this, false)
     override fun toString() = "_${param.name}"
 }
@@ -159,7 +162,13 @@ class Infer {
         if (bound && t !in v.derived) push(v.derived, t)
         push(v.uppers, t)
         if (at >= 0) return true
-        return v.lowers.indices.all { sub(v.lowers[it], t) } && v.equals.indices.all { sub(v.equals[it], t) }
+        // The result of a call is a value like any other when it is the argument itself.
+        val argument = depth == 1 && t is ClassType && t.mentionsVar()
+        fun given(low: Type): Type {
+            if (!argument || low !is ClassType || low.args.all { it.variance == Variance.INV }) return low
+            return captured(low.with(low.args.map { Arg(it.variance, it.type, it.name) }) { it }).also { push(v.arguments, low); push(v.arguments, it) }
+        }
+        return v.lowers.indices.all { sub(given(v.lowers[it]), t) } && v.equals.indices.all { sub(given(v.equals[it]), t) }
     }
 
     private fun exact(v: InferVar, t: Type): Boolean {
@@ -254,6 +263,7 @@ class Infer {
         if (b is InterType) return b.parts.all { sub(a, it) }
         if (a is InterType) return a.parts.any { part -> mark().let { m -> sub(part, b) || run { rollback(m); false } } }
         if (a is ClassType && a.symbol === Builtins.nothing.symbol) return !a.nullable || takesNull(b)
+        if (a is LitType && b is CapturedType && b.lower != null) return sub(a, b.lower!!)
         if (a is LitType) return !(a.nullable && !b.nullable) && b is ClassType && if (b.mentionsVar()) sub(a.default(), b) else a.fits(b)
         if (a is CapturedType) {
             if (b is CapturedType && b.arg === a.arg) return !a.nullable || b.nullable
@@ -503,8 +513,13 @@ class Infer {
         return agrees(v, t)
     }
 
+    private fun asArgument(v: InferVar, t: Type): Type {
+        for (i in v.arguments.indices step 2) if (v.arguments[i] == t) return v.arguments[i + 1]
+        return t
+    }
+
     private fun agrees(v: InferVar, t: Type): Boolean {
-        return v.lowers.indices.all { sub(v.lowers[it], t) } && v.uppers.indices.all { sub(t, v.uppers[it]) } && v.equals.indices.all { equal(v.equals[it], t) }
+        return v.lowers.indices.all { sub(v.lowers[it], t) } && v.uppers.indices.all { sub(asArgument(v, t), v.uppers[it]) } && v.equals.indices.all { equal(v.equals[it], t) }
     }
 
     /** Asks without leaving constraints behind. */

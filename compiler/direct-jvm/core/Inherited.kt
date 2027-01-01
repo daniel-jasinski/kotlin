@@ -204,7 +204,7 @@ internal fun ClassGen.delegated(c: SourceClass) {
                 // Java promises that these are not null, and here code of Kotlin relies on it.
                 if (promises) { var at = 1; for ((i, d) in paramDescs(own.desc).withIndex()) { if (!isPrimitive(raw(d)) && isPromised(copy.params[i].type)) check(g, at, copy.params[i].name); at += sizeOf(d) } }
                 if (!field.fieldStatic) g.load(OBJECT, 0)
-                g.mv.visitFieldInsn(if (field.fieldStatic) Opcodes.GETSTATIC else Opcodes.GETFIELD, field.fieldOwner, field.fieldName, fieldDesc(field))
+                g.field(field, false)
                 g.coerce(fieldDesc(field), "L${s.owner!!.jvmName};")
                 arguments(g, own.desc, target.desc, 1)
                 g.iface(s.owner!!.jvmName, target.name, target.desc)

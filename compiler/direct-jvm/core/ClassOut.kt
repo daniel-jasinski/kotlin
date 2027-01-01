@@ -51,6 +51,11 @@ internal class ClassOut(common: (String, String) -> String) : ClassVisitor(API) 
     private var componentCount = 0
     private val spare = ArrayList<Bytes>()
 
+    /** The members of other classes that the code uses, with their owners, if the class is for a JVM without nests. */
+    val foreign = HashSet<Pair<String, String>>(0)
+
+    fun use(owner: String, name: String, desc: String) { if (version < Opcodes.V11 && owner != this.name && !owner.startsWith("java/") && !owner.startsWith("kotlin/")) foreign.add(owner to name + desc) }
+
     override fun visit(version: Int, access: Int, name: String, signature: String?, superName: String?, interfaces: Array<out String>?) {
         this.version = version
         this.access = access
@@ -359,9 +364,13 @@ private class MethodOut(private val cls: ClassOut, private val access: Int, priv
     }
 
     override fun visitTypeInsn(opcode: Int, type: String) = code.wide(opcode, pool.classOf(type))
-    override fun visitFieldInsn(opcode: Int, owner: String, name: String, descriptor: String) = code.wide(opcode, pool.member(ConstantPool.FIELD, owner, name, descriptor))
+    override fun visitFieldInsn(opcode: Int, owner: String, name: String, descriptor: String) {
+        cls.use(owner, name, descriptor)
+        code.wide(opcode, pool.member(ConstantPool.FIELD, owner, name, descriptor))
+    }
 
     override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, isInterface: Boolean) {
+        cls.use(owner, name, descriptor)
         val m = pool.member(if (isInterface) ConstantPool.INTERFACE_METHOD else ConstantPool.METHOD, owner, name, descriptor)
         code.wide(opcode, m)
         if (opcode == Opcodes.INVOKEINTERFACE) { code.byte(pool.arguments[m] + 1); code.byte(0) }

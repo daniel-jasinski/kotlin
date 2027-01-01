@@ -251,6 +251,9 @@ class Ast(val file: String, val text: String, parsers: Parsers) : SyntaxSink {
 
     private var companions: HashMap<Int, Int>? = null
 
+    /** Whether [n] is a companion object that only the compiler has added. */
+    fun isAdded(n: Int): Boolean = companions?.containsValue(n) == true
+
     /** A node for a companion object that the source of the class at [n] does not have. */
     fun companion(n: Int): Int {
         val all = companions ?: HashMap<Int, Int>().also { companions = it }

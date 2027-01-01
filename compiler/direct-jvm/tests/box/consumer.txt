@@ -123,6 +123,7 @@ compiler/direct-jvm/testData/box/suspendMain.kt
 compiler/direct-jvm/testData/box/syntheticIsGetters.kt
 compiler/direct-jvm/testData/box/syntheticMembers.kt
 compiler/direct-jvm/testData/box/triesInLibraries.kt
+compiler/direct-jvm/testData/box/tryInLibraryFinally.kt
 compiler/direct-jvm/testData/box/valueClassesOfLibraries.kt
 compiler/testData/codegen/box/annotations/annotationWithDefaultArgInDifferentModule.kt
 compiler/testData/codegen/box/annotations/annotations0.kt
@@ -175,6 +176,7 @@ compiler/testData/codegen/box/callableReference/bound/genericBoundPropertyAsCros
 compiler/testData/codegen/box/callableReference/bound/kt44636_localExtension.kt
 compiler/testData/codegen/box/callableReference/equality/conversionCombinations.kt
 compiler/testData/codegen/box/callableReference/funInterfaceConstructor/funInterfaceConstructorEquality.kt
+compiler/testData/codegen/box/callableReference/function/genericCallableReferenceWithReifiedTypeParam.kt
 compiler/testData/codegen/box/callableReference/function/genericCallableReferencesWithNullableTypes.kt
 compiler/testData/codegen/box/callableReference/function/genericCallableReferencesWithOverload.kt
 compiler/testData/codegen/box/callableReference/inlineArrayConstructors.kt
@@ -961,6 +963,7 @@ compiler/testData/codegen/box/reflection/classLiterals/lambdaClass.kt
 compiler/testData/codegen/box/reflection/typeOf/arrayOfNullableReified.kt
 compiler/testData/codegen/box/reflection/typeOf/inNestedInline.kt
 compiler/testData/codegen/box/reflection/typeOf/intersectionType.kt
+compiler/testData/codegen/box/reflection/typeOf/localClass.kt
 compiler/testData/codegen/box/reflection/typeOf/multiModuleNullCheck.kt
 compiler/testData/codegen/box/reflection/typeOf/noReflect/typeReferenceEqualsHashCode.kt
 compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/insideInlineLambda_class.kt
@@ -969,6 +972,7 @@ compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/insideN
 compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/insideNonInlineLambda_indy.kt
 compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/recursiveBoundWithInline.kt
 compiler/testData/codegen/box/reflection/typeOf/nonReifiedTypeParameters/typeParameterFlags.kt
+compiler/testData/codegen/box/reflection/typeOf/typeOfCapturedStar.kt
 compiler/testData/codegen/box/regressions/internalTopLevelOtherPackage.kt
 compiler/testData/codegen/box/regressions/kt10143.kt
 compiler/testData/codegen/box/regressions/kt1528.kt

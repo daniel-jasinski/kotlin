@@ -47,17 +47,20 @@ processors that all of them share.
 `Options` reads the arguments of the K2 command line and declines each
 one that it does not follow:
 
-* `-jvm-target` from 11 to 25, `-Xjdk-release` for the same version, and
+* `-jvm-target` from 1.8 to 25, `-Xjdk-release` for the same version, and
   `-jdk-home` for a JDK with modules. Without them the compiler writes
   class files for Java 25 and sees the JDK it runs on.
 * `-jvm-default` with `enable` or `no-compatibility`, `-Xlambdas`,
   `-Xsam-conversions`, `-Xassertions`, and `-Xno-param-assertions` with
   its two siblings for calls and receivers.
 * `-progressive`, `-Xexplicit-api`, `-Xreturn-value-checker`,
-  `-Xconsistent-data-class-copy-visibility` and `-Xjsr305`. With
+  `-Xconsistent-data-class-copy-visibility`, `-Xcollection-literals`,
+  `-Xname-based-destructuring` and `-Xjsr305`. With
   `-Xjsr305=strict` it declines a library whose annotations have a
   nickname or a default of JSR 305.
 * `-opt-in` and `-Xfriend-paths`.
+* `-language-version` and `-api-version` with the version that the
+  language has anyway.
 * `-Xplugin` for the serialization plugin. "Serialization" has more.
 * `-Xmulti-platform` with `-Xfragments`, `-Xfragment-sources`,
   `-Xfragment-refines` and `-Xexpect-actual-classes`, which tell the
@@ -229,8 +232,9 @@ but not its exact bytes. The known differences are:
   inlined into it, but not those of the inline functions, which K2 names
   like `x$iv`. Some methods that no source code stands for, such as the
   constructor of a coroutine, have no names of parameters.
-* The classes of a file form a nest, so that nothing needs the `access$`
-  methods with which K2 reaches private members.
+* The classes of a file form a nest from Java 11 on, so that nothing needs
+  the `access$` methods with which K2 reaches private members. For an
+  older version they are there, but can have other names.
 * A class in the code of an inline function of the module is used where it
   is, unless it depends on a reified type argument. K2 makes another one
   for each call.
@@ -291,9 +295,8 @@ or a check for that type throws an `AbstractMethodError`, as with K2.
 
 A build can use the classes where K2's would go, with these limits:
 
-* The nests need Java 11, and so do class files with them. K2 does not
-  inline from a newer class file, so what uses the module has to target
-  Java 11 or later too.
+* K2 does not inline from a newer class file, so what uses the module has
+  to target the same version of Java or a later one.
 * No compiler plugin runs. The compiler declines a module with an
   `-Xplugin` option for any but the serialization plugin. The caller must
   not leave the option out for a module that needs a plugin: the plugin's
@@ -507,8 +510,8 @@ what the compiler supports.
 
 ## Target check
 
-Run `bash targets.sh` from this directory to compile for Java 11, 17 and
-21 against a library for Java 21. Code that inlines from it has to be
+Run `bash targets.sh` from this directory to compile for Java 8, 11, 17
+and 21 against a library for Java 21. Code that inlines from it has to be
 declined for an older target, as K2 rejects it.
 
 ## Thread check

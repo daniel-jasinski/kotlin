@@ -62,8 +62,8 @@ class Checks(private val module: Module) {
         val ast = c.file.ast
         val m = if (c.kind == ClassKind.ENUM_ENTRY) KindSet() else modifiers(ast, c.node, classModifiers)
         if (module.options.progressive && KW_INLINE in m) decline("inline class")
-        if (!c.isLocal && !c.anonymous && c.kind != ClassKind.ENUM_ENTRY) explicit(ast, c.node, c.visibility, c.published, c.outer as SourceClass?)
-        for (f in c.constructors) if (!f.primary && !c.isLocal) explicit(ast, f.node, f.visibility, f.published, c)
+        if (!c.isLocal && !c.anonymous && c.kind != ClassKind.ENUM_ENTRY && !ast.isAdded(c.node)) explicit(ast, c.node, c.visibility, c.published, c.outer as SourceClass?)
+        for (f in c.constructors) if (!f.primary && !c.isLocal) explicit(ast, f.node, f.visibility, f.published, c, c.modality == Modality.SEALED)
         if (c.isExpect) expected(c, m)
         cycle(c)
         expansive(c)
@@ -732,9 +732,17 @@ class Checks(private val module: Module) {
 
     // ---- callables ----
 
+    private fun isProgram(f: FunctionSymbol): Boolean {
+        if (f.name != "main" || f.visibility != Visibility.PUBLIC || f.receiver != null || f.typeParams.isNotEmpty() || f.result != Builtins.unit || listOf(KW_TAILREC, KW_INLINE, KW_EXTERNAL, KW_OPERATOR, KW_INFIX, KW_EXPECT, KW_ACTUAL).any { f.file!!.ast.modifier(f.node, it) }) return false
+        val type = f.inputs.let { if (it.isEmpty()) return true else it.singleOrNull() } as? ClassType ?: return false
+        return type.symbol.id == "kotlin/Array" && !type.nullable && type.args[0].let { it.variance != Variance.IN && it.variance != Variance.STAR && it.type == Builtins.string }
+    }
+
     fun file(file: SourceFile) {
         for (f in file.functions) for (g in module.ownFunctions(file.pack, f.name)) {
             if (f === g || f.visibility == Visibility.PRIVATE && g.visibility == Visibility.PRIVATE && g.file !== file) continue
+            // Each file can have a program of its own.
+            if (f.file !== g.file && isProgram(f) && isProgram(g)) continue
             // What bounds the type parameters can keep functions with the same parameters apart.
             if (if (f.typeParams.isEmpty() && g.typeParams.isEmpty()) overrides(f, Subst.NONE, g, Subst.NONE) || reordered(f, g) && sameCalls(f, g) else sameCalls(f, g)) decline("conflicting overloads")
         }

@@ -3,6 +3,9 @@ package org.jetbrains.kotlin.direct
 /** The mark of a declaration whose use is an error whatever the code around it says. */
 internal const val FORBIDDEN = "deprecated"
 
+/** The mark of an inline function from a class file that is newer than the ones to write. K2 does not copy its code. */
+internal const val NEWER = "newer"
+
 /**
  * The opt-in markers that the use of a declaration needs, by JVM name.
  *
@@ -162,7 +165,7 @@ internal fun optsInWithin(ast: Ast): Boolean = ast.annotations.any { a ->
         generateSequence(ast.parent(a)) { ast.parent(it) }.takeWhile { it >= 0 }.any { ast.kind(it) == BLOCK || ast.kind(it) == ANNOTATED_EXPRESSION }
 }
 
-private fun refuse(marker: String): Nothing = decline(if (marker == FORBIDDEN) "deprecated declaration" else "opt-in required: $marker")
+private fun refuse(marker: String): Nothing = decline(when (marker) { FORBIDDEN -> "deprecated declaration"; NEWER -> "inline function for a newer JVM"; else -> "opt-in required: $marker" })
 
 /** Whether the file, the code at [n] or a declaration around it opts in to a marker or has it. */
 private fun Module.optedIn(file: SourceFile, marker: String, n: Int): Boolean {

@@ -325,7 +325,7 @@ internal class SerialEmitter(private val out: FileEmitter, private val serials: 
     /** The function that hands out the serializer, in the companion object or in the object itself. */
     fun serializer(g: MethodGen) {
         if (keepsSerializer) {
-            g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, CACHED_SERIALIZER, LAZY)
+            own(g, CACHED_SERIALIZER, LAZY)
             g.iface("kotlin/Lazy", "getValue", "()Ljava/lang/Object;")
             g.type(Opcodes.CHECKCAST, KSERIALIZER)
         } else {
@@ -410,7 +410,7 @@ internal class SerialEmitter(private val out: FileEmitter, private val serials: 
 
     private fun child(i: Int, parameter: (Int) -> Push): Push {
         if (children.getOrNull(i) != null) return { g ->
-            g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, CHILDREN, "[$LAZY")
+            own(g, CHILDREN, "[$LAZY")
             g.int(i)
             g.op(Opcodes.AALOAD)
             g.iface("kotlin/Lazy", "getValue", "()Ljava/lang/Object;")
@@ -515,6 +515,9 @@ internal class SerialEmitter(private val out: FileEmitter, private val serials: 
 
     /** The parameters are the bits of what was read, the properties and one that tells the constructor from others. */
     private fun constructorOf(k: ClassSymbol): FunctionSymbol = serials.constructor(k as? SourceClass ?: decline("compiled superclass with a serializer"))
+
+    /** Reads a private static field of the class, where the code can be that of another one. */
+    private fun own(g: MethodGen, field: String, desc: String) { if (g.cls.name == name) g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, field, desc) else g.staticField(name, field, desc) }
 
     private fun constructor(gen: ClassGen) {
         val f = constructorOf(c)
@@ -859,7 +862,10 @@ internal class SerialEmitter(private val out: FileEmitter, private val serials: 
         for (slot in masks) g.load("I", slot)
         for ((i, slot) in values.withIndex()) g.load(descs[shape.masks + i], slot)
         g.op(Opcodes.ACONST_NULL)
-        g.special(name, "<init>", out.constructorDesc(f))
+        // Without nests the serializer does not reach what is private.
+        val marked = f.isHiddenConstructor && !out.nests
+        if (marked) g.op(Opcodes.ACONST_NULL)
+        g.special(name, "<init>", out.constructorDesc(f).let { if (marked) it.substringBefore(')') + MARKER + ")V" else it })
     }
 
     private fun writeValue(g: MethodGen, parameter: (Int) -> Push, descriptor: (MethodGen) -> Unit) {
@@ -900,7 +906,7 @@ internal class SerialEmitter(private val out: FileEmitter, private val serials: 
             g.iface(CODING + "Decoder", "decode" + e.method + "SerializableValue", "($READING)$OBJECT")
             g.coerce(OBJECT, d)
         }
-        g.static(name, "constructor-impl", "(${raw(d)})${raw(d)}")
+        g.valueConstructor(c.constructors.first { it.primary })
         g.static(name, "box-impl", "(${raw(d)})L$name;")
     }
 

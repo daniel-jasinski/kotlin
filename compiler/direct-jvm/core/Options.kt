@@ -4,8 +4,7 @@ import org.jetbrains.kotlin.config.LanguageFeature
 import org.jetbrains.kotlin.config.LanguageVersionSettingsImpl
 import java.nio.file.Path
 
-/** The classes of a file form a nest, which Java 11 introduced. */
-private const val OLDEST = 11
+private const val OLDEST = 8
 private const val NEWEST = 25
 
 /** What `assert` compiles to, by the name of the K2 option. */
@@ -60,6 +59,12 @@ class Options(internal val arguments: List<String> = emptyList()) {
     /** Whether each function tells its callers to use the result, unless it says something else. */
     val mustUse: Boolean
 
+    /** Whether `val (a, b)` takes the properties of these names and not the components. */
+    val destructuresByName: Boolean
+
+    /** Whether `[…]` can be more than the argument of an annotation, which also changes how it is resolved there. */
+    val literals: Boolean
+
     /** Whether the copy function of a data class is as visible as the constructor. */
     val hidesCopies: Boolean
 
@@ -88,6 +93,8 @@ class Options(internal val arguments: List<String> = emptyList()) {
         var oldDefaults: String? = null
         var explicitApi = false
         var mustUse = false
+        var literals = false
+        var byName = false
         var hidesCopies = false
         var strictJsr305 = false
         var parameters = true
@@ -107,13 +114,17 @@ class Options(internal val arguments: List<String> = emptyList()) {
                 "-Xsam-conversions" -> sams = scheme(value)
                 "-Xfriend-paths" -> value.split(',').filter { it.isNotEmpty() }.mapTo(friends) { ClassPath.key(Path.of(it)) }
                 "-jvm-target" -> target = java(value)
-                "-Xjdk-release" -> release = java(value)
+                "-Xjdk-release" -> release = java(if (value == "8") "1.8" else value)
                 "-jdk-home" -> jdk = ClassPath.key(Path.of(value))
                 "-Xassertions" -> assertions = Assertions.entries.find { it.name == value.uppercase().replace('-', '_') } ?: decline("option $argument")
                 "-jvm-default" -> defaults = value
                 "-Xjvm-default" -> oldDefaults = when (value) { "all" -> "no-compatibility"; "all-compatibility" -> "enable"; else -> decline("option $argument") }
                 "-Xexplicit-api" -> explicitApi = when (value) { "strict" -> true; "warning", "disable" -> false; else -> decline("option $argument") }
-                "-progressive" -> Unit
+                // A source that is in such a package is refused all the same.
+                "-progressive", "-Xallow-kotlin-package" -> Unit
+                "-Xcollection-literals" -> literals = true
+                "-Xname-based-destructuring" -> if (value == "complete") byName = true else (byOption[argument] ?: decline("option $argument")).forEach { feature(it, progressive) }
+                "-language-version", "-api-version" -> if (value != LanguageVersionSettingsImpl.DEFAULT.languageVersion.versionString) decline("option $argument")
                 // The checker itself only warns, and is there by default.
                 "-Xreturn-value-checker" -> mustUse = when (value) { "full" -> true; "check", "default" -> false; else -> decline("option $argument") }
                 "-Xconsistent-data-class-copy-visibility" -> hidesCopies = true
@@ -132,7 +143,11 @@ class Options(internal val arguments: List<String> = emptyList()) {
                 else -> {
                     val features = byOption[argument]
                     if (features != null) features.forEach { feature(it, progressive) }
-                    else if (argument.startsWith("-XXLanguage:")) argument.substringAfter(':').let { if (it == "+DataClassCopyRespectsConstructorVisibility") hidesCopies = true else feature(it, progressive) }
+                    else if (argument.startsWith("-XXLanguage:")) when (val flag = argument.substringAfter(':')) {
+                        "+DataClassCopyRespectsConstructorVisibility" -> hidesCopies = true
+                        "+EnableNameBasedDestructuringShortForm" -> byName = true
+                        else -> feature(flag, progressive)
+                    }
                     else if (name !in silent) decline("option $argument")
                 }
             }
@@ -151,6 +166,8 @@ class Options(internal val arguments: List<String> = emptyList()) {
         this.explicitApi = explicitApi
         this.progressive = progressive
         this.mustUse = mustUse
+        this.literals = literals
+        this.destructuresByName = byName
         this.hidesCopies = hidesCopies
         this.strictJsr305 = strictJsr305
         this.checksParameters = parameters
@@ -188,7 +205,7 @@ class Options(internal val arguments: List<String> = emptyList()) {
         return (made.values - leaf) + leaf
     }
 
-    private fun java(value: String): Int = value.toIntOrNull()?.takeIf { it in OLDEST..NEWEST } ?: decline("JVM target $value")
+    private fun java(value: String): Int = (if (value == "1.8") OLDEST else value.toIntOrNull()?.takeIf { it > OLDEST })?.takeIf { it <= NEWEST } ?: decline("JVM target $value")
 
     /** Whether a compiler plugin is that for kotlinx.serialization, going by the name of its file. */
     private fun isSerialization(jar: String): Boolean = Path.of(jar).fileName.toString().let { it.startsWith("kotlin-serialization") || it.startsWith("kotlinx-serialization-compiler-plugin") }

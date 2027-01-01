@@ -20,3 +20,4 @@ compiler/testData/codegen/boxInline/signature/typeParametersSubstitution.kt
 compiler/testData/codegen/boxInline/signature/typeParametersSubstitution2.kt
 compiler/testData/codegen/boxInline/suspend/enclodingMethod.kt
 compiler/testData/codegen/boxJvm/when/kt47475.kt
+compiler/testData/codegen/box/reflection/typeOf/localClass.kt

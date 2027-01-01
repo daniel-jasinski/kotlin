@@ -18,6 +18,7 @@ import org.jetbrains.org.objectweb.asm.tree.LookupSwitchInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MultiANewArrayInsnNode
 import org.jetbrains.org.objectweb.asm.tree.TableSwitchInsnNode
+import org.jetbrains.org.objectweb.asm.tree.TryCatchBlockNode
 import org.jetbrains.org.objectweb.asm.tree.TypeInsnNode
 import org.jetbrains.org.objectweb.asm.tree.VarInsnNode
 
@@ -758,7 +759,12 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         }
         // The interface receives its companion only after the companion's own initializer.
         if (c.companionObject && c.outer!!.isInterface && generateSequence(cls.symbol) { (it.outer ?: it.home?.owner) as SourceClass? }.any { it === c }) mv.visitFieldInsn(Opcodes.GETSTATIC, c.jvmName, "$\$INSTANCE", d)
-        else if (c.companionObject) mv.visitFieldInsn(Opcodes.GETSTATIC, c.outer!!.jvmName, c.name, d)
+        else if (c.companionObject) {
+            val outer = c.outer!!
+            val isHidden = !out.nests && c.visibility == Visibility.PRIVATE && c.origin == Origin.SOURCE && !outer.isInterface && outer.jvmName != cls.name
+            if (isHidden) through(outer.jvmName, false, Access(Opcodes.GETSTATIC, outer.jvmName, c.name, d, "()$d", suffix = "\$p"))
+            else mv.visitFieldInsn(Opcodes.GETSTATIC, outer.jvmName, c.name, d)
+        }
         else mv.visitFieldInsn(Opcodes.GETSTATIC, c.jvmName, "INSTANCE", d)
         return d
     }
@@ -865,7 +871,11 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         val holder = if (owner == null && visibility == Visibility.PRIVATE) s.home else s.jvmOwner
         fun call(opcode: Int, holder: String, itf: Boolean, by: ClassSymbol?) {
             if (owner == null && hidden(s, visibility)) through(s.home, false, Access(opcode, holder, name, desc, desc))
-            else if (by == null || by === cls.symbol) mv.visitMethodInsn(opcode, holder, name, desc, itf)
+            else if (by == null || by === cls.symbol) {
+                // Before there were nests, this was the only way to call a private method.
+                val isOwn = !out.nests && visibility == Visibility.PRIVATE && opcode != Opcodes.INVOKESTATIC && s.origin == Origin.SOURCE
+                if (isOwn) special(cls.name, name, desc, itf) else mv.visitMethodInsn(opcode, holder, name, desc, itf)
+            }
             else through(by.jvmName, by.isInterface, Access(opcode, holder, name, desc, if (opcode == Opcodes.INVOKESTATIC) desc else "(L${by.jvmName};" + desc.substring(1), itf))
         }
         if (static != null) return call(Opcodes.INVOKESTATIC, static.jvmName, static.isInterface, caller)
@@ -943,16 +953,28 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
     private fun holder(s: CallableSymbol, visibility: Visibility, on: Expr?): ClassSymbol? = caller(s, visibility, on)
         ?: cls.symbol?.takeIf { visibility == Visibility.PROTECTED && s.owner!!.jvmName.substringBeforeLast('/', "") != cls.name.substringBeforeLast('/', "") }
 
-    /** Whether the member is private in another file, where an inline function has taken this code from. */
-    private fun hidden(s: CallableSymbol, visibility: Visibility): Boolean = visibility == Visibility.PRIVATE && s.origin == Origin.SOURCE && (s.file ?: (s.owner as? SourceClass)?.file) !== cls.file
+    /** Whether the member is private in another nest, or in another class if there are none. An inline function can have taken this code from another file. */
+    private fun hidden(s: CallableSymbol, visibility: Visibility): Boolean {
+        if (visibility != Visibility.PRIVATE || s.origin != Origin.SOURCE) return false
+        if (!out.nests) return (if (s is PropertySymbol && s.hasField && s.getter == null) s.fieldOwner else s.owner?.jvmName ?: s.home) != cls.name
+        return (s.file ?: (s.owner as? SourceClass)?.file) !== cls.file
+    }
 
     private fun through(by: String, itf: Boolean, a: Access) = static(by, out.accessor(by, a), a.full, itf)
 
+    /** Reads the private static field of another class in the same nest. */
+    fun staticField(owner: String, field: String, desc: String) {
+        if (out.nests) return mv.visitFieldInsn(Opcodes.GETSTATIC, owner, field, desc)
+        through(owner, false, Access(Opcodes.GETSTATIC, owner, field, desc, "()$desc", suffix = "\$cp"))
+    }
+
     /** Reads or writes a field, whose instance is on the stack. [by] is the class that has to do it. */
-    private fun field(p: PropertySymbol, write: Boolean, by: ClassSymbol?) {
+    fun field(p: PropertySymbol, write: Boolean, by: ClassSymbol? = null) {
         val d = fieldDesc(p)
         val opcode = if (p.fieldStatic) if (write) Opcodes.PUTSTATIC else Opcodes.GETSTATIC else if (write) Opcodes.PUTFIELD else Opcodes.GETFIELD
-        val hidden = hidden(p, if (write) p.setterVisibility else p.visibility)
+        // The field of a property in a companion object can be in the class around it.
+        val isApart = !out.nests && p.origin == Origin.SOURCE && p.fieldOwner != cls.name && !p.isConst && !p.jvmField && !(p.isLateinit && p.setterVisibility != Visibility.PRIVATE)
+        val hidden = isApart || hidden(p, if (write) p.setterVisibility else p.visibility)
         val holder = if (hidden) p.fieldOwner else by?.jvmName
         if (holder == null || holder == cls.name) return mv.visitFieldInsn(opcode, p.fieldOwner, p.fieldName, d)
         if (hidden && p.owner?.isInterface == true) decline("private field of an interface")
@@ -1472,8 +1494,15 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             masks(e.args, f.params)
             op(Opcodes.ACONST_NULL)
             static(c.jvmName, "constructor-impl\$default", defaultDesc(f, desc))
-        } else static(c.jvmName, "constructor-impl", desc)
+        } else valueConstructor(f)
         return desc.substringAfter(')')
+    }
+
+    /** Calls a constructor of a value class with the arguments on the stack. */
+    fun valueConstructor(f: FunctionSymbol) {
+        val holder = f.owner!!.jvmName
+        val desc = f.desc()
+        if (hidden(f, f.visibility)) through(holder, false, Access(Opcodes.INVOKESTATIC, holder, "constructor-impl", desc, desc)) else static(holder, "constructor-impl", desc)
     }
 
     /** Pushes the arguments of a constructor and invokes it. The uninitialized instance is already on the stack. */
@@ -1867,6 +1896,19 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             else for (part in text.chunked(21000)) { recipe.append('\u0002'); constants.add(part) }
             text.clear()
         }
+        // The pieces are computed and added one by one.
+        fun append(d: String) = virtual(BUILDER, "append", "($d)L$BUILDER;")
+        fun add() {
+            if (text.length == 1) { int(text[0].code); append("C") } else for (part in text.chunked(21000)) { mv.visitLdcInsn(part); append("Ljava/lang/String;") }
+            text.clear()
+        }
+        fun start() {
+            type(Opcodes.NEW, BUILDER)
+            op(Opcodes.DUP)
+            special(BUILDER, "<init>", "()V")
+            held.add(Held("L$BUILDER;"))
+        }
+        if (!out.joins && parts.any { !(it is Const && it.value == null) && Constants.value(it) == null }) start()
         fun join() {
             if (constants.size > 200) decline("long string constant")
             val bootstrap = Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/StringConcatFactory", "makeConcatWithConstants",
@@ -1879,7 +1921,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             if (value != null) { text.append(value); continue }
             // K2 loses the class of the value and shows what it wraps.
             if (x is Cast && isMarked(desc(x.value.type))) decline("cast of a value class in a string")
-            flush()
+            if (out.joins) flush() else add()
             val t = settled(x.type)
             // K2 shows what the value wraps, as if there were no class.
             val bare = isGenericValue(t) && valueType(t)?.symbol?.id !in unsignedIntegers
@@ -1891,6 +1933,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             // The text of a value class comes from a function of the class, which runs at once.
             if (isMarked(own) && t.classType?.symbol?.id !in unsignedIntegers) { static("java/lang/String", "valueOf", "($OBJECT)Ljava/lang/String;"); d = "Ljava/lang/String;" }
             params.append(d)
+            if (!out.joins) { append(if (d == "B" || d == "S") "I" else d); continue }
             recipe.append('\u0001')
             held.add(Held(d))
             slots += sizeOf(d)
@@ -1904,7 +1947,8 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
             }
         }
         if (params.isEmpty() && (text.length <= 21845 || text.toString().toByteArray().size <= 65535)) mv.visitLdcInsn(text.toString())
-        else { flush(); join() }
+        else if (out.joins) { flush(); join() }
+        else { if (params.isEmpty()) start(); add(); virtual(BUILDER, "toString", "()Ljava/lang/String;"); held.removeLast() }
         return "Ljava/lang/String;"
     }
 
@@ -2889,7 +2933,16 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
         private val end = Mark()
 
         /** What a lambda has to do to leave each `try` of the function. */
-        private val scopes = node.tryCatchBlocks.map { t -> TryScope(null, env, if (t.type != null) null else ({ val inner = code.finally(t); part(inner.first, inner.last + 1, HashMap()) })) }
+        private val scopes = node.tryCatchBlocks.map { t -> TryScope(null, env, if (t.type != null) null else ({ finallyOf(t) })) }
+
+        /** Runs the `finally` block of [t] once more. */
+        private fun finallyOf(t: TryCatchBlockNode) {
+            val inside = code.finally(t)
+            val labels = HashMap<LabelNode, Mark>()
+            part(inside.first, inside.last + 1, labels)
+            fun label(n: LabelNode) = labels[n] ?: decline("try in a finally block of an inline function")
+            for (b in node.tryCatchBlocks) if (node.instructions.indexOf(b.start) in inside) mv.visitTryCatchBlock(label(b.start), label(b.end), label(b.handler), b.type)
+        }
 
         fun write() {
             val labels = HashMap<LabelNode, Mark>()
@@ -3008,6 +3061,7 @@ internal class MethodGen(val cls: ClassGen, val mv: MethodVisitor, var env: Env,
                                 if (gone(callee)) {
                                     for (k in 0 until frame.stackSize - arity - 1) if (!gone(frame.getStack(k))) held.add(Held(stackDesc(frame.getStack(k).type)))
                                     val lambda = lambdas.getValue((callee as ParamValue).slot)
+                                    if (until != count && node.tryCatchBlocks.any { i in node.instructions.indexOf(it.start) until node.instructions.indexOf(it.end) && node.instructions.indexOf(it.start) >= from }) decline("call of a parameter within a try in a finally block")
                                     within(i) { if (lambda.lambda.frame.suspends) { op(Opcodes.POP); invokeExpanded(lambda, arity - 1) } else invokeExpanded(lambda, arity) }
                                     while (held.size > outer) held.removeLast()
                                     continue

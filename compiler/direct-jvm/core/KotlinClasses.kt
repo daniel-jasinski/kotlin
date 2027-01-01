@@ -248,7 +248,7 @@ class ProtoSource(
                 symbol.jvmName = held?.name ?: signature.name
                 symbol.jvmDesc = held?.desc ?: desc
                 symbol.body = file.name
-                if (symbol.isInline) library.checkInlined(file)
+                if (symbol.isInline && !library.inlines(file)) symbol.optIn = symbol.optIn + NEWER
                 (held ?: file.method(signature.name, desc))?.let { m ->
                     annotate(symbol, m.annotations)
                     if (m.annotations.any { it.desc == static }) symbol.traits = Traits().also { it.static = true }
@@ -322,9 +322,12 @@ class ProtoSource(
                 symbol.body = file.name
             }
         }
-        if (symbol.isInline || p.hasSetterFlags() && Flags.IS_INLINE_ACCESSOR.get(p.setterFlags)) library.checkInlined(file)
         if (signature.hasSetter()) symbol.setter = accessor(file, signature.setter)
         for (a in listOfNotNull(symbol.getter, symbol.setter)) a.optIn = file.method(a.base, a.desc!!)?.annotations?.let(::optIn).orEmpty()
+        if (!library.inlines(file)) {
+            if (symbol.isInline) symbol.getter!!.let { it.optIn += NEWER }
+            if (p.hasSetterFlags() && Flags.IS_INLINE_ACCESSOR.get(p.setterFlags)) symbol.setter?.let { it.optIn += NEWER }
+        }
         val own = if (signature.hasSyntheticMethod()) file.method(names.getString(signature.syntheticMethod.name), names.getString(signature.syntheticMethod.desc)) else null
         if (own != null) annotate(symbol, own.annotations)
         if (owner?.isObject == true) for (a in listOfNotNull(symbol.getter, symbol.setter))

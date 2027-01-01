@@ -20,6 +20,7 @@ private class Program(val name: String, val folder: Path, val modules: List<Modu
 private const val OK = "OK"
 
 private val libraries = System.getProperty("libraries").split(File.pathSeparator).map(Path::of)
+private val target = System.getProperty("target")
 private val plugin = "-Xplugin=" + System.getProperty("plugin")
 
 /**
@@ -108,7 +109,7 @@ private fun stock(program: Program, module: Module, side: String, out: Path): St
     val messages = ByteArrayOutputStream()
     val code = PrintStream(messages).use {
         K2JVMCompiler().exec(
-            it, "-no-stdlib", "-no-reflect", "-jvm-target", "25", "-nowarn", "-module-name", module.name, plugin,
+            it, "-no-stdlib", "-no-reflect", "-jvm-target", target, "-nowarn", "-module-name", module.name, plugin,
             "-classpath", path(program, module, side).joinToString(File.pathSeparator), "-d", out.toString(), *module.files.map(Path::toString).toTypedArray(),
         )
     }
@@ -119,7 +120,7 @@ private val compilers = ThreadLocal.withInitial { DirectCompiler() }
 
 private fun direct(program: Program, module: Module, side: String, out: Path): String? = try {
     Files.createDirectories(out)
-    for ((name, bytes) in compilers.get().compile(path(program, module, side), module.name, module.files, Options(listOf(plugin)))) {
+    for ((name, bytes) in compilers.get().compile(path(program, module, side), module.name, module.files, Options(listOf("-jvm-target=$target", plugin)))) {
         val file = out.resolve(name)
         Files.createDirectories(file.parent)
         Files.write(file, bytes)

@@ -487,7 +487,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
         val c = type.classType?.takeIf { !it.nullable }?.symbol ?: decline("annotation argument type")
         val element = elementOf(type as ClassType)
         if (ast.kind(n) == COLLECTION_LITERAL_EXPRESSION) {
-            if (element == null) decline("annotation argument")
+            if (element == null || module.options.literals) decline("annotation argument")
             val items = ArrayList<Any>()
             ast.each(n) { items.add(value(file, it, element, scope)) }
             return items
@@ -498,7 +498,8 @@ internal class Annotations(private val module: Module, private val resolver: (So
             val call = if (ast.kind(n) == DOT_QUALIFIED_EXPRESSION) ast.last(n) else n
             if (ast.kind(call) != CALL_EXPRESSION || ast.has(call, LAMBDA_ARGUMENT)) decline("annotation argument")
             val path = (if (call == n) emptyList() else file.path(ast.first(n))) + file.path(ast.first(call))
-            val found = path.drop(1).fold(module.classifier(path.firstOrNull() ?: decline("annotation argument"), scope)) { of, name -> (of as? ClassSymbol)?.nested(name) }
+            val first = module.classifier(path.firstOrNull() ?: decline("annotation argument"), scope)
+            val found = if (first == null) module.classifierByPath(path.joinToString("/")) else path.drop(1).fold(first) { of: Any?, name -> (of as? ClassSymbol)?.nested(name) }
             if (found !== c || taken(file, n, path[0])) decline("annotation argument")
             // Nothing keeps the type arguments.
             val given = ast.children(ast.child(call, TYPE_ARGUMENT_LIST), TYPE_PROJECTION).map {

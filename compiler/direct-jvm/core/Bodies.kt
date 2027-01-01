@@ -183,7 +183,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (branches(n)) alike(n)
         val vars = open.size
         val lambdas = postponed.size
-        val e = resolve(n, expected, expected == null && (part || branches(n)) || number && expected?.mentionsVar() == true)
+        val loose = expected == null && !part && n == yielding
+        if (loose) yielding = -1
+        val e = resolve(n, expected, expected == null && (part || loose || branches(n)) || number && expected?.mentionsVar() == true)
         if (e is Qualifier) return settle(instance(e, true))
         if (e is Deferred) {
             val sam = interfaceOf(expected)
@@ -203,8 +205,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         if (part && unknown(e, lambdas) || number && literal(e, lambdas)) return e
         if (part) decided = fromLiterals(e.type)
-        complete(vars, lambdas)
-        return settle(e)
+        complete(vars, lambdas, loose)
+        return if (loose && infer.zonk(e.type).mentionsVar()) e else settle(e)
     }
 
     /** The function type for the functional interface that is [expected] of a lambda which is no argument. A reference does not become one there. */
@@ -771,12 +773,23 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return Block(body, Builtins.unit)
     }
 
+    /** The bracket that opens the names of a destructuring declaration. */
+    private fun opener(n: Int): Char {
+        var at = ast.start(n)
+        while (ast.text[at] != '(' && ast.text[at] != '[') at = when {
+            ast.text.startsWith("//", at) -> ast.text.indexOf('\n', at)
+            ast.text.startsWith("/*", at) -> decline("comment in a destructuring declaration")
+            else -> at + 1
+        }
+        return ast.text[at]
+    }
+
     private fun components(n: Int, holder: Local, isVar: Boolean, body: MutableList<Expr>) {
         var i = 0
         val entries = ast.children(n, DESTRUCTURING_DECLARATION_ENTRY)
-        // `(val a, val b)` takes the properties of these names. `val (a, b)`, `val [a, b]` and `[val a, val b]` go by position.
+        // `(val a, val b)` takes the properties of these names. `val [a, b]` and `[val a, val b]` go by position, and so does `val (a, b)` unless an option says otherwise.
         val full = entries.any { ast.has(it, KW_VAL) || ast.has(it, KW_VAR) }
-        val named = full && ast.text.substring(ast.start(n), ast.start(entries[0])).trimEnd().endsWith('(')
+        val named = (full || module.options.destructuresByName) && opener(n) == '('
         for (entry in entries) {
             i++
             if (full != (ast.has(entry, KW_VAL) || ast.has(entry, KW_VAR)) || full && (ast.has(n, KW_VAL) || ast.has(n, KW_VAR)) || !named && ast.has(entry, EQ) || ast.has(entry, MODIFIER_LIST)) decline("destructuring form")
@@ -785,9 +798,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (unused && named && !ast.has(entry, EQ)) decline("destructuring form")
             val from = GetLocal(holder, holder.type)
             val source = if (ast.has(entry, EQ)) ast.last(entry).also { if (ast.kind(it) != REFERENCE_EXPRESSION) decline("destructuring form") } else entry
-            val value = if (named) selectName(from, ast.name(source)) else tryOperator("component$i", from, emptyList()) ?: decline("missing component")
             val typeNode = ast.child(entry, TYPE_REFERENCE)
-            val type = if (typeNode >= 0) typeAt(typeNode) else inferredType(value)
+            val declared = if (typeNode >= 0) typeAt(typeNode) else null
+            val value = if (named) selectName(from, ast.name(source)) else tryOperator("component$i", from, emptyList(), expected = declared) ?: decline("missing component")
+            val type = declared ?: inferredType(value)
             convertOrDecline(value, type)
             // Nothing calls the component, but the call has to be valid.
             if (unused && !named) {
@@ -1109,6 +1123,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             val inside = ArrayList<Expr>()
             val names = ast.child(parameter, DESTRUCTURING_DECLARATION)
             val typeNode = ast.child(parameter, TYPE_REFERENCE)
+            if (ast.has(parameter, KW_VAL) || ast.has(parameter, KW_VAR)) decline("loop parameter with val or var")
             ast.each(ast.child(parameter, MODIFIER_LIST)) { if (ast.kind(it) != ANNOTATION_ENTRY || annotationName(ast, it) != "Suppress") decline("loop parameter modifier") }
             if (names >= 0) {
                 val holder = Local("\$destruct", inferredType(element), false).also { it.owner = frame }
@@ -3529,7 +3544,14 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val type = joined(listOf(first, b), expected, elvis = true)
         val value: Expr = If(Equals(GetLocal(l, l.type), Const(null, Builtins.nothingOrNull), true, true), first, b, type)
         out.add(value)
-        return Block(out, type).also { it.elvis = b.type != Builtins.nothing }
+        return Block(out, type).also { e ->
+            e.elvis = b.type != Builtins.nothing
+            // `a?.b() ?: false` is only true if `a` is there.
+            val other = (b.real as? Const)?.value as? Boolean ?: return@also
+            if (flow.dead || present.dead) return@also
+            val told = flow.learn(present.since(flow))
+            if (other) e.no = told else e.yes = told
+        }
     }
 
     private fun prefix(n: Int, expected: Type?): Expr {
@@ -3689,7 +3711,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         open.addAll(f.held)
         flow = flow.join(f.exit)
-        if (result == null) f.returned.filter { infer.zonk(it).mentionsVar() }.let { open ->
+        // Here the function around the lambda, which it is there to choose, decides.
+        val yields = result == null && f.returned.size == 1 && infer.builders.isEmpty() && infer.zonk(f.returned[0]).mentionsVar()
+        if (yields) f.result = f.returned[0]
+        else if (result == null) f.returned.filter { infer.zonk(it).mentionsVar() }.let { open ->
             // What one result leaves open follows from the others.
             if (open.isNotEmpty()) {
                 f.returned.removeAll(open)
@@ -3698,7 +3723,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
                 if (known is LitType || open.any { !infer.sub(it, known) }) decline("type mismatch")
             }
         }
-        if (result == null) f.result = infer.approximate(infer.joinValues(f.returned.map { infer.approximate(infer.zonk(it), true) }), true).let { if (it is LitType) it.default() else it }
+        if (result == null && !yields) f.result = infer.approximate(infer.joinValues(f.returned.map { infer.approximate(infer.zonk(it), true) }), true).let { if (it is LitType) it.default() else it }
         // One `return` without a value makes the lambda return Unit, and then no other can have one.
         if (f.bare && (f.explicit.any { infer.zonk(it) != Builtins.unit } || infer.zonk(f.result!!).let { it !is VarType && it != Builtins.unit })) decline("lambda returns a value or none")
         f.body = if (setup.isEmpty()) body else Block(setup + body, body.type)
@@ -3863,8 +3888,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
             if (e is Qualifier) {
                 val c = e.symbol ?: decline("package class literal")
                 checkUse(c)
-                if (c.id == "kotlin/Array") decline("array class literal")
-                return literal(e.alias?.let { a -> module.instantiate(a, a.params.map { Arg(Variance.STAR, Builtins.anyOrNull) }, scope, file) as? ClassType ?: decline("class literal of an alias") } ?: if (c.params.isEmpty()) c.plain(false) else ClassType(c, c.params.map { Arg(Variance.STAR, Builtins.anyOrNull) }, false))
+                return literal(e.alias?.let { a -> module.instantiate(a, a.params.map { Arg(Variance.STAR, Builtins.anyOrNull) }, scope, file) as? ClassType ?: decline("class literal of an alias") } ?: if (c.id == "kotlin/Array") ClassType(c, listOf(Arg(Variance.STAR, Builtins.anyOrNull)), false) else if (c.params.isEmpty()) c.plain(false) else ClassType(c, c.params.map { Arg(Variance.STAR, Builtins.anyOrNull) }, false))
             }
             return bound(e, kClass)
         }

@@ -95,9 +95,7 @@ internal class InlineCode(val owner: String, val node: MethodNode) {
         val depth = list[start - 1].constant
         if (!isFinallyMarker(list[start]) || depth == null) decline("finally block of an inline function")
         val end = (start until list.size()).firstOrNull { isFinallyMarker(list[it]) && (list[it] as MethodInsnNode).name == "finallyEnd" && list[it - 1].constant == depth } ?: decline("finally block of an inline function")
-        val inside = start + 1..end - 2
-        if (node.tryCatchBlocks.any { list.indexOf(it.start) in inside }) decline("try in a finally block of an inline function")
-        return inside
+        return start + 1..end - 2
     }
 
     /** The class of the lambda or reference that a `$default` method takes for the omitted parameter in [slot], or null if its default is something else. */
