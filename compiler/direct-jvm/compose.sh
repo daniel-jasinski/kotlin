@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Compile programs with the Compose plugin with both compilers and compare what they do, what they recompose and how the classes are marked.
-# Arguments are programs, by default all in testData/compose. COMPOSE names the version of the library, TARGET that of the JVM.
+# Arguments are programs, by default all in testData/compose, or `--random`, a seed and a number for that many random ones. COMPOSE names the version of the library, TARGET that of the JVM.
 set -euo pipefail
 programs=()
+random=()
+if [[ ${1:-} == --random ]]; then random=("${2:?a seed}" "${3:?a number of programs}"); shift 3; fi
 for program in "$@"; do programs+=("$(realpath "$program")"); done
 source "$(dirname "$0")/build.sh"
 cache=${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1
@@ -16,6 +18,10 @@ version=${COMPOSE:-1.13.0}
 plugin=${COMPOSE_PLUGIN:-$(cached org.jetbrains.kotlin/kotlin-compose-compiler-plugin-embeddable/2.5.0)}
 library=${COMPOSE_CP:-$(cached androidx.compose.runtime/runtime-desktop/$version):$(cached androidx.compose.runtime/runtime-annotation-jvm/$version):$(cached androidx.collection/collection-jvm/1.5.0)}
 coroutines=$(tr : '\n' <<< "$KOTLIN_CP" | awk '/\/kotlinx-coroutines-core-jvm-/{print;exit}')
+if [[ ${#random[@]} -gt 0 ]]; then
+    python3 "$root/tests/compose/programs.py" "${random[@]}" > random.kt
+    programs+=("$PWD/random.kt")
+fi
 [[ ${#programs[@]} -gt 0 ]] || programs=("$root"/testData/compose/*.kt)
 "${compiler[@]}" -Werror -classpath "$KOTLIN_CP:core.jar" "$root/tests/Plugins.kt" -d programs.jar & tool=$!
 "${compiler[@]}" -Werror -Xfriend-paths=core.jar -classpath "$KOTLIN_CP:core.jar:frontend.jar" "$root"/tests/mutation/{Reuse,Libraries,Halves,Mutation}.kt -d reuse.jar & edits=$!

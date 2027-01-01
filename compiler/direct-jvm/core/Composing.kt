@@ -497,7 +497,8 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
     private fun use(l: Local, at: Spot) {
         parameters[l]?.let { it.used[it.inputs.indexOf(l)] = true }
         // A lambda that must not compose could do so through a parameter that does not say the same.
-        if (l.inlineable && l.param?.silent == false && generateSequence(at) { it.outer }.takeWhile { it !is Inside && !(it is Routine && !it.inlined) }.any { it is Routine && it.silent }) decline("lambda that may compose where nothing can")
+        if (l.param?.silent == false && settled(l.type).classType?.symbol is FunctionClass && (l.inlineable || (l.owner as? Frame)?.symbol?.isInline == true) &&
+            generateSequence(at) { it.outer }.takeWhile { it !is Inside && !(it is Routine && (!it.inlined || it.crosses)) }.any { it is Routine && it.silent }) decline("lambda that may compose where nothing can")
     }
 
     private fun use(c: ClassSymbol, at: Spot) {
@@ -680,7 +681,7 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
         val frame = a.frame
         once(frame)
         if (frame.composable) return expandComposable(a, p, at)
-        val code = Routine(at, frame, inlined = true, keeps = !p.crossinline && !p.silent && !frame.isAnonymousFunction, silent = p.silent)
+        val code = Routine(at, frame, inlined = true, keeps = !p.crossinline && !p.silent && !frame.isAnonymousFunction, silent = p.silent, crosses = p.crossinline)
         if (!code.live || (at as? Lambdas)?.grouped != true) {
             frame.body = frame.body?.let { map(it, code) }
             if (code.groups) Span.capture(code)
@@ -728,7 +729,7 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
         frame.params = inputs + composer + changed
         frame.receiver = null
         frame.contexts = 0
-        val code = Routine(at, frame, own = composer, inlined = inlined, keeps = inlined && !p!!.crossinline && !p.silent, silent = p?.silent == true, composition = Composition())
+        val code = Routine(at, frame, own = composer, inlined = inlined, keeps = inlined && !p!!.crossinline && !p.silent, silent = p?.silent == true, crosses = p?.crossinline == true, composition = Composition())
         code.inputs = inputs
         code.used = BooleanArray(inputs.size + 1).also { it[inputs.size] = true }
         code.changed = changed
@@ -846,7 +847,8 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
         Span.composes(at, grouped = true)
         val before = ArrayList<Expr>()
         val shown = values.map { v ->
-            if (v.real is GetLocal || isFixed(v) || known(v, at).code != null) v
+            // A key that is the same each time is not compared, but its code runs.
+            if (v.real.let { it is GetLocal || it is Const || it is HeldOnce || it is LambdaExpr || it is FunctionRef } || known(v, at).code != null) v
             else { val l = local("\$key", typeOf(v), at.code!!.frame); before.add(runtime.declare(l, v)); initial[l] = v; runtime.get(l) }
         }
         val (invalid, same) = invalid(shown, at, instances = false)
@@ -915,15 +917,18 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
         return runtime.cached(at.composer!!, invalid, e, at.code!!.frame).also { it.line = e.line; if (same) fixed.add(it) }
     }
 
-    /** The object for a composable functional interface calls a lambda, which the composition keeps with it. */
+    /** The object for a composable functional interface calls a lambda. The plugin of 2.5.0 makes a new one each time if it holds something. */
     private fun implementation(e: LambdaExpr, sam: ClassType, held: Set<Any>, at: Spot): Expr {
         e.sam = null
         retype(e)
-        val made = SamWrap(composableLambda(e, held, Inside(at)), sam).also { it.line = e.line }
-        return if (remembers(at) && canKeep(held)) remembered(made, held.map(::shown), at) else made
+        val made = SamWrap(composableLambda(e, held, Inside(at), tracked = false), sam).also { it.line = e.line }
+        if (held.isNotEmpty()) return made
+        if (!travels(at)) return HeldOnce(made, sam).also { it.line = e.line; fixed.add(it) }
+        return if (remembers(at)) remembered(made, emptyList(), at) else made
     }
 
-    private fun composableLambda(e: LambdaExpr, held: Set<Any>, at: Spot): Expr {
+    /** A composable lambda that is [tracked] runs again where it has run before once it has other code, which only the composition can give it. */
+    private fun composableLambda(e: LambdaExpr, held: Set<Any>, at: Spot, tracked: Boolean = held.isNotEmpty()): Expr {
         e.sam?.let { return implementation(e, it, held, at) }
         val frame = e.frame
         once(frame)
@@ -955,7 +960,7 @@ internal class Composing(private val runtime: ComposeRuntime, private val file: 
         if (held.isEmpty() && !travels(at)) return HeldOnce(runtime.lambda(null, key(), false, e, wanted), wanted).also { it.line = e.line; fixed.add(it) }
         val keeps = remembers(at)
         if (keeps) Span.composes(at, grouped = true)
-        return runtime.lambda(if (keeps) at.composer else null, key(), held.isNotEmpty(), e, wanted).also { it.line = e.line; if (keeps) fixed.add(it) }
+        return runtime.lambda(if (keeps) at.composer else null, key(), tracked, e, wanted).also { it.line = e.line; if (keeps) fixed.add(it) }
     }
 
     /** A reference to a composable function takes a composer as well. */

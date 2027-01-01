@@ -2591,6 +2591,7 @@ compiler/testData/codegen/box/delegatedProperty/insideInlinedObjectMultiModule.k
 compiler/testData/codegen/box/delegatedProperty/kt35707.kt
 compiler/testData/codegen/box/delegatedProperty/kt37204.kt
 compiler/testData/codegen/box/delegatedProperty/kt4138.kt
+compiler/testData/codegen/box/delegatedProperty/kt45431.kt
 compiler/testData/codegen/box/delegatedProperty/kt6722.kt
 compiler/testData/codegen/box/delegatedProperty/kt9712.kt
 compiler/testData/codegen/box/delegatedProperty/lazy.kt
@@ -2644,6 +2645,7 @@ compiler/testData/codegen/box/delegatedProperty/provideDelegate/hostCheck.kt
 compiler/testData/codegen/box/delegatedProperty/provideDelegate/inClass.kt
 compiler/testData/codegen/box/delegatedProperty/provideDelegate/inlineProvideDelegate.kt
 compiler/testData/codegen/box/delegatedProperty/provideDelegate/kt15437.kt
+compiler/testData/codegen/box/delegatedProperty/provideDelegate/kt16441.kt
 compiler/testData/codegen/box/delegatedProperty/provideDelegate/kt18902.kt
 compiler/testData/codegen/box/delegatedProperty/provideDelegate/local.kt
 compiler/testData/codegen/box/delegatedProperty/provideDelegate/localCaptured.kt

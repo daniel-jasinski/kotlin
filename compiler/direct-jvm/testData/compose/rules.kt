@@ -2742,3 +2742,23 @@ val x: @Composable Int = 5
 import androidx.compose.runtime.*
 @Composable fun C() {}
 fun q(l: List<@Composable String>) {}
+// CASE: crossinlineKeptInSilent
+import androidx.compose.runtime.*
+@Composable fun C() {}
+@Composable inline fun named(x: Int, crossinline f: () -> String = { "nm" }): String = remember(x) { "a" + f() }
+inline fun p(crossinline b: @DisallowComposableCalls () -> Unit) { b() }
+inline fun q(crossinline c: () -> Unit) { p { c() } }
+inline fun o(b: @DisallowComposableCalls () -> Unit) { b() }
+inline fun r(crossinline b: () -> Unit) { b() }
+inline fun t(crossinline c: () -> Unit) { o { r { c() } } }
+@Composable fun f() { named(1); named(2) { "b" }; q { }; t { } }
+// CASE: noinlineInSilent
+import androidx.compose.runtime.*
+@Composable fun C() {}
+inline fun p(b: @DisallowComposableCalls () -> Unit) { b() }
+inline fun q(noinline c: () -> Unit) { p { c() } }
+// CASE: noinlineInSilentOfComposable
+import androidx.compose.runtime.*
+@Composable fun C() {}
+inline fun p(b: @DisallowComposableCalls () -> Unit) { b() }
+@Composable inline fun q(noinline c: () -> Unit) { p { c() } }

@@ -123,9 +123,10 @@ internal class Turns(outer: Spot, val loop: Loop) : Span(outer, outer.live) {
 /**
  * A function or lambda. It is composable if it has a composer of its [own]. If
  * it is [inlined], its code runs as part of that around it, and [keeps] says
- * whether that code can be composable because of it.
+ * whether that code can be composable because of it. Nothing in it may compose
+ * if it is [silent]. Its parameter is `crossinline` if it [crosses].
  */
-internal class Routine(outer: Spot?, val frame: Frame, val own: Local? = null, val inlined: Boolean = false, private val keeps: Boolean = false, val silent: Boolean = false, val composition: Composition? = null) :
+internal class Routine(outer: Spot?, val frame: Frame, val own: Local? = null, val inlined: Boolean = false, private val keeps: Boolean = false, val silent: Boolean = false, val crosses: Boolean = false, val composition: Composition? = null) :
     Span(outer, own != null || inlined && keeps && outer?.live == true) {
     override val code: Routine get() = this
     override val composer: Local? get() = own ?: outer?.composer

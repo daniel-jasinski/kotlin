@@ -51,32 +51,38 @@ class Model {
     fun set(name: String, count: Int) { names.value = name; counts.intValue = count }
 }
 
-private object Clock : MonotonicFrameClock {
-    override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R { yield(); return onFrame(0) }
+/** Counts the frames, so that a program that changes its own state again and again comes to an end. */
+private class Clock : MonotonicFrameClock {
+    private var frames = 0
+    override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R { check(frames++ < 500) { "never idle" }; yield(); return onFrame(0) }
 }
 
 /** Composes [content], changes the model in some steps, and tells for each what ran and what the tree is then. */
 fun recompose(content: @Composable (Model) -> Unit): String = runBlocking {
-    withContext(Clock) {
+    withContext(Clock()) {
         val out = StringBuilder()
         val recomposer = Recomposer(coroutineContext)
-        val job = launch { recomposer.runRecomposeAndApplyChanges() }
+        var failure: Throwable? = null
+        val job = launch { try { recomposer.runRecomposeAndApplyChanges() } catch (e: Throwable) { failure = e } }
         val root = Node("root")
         val model = Model()
         val composition = Composition(Tree(root), recomposer)
         fun show(step: String) { out.append("; $step: $root $log"); log.clear() }
-        suspend fun settle(step: String) { Snapshot.sendApplyNotifications(); yield(); recomposer.awaitIdle(); show(step) }
-        composition.setContent { content(model) }
-        show("first")
-        for ((name, count) in listOf("a" to 1, "b" to 1, "b" to 3, "c" to 0, "c" to 2)) { model.set(name, count); settle("$name $count") }
-        model.flag.value = true
-        settle("flag")
-        for (k in actions.keys.sorted()) { actions.getValue(k)(); settle("press $k") }
-        model.flag.value = false
-        settle("no flag")
-        composition.dispose()
-        show("gone")
-        recomposer.close()
+        // Waiting for the recomposer can take forever: content that has moved leaves it with work that it never does.
+        suspend fun settle(step: String) { Snapshot.sendApplyNotifications(); repeat(50) { yield() }; failure?.let { throw it }; show(step) }
+        try {
+            composition.setContent { content(model) }
+            show("first")
+            for ((name, count) in listOf("a" to 1, "b" to 1, "b" to 3, "c" to 0, "c" to 2)) { model.set(name, count); settle("$name $count") }
+            model.flag.value = true
+            settle("flag")
+            for (k in actions.keys.sorted()) { actions.getValue(k)(); settle("press $k") }
+            model.flag.value = false
+            settle("no flag")
+            composition.dispose()
+            show("gone")
+        } catch (e: Throwable) { show("fails with $e") }
+        recomposer.cancel()
         job.join()
         out.toString()
     }

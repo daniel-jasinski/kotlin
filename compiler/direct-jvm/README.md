@@ -404,8 +404,9 @@ all marks. Those in `recomposition.kt` also tell what each change of the
 state runs again, and `rules.kt` has the valid and invalid programs of the
 plugin's own tests. `tests/compose/refused.txt` lists the valid ones that
 the compiler leaves to K2. The script also checks that an earlier output
-changes nothing. It needs `runtime-desktop` 1.13.0 in the local Gradle
-cache, or the version that `COMPOSE` names.
+changes nothing. `bash compose.sh --random 1 200` compares 200 random
+programs instead, from the seed 1 on. It needs `runtime-desktop` 1.13.0
+in the local Gradle cache, or the version that `COMPOSE` names.
 
 K2 could compile 52 of 86 open-source modules around Compose in a test
 with the plugin. 35 of them have composable code, and the compiler accepts

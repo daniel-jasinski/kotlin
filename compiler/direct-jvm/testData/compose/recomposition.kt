@@ -660,3 +660,56 @@ import androidx.compose.runtime.*
 }
 @Composable fun Foo() { Line("foo") }
 fun box() = recompose { Main(it) }
+// CASE: interfacesMadeEachTime
+import tree.*
+import androidx.compose.runtime.*
+fun interface Sam { @Composable fun Draw(n: Int) }
+@Composable fun Sams(n: String, s: Sam) { log.add("Sams $n"); s.Draw(1) }
+@Composable fun Main(model: Model) {
+    val m0 = model.count(); val m1 = model.name(); val m2 = model.flag.value; val y = 5; val u = listOf(m0)
+    Sams("none") { }
+    Sams("int") { log.add("$m0") }
+    Sams("const") { log.add("$y") }
+    if (!m2) Sams("if") { log.add("$m1") }
+    when { m2 -> {}; else -> { Sams("when") { g -> log.add("$m1 $g") } } }
+    when { m2 -> {}; else -> { Sams("when2") { g -> for (i in 0..1) { log.add("$m1 $i") } } } }
+    Sams("for") { g -> for (i in 0..1) { Line("$m1 $i") } }
+    Sams("also") { g -> m0.also { i -> Line("$m1 $i") } }
+    Sams("line") { g -> Line("$m1") }
+    Sams("list") { g -> Line("$u") }
+    Sams("rem") { g -> Line("$m1 ${remember { m1 }}") }
+    Sams("for2") { g -> for (i in 0 until (m0 and 3)) { Line("$m1 $i") } }
+    Sams("g") { g -> Line("$g") }
+    Sams("f2") { log.add("$m0 $m1") }
+    Sams("remo") { remember { log.add("x") } }
+}
+fun box() = recompose { Main(it) }
+// CASE: keysThatNeverChange
+import tree.*
+import androidx.compose.runtime.*
+
+fun said(s: String): String { log.add("said $s"); return s }
+@Composable inline fun twice(n: Int, f: @Composable (Int) -> Unit) { var k by remember { mutableStateOf(n) }; f(k); Press("more $n") { k++ } }
+class Screen(val n: Int) { @Composable fun Show() { twice(n) { Line("show $it") }; val late by lazy { said("late $n") }; Line(late) } }
+@Composable fun Main(model: Model) {
+    val n = model.count()
+    Line(remember(remember { said("once") }, n) { "a$n" })
+    Line(remember(remember { said("alone") }) { "b$n" })
+    Line(remember(said("always")) { "c$n" })
+    Screen(1).Show(); Screen(n).Show()
+}
+fun box() = recompose { Main(it) }
+// CASE: interfacesRunOnlyWhenCalled
+import tree.*
+import androidx.compose.runtime.*
+fun interface Sam { @Composable fun Draw(n: Int) }
+@Composable fun Sams(n: Int, s: Sam) { log.add("Sams"); s.Draw(n) }
+@Composable fun B1(p0: String) { log.add("B1"); Sams(p0.length) { g -> log.add("b1 $p0") } }
+@Composable fun B2(p0: String) { log.add("B2"); Sams(3) { g -> log.add("b2 $p0"); Line("b2") } }
+@Composable fun B3(p0: String) { log.add("B3"); Sams(3) { g -> log.add("b3 $p0 $g"); Line("b3 $g") } }
+@Composable fun B4(p0: String) { log.add("B4"); Sams(3) { log.add("b4 $p0") } }
+@Composable fun Main(model: Model) {
+    val m0 = model.count(); val m1 = model.name(); val m2 = model.flag.value
+    B1(m1); B2(m1); B3(m1); B4(m1)
+}
+fun box() = recompose { Main(it) }

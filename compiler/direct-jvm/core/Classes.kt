@@ -329,9 +329,7 @@ internal class FileEmitter(private val whole: ModuleEmitter, val file: SourceFil
         for (p in file.properties) gen.property(p)
         for (a in file.aliases) if (a.annotated) gen.annotationsOf(a)
         val initialized = file.properties.filter { (it.initial != null && !it.isConst && !isDefault(it, it.initial!!)) || it.delegateField != null }
-        val delegated = file in closures.delegated
-        if (initialized.isNotEmpty() || delegated) gen.clinit { g ->
-            if (delegated) gen.delegatedInit(g)
+        if (initialized.isNotEmpty()) gen.clinit { g ->
             for (p in initialized) {
                 val field = p.delegateField ?: p
                 val d = fieldDesc(field)
@@ -785,8 +783,8 @@ internal class FileEmitter(private val whole: ModuleEmitter, val file: SourceFil
 private const val ADAPTER = "kotlin/jvm/internal/FunctionAdapter"
 private const val SERIALIZED = "java/lang/invoke/SerializedLambda"
 
-/** Stands in the class initializer for the code that makes the array of delegated properties. */
-private const val PROPERTIES = "$\$properties"
+/** The array of a class with all its delegated properties. */
+private const val PROPERTIES = "$\$delegatedProperties"
 
 /** An instruction that another class runs for the one that needs it, in a method with the descriptor [full]. */
 internal data class Access(val opcode: Int, val holder: String, val name: String, val desc: String, val full: String, val itf: Boolean = false, val suffix: String = "")
@@ -824,7 +822,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
     /** Whether the code uses a reified parameter of the inline function around it. */
     var reifies = false
 
-    /** The code of the class initializer, which waits for the array of delegated properties. */
+    /** The code of the class initializer, which waits for what the code of the class turns out to need. */
     private var initializer: MethodNode? = null
 
     /** Methods of which another module can get a copy. Until all classes are known they stay out of the class file. */
@@ -855,8 +853,6 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
     private val locals = HashMap<FunctionSymbol, String>()
     private val delegated = LinkedHashMap<PropertySymbol, Int>()
 
-    /** Whether the initializer fills the table of delegated properties. All of them can turn out to be in classes of lambdas. */
-    private var delegates = false
     private var serial = 0
     val isFacade: Boolean get() = symbol == null && name == file.facade
 
@@ -909,12 +905,13 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
     fun single(e: HeldOnce): Pair<String, String>? {
         // The initializer of such a class is that of a library, or that of several classes.
         if (copy || travels || shared != null) return null
-        val field = "single$${singles.size}"
         val code = MethodNode(Opcodes.API_VERSION)
-        singles.add(code)
         val g = MethodGen(this, Code(code), Env(null, null, Subst.NONE), 0, "()V", "<clinit>")
         val desc = raw(descOf(e.type))
         g.arg(e.value, e.type, desc)
+        // What the object holds can be another one, which has to be there first.
+        val field = "single$${singles.size}"
+        singles.add(code)
         code.visitFieldInsn(Opcodes.PUTSTATIC, name, field, desc)
         declareField(STATIC or FINAL or SYNTHETIC or if (isInterface) PUBLIC else Opcodes.ACC_PRIVATE, field, desc, null, null).visitEnd()
         return field to desc
@@ -1028,16 +1025,14 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
      * the nest, so it reaches private members through public static methods.
      */
     fun openUp() {
-        if ((asserts || singles.isNotEmpty()) && initializer == null) clinit { }
+        if ((asserts || singles.isNotEmpty() || delegated.isNotEmpty()) && initializer == null) clinit { }
         initializer?.let { m ->
             for (code in singles.asReversed()) m.instructions.insert(code.instructions)
             if (asserts) assertionsInit(m)
-            if (delegates) {
+            if (delegated.isNotEmpty()) {
                 val array = MethodNode(Opcodes.API_VERSION)
                 delegatedArray(MethodGen(this, Code(array), Env(null, null, Subst.NONE), 0, "()V", "<clinit>"))
-                val place = m.instructions.first { it is MethodInsnNode && it.name == PROPERTIES }
-                m.instructions.insert(place, array.instructions)
-                m.instructions.remove(place)
+                m.instructions.insert(array.instructions)
             }
             if (m !in copied) m.accept(cw)
         }
@@ -1178,7 +1173,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             write(method + FOR_INLINE, null) { it.nameState(split.state().name, name) }
         }
         write(method, split) { }
-        if (fields.isEmpty()) singleton() else if (delegated.isNotEmpty()) clinit { g -> delegatedInit(g) }
+        if (fields.isEmpty()) singleton()
         implements(iface, method, spec, erased)
     }
 
@@ -1186,7 +1181,6 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
     fun singleton() {
         declareField(PUBLIC or STATIC or FINAL, "INSTANCE", "L$name;", null, null).visitEnd()
         clinit { g ->
-            if (delegated.isNotEmpty()) delegatedInit(g)
             g.type(Opcodes.NEW, name)
             g.op(Opcodes.DUP)
             g.special(name, "<init>", "()V")
@@ -1932,29 +1926,17 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
     fun declares(p: PropertySymbol, home: ClassSymbol?) { if (declaring.symbol === home && p.file === file) declaring.localDelegates.add(p) }
 
     fun delegatedProperty(p: PropertySymbol, g: MethodGen): String {
-        // The class of a lambda writes its initializer after its body, so it can always hold one.
-        val lambda = symbol == null && !isFacade
-        if (!lambda && (symbol ?: file) !in module.closures.delegated) decline("delegate in an expanded function")
+        if (isInterface) decline("delegate in an interface")
         val index = delegated.getOrPut(p) { delegated.size }
         if (p.node < 0) declaring.localDelegates.add(p)
-        g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, "$\$delegatedProperties", "[Lkotlin/reflect/KProperty;")
+        g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, PROPERTIES, "[Lkotlin/reflect/KProperty;")
         g.int(index)
         g.op(Opcodes.AALOAD)
         return "Lkotlin/reflect/KProperty;"
     }
 
-    fun delegatedInit(g: MethodGen) {
-        delegates = true
-        declareField(STATIC or FINAL or SYNTHETIC or if (isInterface) PUBLIC else 0, "$\$delegatedProperties", "[Lkotlin/reflect/KProperty;", "[Lkotlin/reflect/KProperty<Ljava/lang/Object;>;", null).visitEnd()
-        // Which properties need an element is known when the whole class is. See [openUp].
-        g.static(name, PROPERTIES, "()[Lkotlin/reflect/KProperty;", isInterface)
-        g.mv.visitFieldInsn(Opcodes.PUTSTATIC, name, "$\$delegatedProperties", "[Lkotlin/reflect/KProperty;")
-    }
-
-    /** The initializer of a class that needs one only for its delegated properties. */
-    fun delegatedClinit() { if (delegated.isNotEmpty()) clinit { delegatedInit(it) } }
-
     private fun delegatedArray(g: MethodGen) {
+        declareField(STATIC or FINAL or SYNTHETIC, PROPERTIES, "[Lkotlin/reflect/KProperty;", "[Lkotlin/reflect/KProperty<Ljava/lang/Object;>;", null).visitEnd()
         g.int(delegated.size)
         g.type(Opcodes.ANEWARRAY, "kotlin/reflect/KProperty")
         val home = declaring
@@ -1974,6 +1956,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
             g.special("kotlin/jvm/internal/${base}Impl", "<init>", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V")
             g.op(Opcodes.AASTORE)
         }
+        g.mv.visitFieldInsn(Opcodes.PUTSTATIC, name, PROPERTIES, "[Lkotlin/reflect/KProperty;")
     }
 
     fun referenceConstructor(parent: String, bound: Boolean, arity: Int, holder: String, member: String, signature: String, flags: Int, fields: List<Pair<String, String>> = emptyList()) {
@@ -2203,16 +2186,13 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
 
     private fun staticInit(c: SourceClass, companion: SourceClass?) {
         val ownInit = c.isObject && (!c.companionObject || c.outer!!.isInterface)
-        val delegated = c in module.closures.delegated
         val moved = companion?.movesFields == true
         val serial = module.serial(c)?.takeIf { it.hasStatics }
         val mark = module.mark(c)
         if (mark != null) stable()
-        if (!ownInit && !delegated && companion == null && c.kind != ClassKind.ENUM && serial == null && mark?.isWritten != true) return
-        if (delegated && isInterface) decline("delegate in an interface")
+        if (!ownInit && companion == null && c.kind != ClassKind.ENUM && serial == null && mark?.isWritten != true) return
         if (ownInit && c.companionObject) declareField(STATIC or FINAL or SYNTHETIC, "$\$INSTANCE", "L$name;", null, null).visitEnd()
         clinit { g ->
-            if (delegated) delegatedInit(g)
             if (c.kind == ClassKind.ENUM) enumInit(c, g)
             if (ownInit) instance(c, g, name, if (c.companionObject) "$\$INSTANCE" else "INSTANCE") {}
             if (moved && !c.isInterface) instance(companion, g, name, companion.name) { serial?.first(this, g) }

@@ -55,9 +55,6 @@ internal class Closures(private val inliner: InlinePlans) {
     /** Whether the code at hand can suspend. */
     private var suspension = Suspension(null)
 
-    /** The classes, and the files for their facades, that pass a property to a delegate. */
-    val delegated = HashSet<Any>()
-
     fun of(c: SourceClass): Body? = classBodies[c]
     fun of(f: FunctionSymbol): Body = functionBodies.getValue(f)
     fun of(e: LambdaExpr): Body = lambdaBodies.getValue(e)
@@ -283,7 +280,7 @@ internal class Closures(private val inliner: InlinePlans) {
             is Discard -> walk(e.value, b)
             is LambdaExpr -> lambda(e, b)
             is FunctionRef -> { e.bound?.let { walk(it, b) }; if (e.fn.frame?.isLocalFunction == true) edges.add(b to e.fn) }
-            is PropertyRef -> { e.bound?.let { walk(it, b) }; if (e.type.isClass("kotlin/reflect/KProperty")) delegated.add(b.cls ?: e.prop.file!!) }
+            is PropertyRef -> e.bound?.let { walk(it, b) }
             is SamWrap -> walk(e.value, b)
             is SuspendWrap -> walk(e.value, b)
             is HeldOnce -> walk(e.value, b)

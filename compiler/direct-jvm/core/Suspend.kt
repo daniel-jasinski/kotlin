@@ -168,7 +168,6 @@ internal fun ClassGen.suspendLambda(e: LambdaExpr, b: Body, outer: ClassSymbol?,
         g.load(OBJECT, made)
     }
 
-    delegatedClinit()
     val public = Opcodes.ACC_PUBLIC or Opcodes.ACC_FINAL
     val creates = params.size < 2
     val create = "(" + OBJECT.repeat(params.size) + CONTINUATION + ")" + CONTINUATION
