@@ -109,6 +109,15 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         else -> false
     }
 
+    /** The type of the field for what implements [type], which [n] gives as [e]. Branches and `!!` take the type that is asked of them. */
+    fun delegateType(n: Int, type: ClassType, e: Expr): Type = if (branches(n) || unwraps(n)) type else inferredType(e)
+
+    private fun unwraps(n: Int): Boolean = when (ast.kind(n)) {
+        PARENTHESIZED, LABELED_EXPRESSION, ANNOTATED_EXPRESSION -> ast.last(n).let { it >= 0 && unwraps(it) }
+        POSTFIX_EXPRESSION -> ast.kind(ast.first(ast.child(n, OPERATION_REFERENCE))) == EXCLEXCL
+        else -> false
+    }
+
     override fun givesLambda(n: Int): Boolean = n >= 0 && when (ast.kind(n)) {
         LAMBDA_EXPRESSION -> true
         IF -> ast.has(n, KW_ELSE) && (givesLambda(ast.first(ast.child(n, THEN))) || givesLambda(ast.first(ast.child(n, ELSE))))

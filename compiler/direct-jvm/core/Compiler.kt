@@ -117,7 +117,7 @@ class DirectCompiler @JvmOverloads constructor(private val threads: Int = THREAD
     /** The library that earlier modules with the same class path had, if nothing there has changed. */
     private fun shared(standard: List<Path>, others: List<Path>, settled: Any?, stamps: List<List<Any>>?, options: Options): Library {
         if (settled == null || stamps == null) return library(standard, others.map(ClassPath::open), others, null, options)
-        val key = listOf(settled, stamps, options.jdk, options.release, options.target, options.progressive, options.strictJsr305)
+        val key = listOf(settled, stamps, options.jdk, options.release, options.target, options.progressive, options.strictJsr305, options.compose)
         return synchronized(libraries) { libraries.getOrPut(key) { lazy { library(standard, others.indices.map { entry(others[it], stamps[it]) }, others, stamps, options) } } }.value
     }
 
@@ -134,7 +134,7 @@ class DirectCompiler @JvmOverloads constructor(private val threads: Int = THREAD
         val platform = Builtins.platform(standard, options.jdk, options.release)
         // Without this class it is older than Kotlin 1.8.20 and lacks functions that the class files call.
         if (platform.classOrNull("kotlin/enums/EnumEntries") == null) decline("old standard library")
-        return Library(ClassPath(entries, paths, platform.path, stamps), platform, options.target + CLASS_VERSIONS, options.progressive, options.strictJsr305)
+        return Library(ClassPath(entries, paths, platform.path, stamps), platform, options.target + CLASS_VERSIONS, options.progressive, options.strictJsr305, options.compose).also { if (options.compose) StabilityMarks.check(it) }
     }
 
     private fun parse(path: String, text: String): Ast {

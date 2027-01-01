@@ -5,6 +5,6 @@ pluginManagement {
         mavenCentral()
     }
 }
-dependencyResolutionManagement { repositories { mavenCentral() } }
+dependencyResolutionManagement { repositories { mavenCentral(); google() } }
 rootProject.name = "sample"
-include("lib", "app", "refused", "shared")
+include("lib", "app", "refused", "shared", "design")

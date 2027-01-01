@@ -23,8 +23,11 @@ import org.jetbrains.kotlin.direct.PROPERTY
 import org.jetbrains.kotlin.direct.TYPE_REFERENCE
 import org.jetbrains.kotlin.direct.VALUE_PARAMETER_LIST
 
+/** The options that all compilations have in common. */
+internal val shared: List<String> = System.getProperty("options").orEmpty().split(' ').filter { it.isNotEmpty() }
+
 /** The sources of a module and how to compile it. */
-class Sources(val name: String, val classpath: List<Path>, val files: List<Path>, val options: List<String> = emptyList())
+class Sources(val name: String, val classpath: List<Path>, val files: List<Path>, val options: List<String> = shared)
 
 /**
  * Changes one place after another in modules and compiles each version twice:
@@ -43,7 +46,7 @@ fun main(args: Array<String>) {
     val tests = File(args[4]).readLines().filter { it.isNotEmpty() && it[0] != '#' }.map(::File)
         .filter { test -> test.readText().let { text -> Regex("^package ", RegexOption.MULTILINE).containsMatchIn(text) && "// FILE:" !in text && "// MODULE:" !in text } }.map { it.toPath() }
     val some = tests.chunked(25).mapIndexedNotNull { i, files ->
-        val own = files.filter { (attempt { compiler.compile(classpath, "main", listOf(it), Options(), null) } is Compiled) }
+        val own = files.filter { (attempt { compiler.compile(classpath, "main", listOf(it), Options(shared), null) } is Compiled) }
         Sources("tests $i", classpath, own.distinctBy { Files.readString(it).lines().first { line -> line.startsWith("package ") } })
     }
     val count = args[1].toInt()
@@ -84,16 +87,16 @@ private fun cases(list: File, classpath: List<Path>): Boolean {
                 val (own, others) = files[i].filterValues { it.isNotEmpty() }.keys.map { folder.resolve(it) }.partition { !it.fileName.toString().startsWith("lib") }
                 if (others.isNotEmpty()) {
                     library.toFile().listFiles()!!.forEach { it.deleteRecursively() }
-                    for ((name, bytes) in compiler.compile(classpath, "library", others, Options())) library.resolve(name).let { Files.createDirectories(it.parent); Files.write(it, bytes) }
+                    for ((name, bytes) in compiler.compile(classpath, "library", others, Options(shared))) library.resolve(name).let { Files.createDirectories(it.parent); Files.write(it, bytes) }
                     // The compiler does not trust the times of newer files.
                     Thread.sleep(30)
                 }
                 return own
             }
-            val before = compiler.compile(path, "main", sources(0), Options(), null)
+            val before = compiler.compile(path, "main", sources(0), Options(shared), null)
             val after = sources(1)
-            val expected = attempt { DirectCompiler().compile(path, "main", after, Options(), null) }
-            val made = attempt { compiler.compile(path, "main", after, Options(), before) }
+            val expected = attempt { DirectCompiler().compile(path, "main", after, Options(shared), null) }
+            val made = attempt { compiler.compile(path, "main", after, Options(shared), before) }
             if (made === before) kept++
             if (lines[0].endsWith("(kept)") && made !== before) { different++; println("NOT KEPT ${lines[0]}") }
             difference(expected, made)?.let { different++; println("DIFFERENT ${lines[0]}: $it") }

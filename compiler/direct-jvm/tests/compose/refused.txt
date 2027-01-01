@@ -1,0 +1,4 @@
+# Files with valid programs that the direct compiler leaves to K2, because they have composable code or use some.
+composable
+# K2 makes these classes read a field that is not there.
+missingMarks

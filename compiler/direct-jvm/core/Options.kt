@@ -28,6 +28,12 @@ class Options(internal val arguments: List<String> = emptyList()) {
     /** Whether the plugin for kotlinx.serialization is there. */
     val serialization: Boolean
 
+    /** Whether the plugin for Compose is there. Of its work this compiler does what code without composable functions needs. */
+    val compose: Boolean
+
+    /** Whether that plugin runs before the one for kotlinx.serialization. K2 starts with the last one. */
+    val composesFirst: Boolean
+
     /** Whether a lambda gets a class of its own that knows how it looks in the source. */
     val lambdaClasses: Boolean
 
@@ -103,6 +109,8 @@ class Options(internal val arguments: List<String> = emptyList()) {
         var multiplatform = false
         val names = ArrayList<String>()
         var serialization = false
+        var compose = false
+        var composesFirst = false
         val homes = ArrayList<String>()
         val edges = ArrayList<String>()
         val common = ArrayList<String>()
@@ -130,7 +138,12 @@ class Options(internal val arguments: List<String> = emptyList()) {
                 "-Xconsistent-data-class-copy-visibility" -> hidesCopies = true
                 "-Xjsr305" -> for (part in value.split(',')) if (part == "strict") strictJsr305 = true else if (part != "warn") decline("option $argument")
                 "-Xno-param-assertions" -> parameters = false
-                "-Xplugin" -> if (value.split(',').all(::isSerialization)) serialization = true else decline("option $argument")
+                "-Xplugin" -> for (jar in value.split(',')) when {
+                    isSerialization(jar) -> serialization = true
+                    isCompose(jar) -> { compose = true; composesFirst = serialization }
+                    else -> decline("option $argument")
+                }
+                "-P" -> if (value.substringBefore('=') !in composing) decline("option $argument")
                 "-Xno-call-assertions" -> results = false
                 "-Xno-receiver-assertions" -> receivers = false
                 "-Xwarning-level" -> if (!value.endsWith(":warning") && !value.endsWith(":disabled")) decline("option $argument")
@@ -154,6 +167,8 @@ class Options(internal val arguments: List<String> = emptyList()) {
         }
         this.optIn = markers
         this.serialization = serialization
+        this.compose = compose
+        this.composesFirst = composesFirst
         this.lambdaClasses = lambdas
         this.samClasses = sams
         this.assertions = assertions
@@ -210,6 +225,8 @@ class Options(internal val arguments: List<String> = emptyList()) {
     /** Whether a compiler plugin is that for kotlinx.serialization, going by the name of its file. */
     private fun isSerialization(jar: String): Boolean = Path.of(jar).fileName.toString().let { it.startsWith("kotlin-serialization") || it.startsWith("kotlinx-serialization-compiler-plugin") }
 
+    private fun isCompose(jar: String): Boolean = Path.of(jar).fileName.toString().startsWith("kotlin-compose-compiler-plugin")
+
     private fun scheme(value: String): Boolean = when (value) { "class" -> true; "indy" -> false; else -> decline("option value $value") }
 
     private fun feature(flag: String, progressive: Boolean) {
@@ -223,6 +240,10 @@ class Options(internal val arguments: List<String> = emptyList()) {
     companion object {
         /** Whether the [argument] only names files that are sources anyway. */
         internal fun listsSources(argument: String) = argument.startsWith("-Xfragment-sources=") || argument.startsWith("-Xcommon-sources=")
+
+        /** Options of the Compose plugin that are about nothing but composable functions. */
+        private val composing = listOf("sourceInformation", "traceMarkersEnabled", "generateFunctionKeyMetaClasses", "generateFunctionKeyMetaAnnotations", "nonSkippingGroupOptimization", "featureFlag", "targetRuntimeVersion", "suppressKotlinVersionCompatibilityCheck")
+            .mapTo(HashSet()) { "plugin:androidx.compose.compiler.plugins.kotlin:$it" }
 
         /** How the names of features begin that are nothing but errors. */
         val checks = listOf("Forbid", "Prohibit", "Report")

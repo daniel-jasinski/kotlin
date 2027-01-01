@@ -1,0 +1,66 @@
+// What the mark of a class depends on without a mention of it.
+== a class behind a value class (part)
+a.kt -> class A(val v: V)
+b.kt -> @JvmInline value class V(val x: C)
+c.kt -> class C(val n: Int)
+c.kt => enum class C { X }
+== a promise of a supertype behind another one (part)
+a.kt -> class A(val b: B)
+b.kt -> open class B(var x: Int) : C()
+c.kt -> open class C
+c.kt => @androidx.compose.runtime.Immutable open class C
+== an annotation becomes a promise (part)
+a.kt -> class A(val b: B)
+b.kt -> @Sure class B(var x: Int)
+c.kt -> annotation class Sure
+c.kt => @androidx.compose.runtime.StableMarker annotation class Sure
+== a supertype that another compiler generates
+a.kt -> class A(val b: B)
+b.kt -> class B : C()
+c.kt -> open class C
+c.kt => open class C { var x = 1 }
+== a class that no longer has a mark
+a.kt -> class A { val b = make() }
+b.kt -> fun make() = C()
+c.kt -> class C
+c.kt => object D; class C { companion object }
+== the field of a class that another one holds (part)
+a.kt -> class A(val b: B)
+b.kt -> class B { private fun f() = 1 }
+b.kt => class B { private var rare = 1; private fun f() = rare }
+== a class of a library behind a value class (part)
+a.kt -> class A(val v: V)
+b.kt -> @JvmInline value class V(val x: C)
+lib.kt -> class C(val n: Int)
+lib.kt => enum class C { X }
+== a class of a library behind a value class of it (part)
+a.kt -> class A(val v: V)
+lib1.kt -> @JvmInline value class V(val x: C)
+lib2.kt -> class C(val n: Int)
+lib2.kt => enum class C { X }
+== a promise in a library behind another class (part)
+a.kt -> class A(val b: B)
+lib1.kt -> open class B(var x: Int) : C()
+lib2.kt -> open class C
+lib2.kt => @androidx.compose.runtime.Immutable open class C
+== an annotation by another name becomes a promise (part)
+a.kt -> class A(val b: Other)
+b.kt -> import mark.Sure as Certain; @Certain class B(var x: Int)
+alias.kt -> typealias Other = B
+c.kt -> package mark; annotation class Sure
+c.kt => package mark; @androidx.compose.runtime.StableMarker annotation class Sure
+== a promise behind a type that nobody writes (part)
+a.kt -> class A { val b = make() }
+b.kt -> fun make() = B(1)
+c.kt -> class B(var x: Int) : C
+d.kt -> interface C
+d.kt => @androidx.compose.runtime.Stable interface C
+== an annotation of a library no longer promises anything (part)
+a.kt -> class A(var x: Int) : C
+lib1.kt -> @Sure interface C
+lib2.kt -> @androidx.compose.runtime.StableMarker annotation class Sure
+lib2.kt => annotation class Sure
+== the code of a library (kept)
+a.kt -> class A(val b: B)
+lib.kt -> class B { fun f() = 1 }
+lib.kt => class B { fun f() = 2 }

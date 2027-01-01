@@ -16,8 +16,8 @@ version=${SERIALIZATION:-1.11.0}
 plugin=${SERIALIZATION_PLUGIN:-$(cached org.jetbrains.kotlin/kotlin-serialization-compiler-plugin-embeddable/2.5.0)}
 library=${SERIALIZATION_CP:-$(cached org.jetbrains.kotlinx/kotlinx-serialization-core-jvm/$version):$(cached org.jetbrains.kotlinx/kotlinx-serialization-json-jvm/$version)}
 [[ ${#programs[@]} -gt 0 ]] || programs=("$root"/testData/serialization/*.kt)
-"${compiler[@]}" -Werror -classpath "$KOTLIN_CP:core.jar" "$root/tests/serialization/Serial.kt" -d serial.jar & tool=$!
+"${compiler[@]}" -Werror -classpath "$KOTLIN_CP:core.jar" "$root/tests/Plugins.kt" -d programs.jar & tool=$!
 "${compiler[@]}" -Werror -classpath "$stdlib:$library" "$root/testData/serialization/support/Support.kt" -d support.jar
 wait $tool
-java "${access[@]}" -Xmx4g -Dkotlin.environment.keepalive=true -Dplugin="$plugin" -Dtarget="${TARGET:-25}" -Dlibraries="$out/support.jar:$stdlib:$library" \
-    -cp "serial.jar:core.jar:frontend.jar:$KOTLIN_CP" SerialKt programs "$root/tests/serialization/refused.txt" "${programs[@]}"
+java "${access[@]}" -Xmx4g -Dkotlin.environment.keepalive=true -Dkind=serialization -Dplugins="$plugin" -Dtarget="${TARGET:-25}" -Dlibraries="$out/support.jar:$stdlib:$library" \
+    -cp "programs.jar:core.jar:frontend.jar:$KOTLIN_CP" PluginsKt programs "$root/tests/serialization/refused.txt" "${programs[@]}"

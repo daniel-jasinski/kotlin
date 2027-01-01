@@ -663,7 +663,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
             val field = PropertySymbol("\$\$delegate_${c.delegates.size}")
             field.owner = c
             field.file = c.file
-            field.type = r.inferredType(e)
+            field.type = r.delegateType(ast.last(entry), type, e)
             field.hasField = true
             field.visibility = Visibility.PRIVATE
             field.fieldName = field.name

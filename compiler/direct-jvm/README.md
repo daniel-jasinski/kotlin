@@ -3,9 +3,10 @@
 This is a standalone research compiler for a subset of Kotlin/JVM. Keep
 the standard Kotlin compiler for builds: this one rejects many valid
 programs and can accept invalid ones. It does not run compiler plugins and
-has no diagnostics or incremental compilation. It does the work of one
-plugin itself, that of kotlinx.serialization. "Gradle plugin" describes
-how a build tries it and falls back to the standard compiler.
+has no diagnostics or incremental compilation. It does the work of the
+plugin for kotlinx.serialization itself, and that of the Compose plugin in
+modules without composable functions. "Gradle plugin" describes how a build
+tries it and falls back to the standard compiler.
 
 There are two compilers here. `core` is the one under development, and
 "The core compiler" describes it. The older one resolves with `src` and
@@ -61,7 +62,8 @@ one that it does not follow:
 * `-opt-in` and `-Xfriend-paths`.
 * `-language-version` and `-api-version` with the version that the
   language has anyway.
-* `-Xplugin` for the serialization plugin. "Serialization" has more.
+* `-Xplugin` for the plugins of kotlinx.serialization and Compose.
+  "Serialization" and "Compose" have more.
 * `-Xmulti-platform` with `-Xfragments`, `-Xfragment-sources`,
   `-Xfragment-refines` and `-Xexpect-actual-classes`, which tell the
   source sets of a multiplatform module. "Multiplatform modules" has more.
@@ -317,8 +319,8 @@ A build can use the classes where K2's would go, with these limits:
 * K2 does not inline from a newer class file, so what uses the module has
   to target the same version of Java or a later one.
 * No compiler plugin runs. The compiler declines a module with an
-  `-Xplugin` option for any but the serialization plugin. The caller must
-  not leave the option out for a module that needs a plugin: the plugin's
+  `-Xplugin` option for any but those for kotlinx.serialization and
+  Compose. The caller must not leave the option out for a module that needs a plugin: the plugin's
   work would then be missing in silence.
 * The compiler gives no warnings. K2 has some for many modules that this
   compiler accepts, and they are lost.
@@ -353,6 +355,40 @@ valid program that the compiler declines has to be in the list of refused
 ones, and one that K2 refuses has to be declined. `SERIALIZATION` names
 another version of the library than 1.11.0, which has to be in the local
 Gradle cache.
+
+## Compose
+
+With `-Xplugin` and the jar of the Compose plugin, `core` accepts modules
+that have no composable code and use none. Like the serialization plugin,
+it goes by the name of the file and follows the plugin of Kotlin 2.5.0.
+What is left of the plugin's work in such a module are the marks that tell
+the Compose runtime which classes are stable: a field `$stable` and the
+annotation `StabilityInferred`. `core/Stability.kt` has the rules for
+them. A wrong mark would make the code of another module skip work that it
+has to do, so the marks have to be the same as those of K2. The compiler
+declines:
+
+* a composable function, property, lambda or type in the module
+* a use of one from a library. A class can extend one with composable
+  members if it is no interface and they are not abstract
+* a class whose mark depends on one without a mark. K2 writes code that
+  reads the missing field and fails when it runs
+* a runtime that is too old for the plugin, and a class path without one
+* `stabilityConfigurationPath` and the options for metrics, reports,
+  decoys and live literals
+
+With both plugins the serializers get marks too. Those of generic classes
+depend on the order of the two `-Xplugin` options, as with K2.
+
+Run `bash compose.sh` from this directory to compile the programs in
+`testData/compose` with both compilers and to compare what they print and
+all marks. It also checks that marks are right after a change. It needs
+`runtime-desktop` 1.13.0 in the local Gradle cache, or the version that
+`COMPOSE` names.
+
+K2 could compile 52 of 86 open-source modules around Compose in a test
+with the plugin. 35 of them have composable code, and the compiler
+declines them all. It accepts 14 of the other 17, with the marks of K2.
 
 ## Gradle plugin
 
@@ -438,8 +474,8 @@ K2 compiles without an attempt:
 * with another version of Kotlin than 2.5.0, whose rules the compiler
   follows, or when Gradle runs on Java older than 17
 * scripts and the stubs of kapt
-* a module with a compiler plugin other than that for serialization, even
-  one that finds nothing to do there. KSP is none: it generates sources in
+* a module with a compiler plugin other than those for serialization and
+  Compose, even one that finds nothing to do there. KSP is none: it generates sources in
   a task before the compilation, and K2 finds no plugin in the file that
   KSP adds to the task
 * a module of a project with the atomicfu plugin

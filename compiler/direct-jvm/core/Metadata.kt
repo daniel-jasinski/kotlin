@@ -537,6 +537,7 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
         result.addProperty(level.property(serial.descriptor))
         if (emitter.module.name != JvmProtoBufUtil.DEFAULT_MODULE_NAME) result.setExtension(JvmProtoBuf.classModuleName, id(emitter.module.name))
         result.addAnnotation(annotation(Note("kotlin/Deprecated", true, listOf("message" to HIDDEN_CLASS, "level" to EntryValue(emitter.module.library.classOrNull("kotlin/DeprecationLevel")!!, "HIDDEN")))))
+        serial.mark?.let { result.addAnnotation(annotation(it.note!!)) }
         types.serialize()?.let { result.typeTable = it }
         return result.build()
     }

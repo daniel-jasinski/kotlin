@@ -168,6 +168,10 @@ internal class FileEmitter(private val whole: ModuleEmitter, val file: SourceFil
     val closures = whole.closures
     val serialization = whole.serialization
     private val emitters = HashMap<SourceClass, SerialEmitter>()
+    private val stable = if (module.options.compose) StabilityMarks(file).find() else emptyMap()
+
+    /** What the Compose plugin tells its runtime about a class, null if that is nothing. */
+    fun mark(c: SourceClass): StableMark? = stable[c]
 
     /** Writes what the serialization plugin adds, null for a class that it leaves alone. */
     fun serial(c: SourceClass): SerialEmitter? = serialization?.takeIf { it.serializable(c) }?.let { emitters.getOrPut(c) { SerialEmitter(this, it, c) } }
@@ -415,6 +419,7 @@ internal class FileEmitter(private val whole: ModuleEmitter, val file: SourceFil
         val gen = open(c.jvmName, c.file, c, access(c), superName(c), interfaces(c))
         join(gen, host(c))
         innerClasses(gen, c)
+        mark(c)?.note?.let { c.notes += it }
         gen.body(c)
         if (serialization?.hasGenerated(c) == true) serializer(gen, c)
         c.container?.let { container(gen, it) }
@@ -2137,12 +2142,17 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         }
     }
 
+    /** The field for the mark of the class. */
+    fun stable() = declareField(PUBLIC or STATIC or FINAL, STABLE_FIELD, "I", null, null).visitEnd()
+
     private fun staticInit(c: SourceClass, companion: SourceClass?) {
         val ownInit = c.isObject && (!c.companionObject || c.outer!!.isInterface)
         val delegated = c in module.closures.delegated
         val moved = companion?.movesFields == true
         val serial = module.serial(c)?.takeIf { it.hasStatics }
-        if (!ownInit && !delegated && companion == null && c.kind != ClassKind.ENUM && serial == null) return
+        val mark = module.mark(c)
+        if (mark != null) stable()
+        if (!ownInit && !delegated && companion == null && c.kind != ClassKind.ENUM && serial == null && mark?.isWritten != true) return
         if (delegated && isInterface) decline("delegate in an interface")
         if (ownInit && c.companionObject) declareField(STATIC or FINAL or SYNTHETIC, "$\$INSTANCE", "L$name;", null, null).visitEnd()
         clinit { g ->
@@ -2156,6 +2166,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
                 if (moved) initialize(companion, g) { g.mv.visitFieldInsn(Opcodes.GETSTATIC, name, companion.name, "L${companion.jvmName};") }
             }
             serial?.last(this, g)
+            if (mark?.isWritten == true) mark.write(name, g)
         }
     }
 

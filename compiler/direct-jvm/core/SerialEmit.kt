@@ -259,6 +259,9 @@ internal class SerialEmitter(private val out: FileEmitter, private val serials: 
     private val generic = c.params.isNotEmpty()
     private val written = serializerOf(c)
 
+    /** What the Compose plugin tells its runtime about the serializer. */
+    val mark: StableMark? = if (module.options.compose) StableMark.ofSerializer(c.params.size, module.options.composesFirst) else null
+
     /** Whether the class has the constructor and the method that its serializer uses. */
     private val whole = serials.isInternal(c) && !c.value
     private val shape = if (serials.isInternal(c)) serials.of(c) else null
@@ -664,6 +667,11 @@ internal class SerialEmitter(private val out: FileEmitter, private val serials: 
             a.visit("message", HIDDEN_CLASS)
             a.visitEnum("level", "Lkotlin/DeprecationLevel;", "HIDDEN")
             a.visitEnd()
+        }
+        mark?.let { m ->
+            write(m.note!!) { d, visible -> gen.cw.visitAnnotation(d, visible) }
+            gen.stable()
+            if (m.isWritten) gen.clinit { m.write(written, it) }
         }
         if (!generic) field(public or static, "INSTANCE", "L$written;", true)
         field(Opcodes.ACC_PRIVATE or Opcodes.ACC_FINAL or owner, "descriptor", DESCRIPTOR, true)

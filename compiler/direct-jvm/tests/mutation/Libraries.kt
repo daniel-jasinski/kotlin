@@ -118,9 +118,9 @@ fun friends(classpath: List<Path>): Boolean {
         val compiler = DirectCompiler()
         fun write(name: String, text: String): Path = folder.resolve(name).also { Files.writeString(it, text) }
         val first = Files.createDirectory(folder.resolve("first"))
-        for ((name, bytes) in compiler.compile(classpath, "library", listOf(write("lib.kt", "package lib\ninternal fun f() = 1")), Options())) first.resolve(name).let { Files.createDirectories(it.parent); Files.write(it, bytes) }
+        for ((name, bytes) in compiler.compile(classpath, "library", listOf(write("lib.kt", "package lib\ninternal fun f() = 1")), Options(shared))) first.resolve(name).let { Files.createDirectories(it.parent); Files.write(it, bytes) }
         val source = write("a.kt", "import lib.f\nfun test() { println(f()) }")
-        val options = Options(listOf("-Xfriend-paths=$first"))
+        val options = Options(shared + "-Xfriend-paths=$first")
         settle(classpath + listOf(first))
         val before = compiler.compile(classpath + listOf(first), "main", listOf(source), options, null)
         val second = Files.move(first, folder.resolve("second"))

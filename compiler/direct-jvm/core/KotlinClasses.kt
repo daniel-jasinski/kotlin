@@ -22,6 +22,9 @@ import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmProtoBufUtil
 import org.jetbrains.kotlin.name.FqNameUnsafe
 import org.jetbrains.kotlin.serialization.deserialization.builtins.BuiltInSerializerProtocol
 
+/** How the types of composable functions are named where they do not pass for other functions. */
+private const val COMPOSABLE_TYPE = "ComposableFunction"
+
 /** Turns the protobuf declarations of one class file or one builtins file into symbols. */
 class ProtoSource(
     val library: Library, val names: NameResolver, val table: TypeTable, val file: ClassFile?, val facade: String, val origin: Origin,
@@ -112,6 +115,27 @@ class ProtoSource(
 
     /** Annotations that say what a type is. */
     private val structural = setOf("kotlin/ExtensionFunctionType", CONTEXTUAL, "kotlin/ParameterName", "kotlin/UnsafeVariance")
+
+    /** Whether a type is that of a composable function, or has one in it. */
+    fun composes(p: ProtoBuf.Type): Boolean = annotated(p) { names.getQualifiedClassName(it.id) == COMPOSABLE } || p.hasClassName() && COMPOSABLE_TYPE in names.getQualifiedClassName(p.className) ||
+        p.argumentList.any { a -> a.type(table)?.let(::composes) == true } || p.flexibleUpperBound(table)?.let(::composes) == true || p.outerType(table)?.let(::composes) == true
+
+    private fun composes(params: List<ProtoBuf.TypeParameter>, inputs: List<ProtoBuf.ValueParameter>, types: List<ProtoBuf.Type?>): Boolean =
+        params.any(::composes) || inputs.any { composes(it.type(table)) } || types.any { it != null && composes(it) }
+
+    fun composes(p: ProtoBuf.TypeParameter): Boolean = p.upperBounds(table).any(::composes)
+
+    /** Whether the code behind a declaration wants a composer, or its type is one of composable functions. */
+    fun composes(f: ProtoBuf.Function): Boolean =
+        composes(f.typeParameterList, f.contextParameterList + f.valueParameterList, listOf(f.receiverType(table), f.returnType(table))) || JvmProtoBufUtil.getJvmMethodSignature(f, names, table)?.let { composes(it.name, it.desc) } == true
+
+    fun composes(p: ProtoBuf.Property): Boolean =
+        composes(p.typeParameterList, p.contextParameterList, listOf(p.receiverType(table), p.returnType(table))) ||
+            p.hasExtension(JvmProtoBuf.propertySignature) && p.getExtension(JvmProtoBuf.propertySignature).let { s -> listOf(s.getter, s.setter).any { it.hasName() && composes(names.getString(it.name), names.getString(it.desc)) } }
+
+    fun composes(c: ProtoBuf.Constructor): Boolean = c.valueParameterList.any { composes(it.type(table)) }
+
+    private fun composes(name: String, desc: String): Boolean = COMPOSER in desc || file?.method(name, file.descriptor(name, desc))?.annotations?.any { it.name == COMPOSABLE } == true
 
     /** Compilers before annotations became part of the core format write them as an extension. */
     private fun annotated(p: ProtoBuf.Type, test: (ProtoBuf.Annotation) -> Boolean): Boolean =
@@ -435,6 +459,15 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
         mapped?.let { library.idOf(it).replace('.', '$') } ?: id.replace('.', '$')
     } else source.file?.name ?: id.replace('.', '$')
 
+    /** The names of the members that only code of the Compose plugin can use. */
+    private val composed: Set<String> = if (!library.composes) emptySet() else {
+        if (proto.supertypes(source.table).any(source::composes) || proto.typeParameterList.any(source::composes)) decline("composable code: $id")
+        (proto.functionList.filter(source::composes).map { it.name } + proto.propertyList.filter(source::composes).map { it.name }).mapTo(HashSet()) { source.names.getString(it) } +
+            if (proto.constructorList.any(source::composes)) setOf("<init>") else emptySet()
+    }
+
+    private fun checkUse(name: String) { if (composed.isNotEmpty() && name in composed) decline("composable code: $name of $id") }
+
     internal val scope: ProtoSource.Scope by lazy(LazyThreadSafetyMode.PUBLICATION) {
         source.scope(proto.typeParameterList, if (inner) (outer as KotlinClass).scope else null)
     }
@@ -447,7 +480,7 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
         if (isArray(this)) library.classOrNull("kotlin/Cloneable")?.let { list.add(it.plain(false)) }
         list.ifEmpty { if (id == "kotlin/Any" || id == "kotlin/Nothing") emptyList() else listOf(Builtins.any) }
     }
-    override val constructors: List<FunctionSymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) { proto.constructorList.map { source.constructor(it, this) } }
+    override val constructors: List<FunctionSymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) { checkUse("<init>"); proto.constructorList.map { source.constructor(it, this) } }
     private val functions: Map<String, List<FunctionSymbol>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val declared = proto.functionList.map { source.function(it, this) }
         if (data) shareMarkers(declared)
@@ -481,9 +514,15 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
         else library.classFile(jvmName)?.let { JavaClass(jvmName.replace('$', '.'), it, library) }
     }
 
-    override fun functions(name: String): List<FunctionSymbol> = functions[name] ?: platform?.mappedFunctions(name, this).orEmpty()
+    override fun functions(name: String): List<FunctionSymbol> {
+        checkUse(name)
+        return functions[name] ?: platform?.mappedFunctions(name, this).orEmpty()
+    }
     internal fun platformFunctions(name: String): List<FunctionSymbol> = platform?.mappedFunctions(name, this, all = true).orEmpty()
-    override fun properties(name: String): List<PropertySymbol> = properties[name].orEmpty()
+    override fun properties(name: String): List<PropertySymbol> {
+        checkUse(name)
+        return properties[name].orEmpty()
+    }
     private val nestedNames = proto.nestedClassNameList.mapTo(HashSet()) { source.names.getString(it) }
     private val entryNames = proto.enumEntryList.map { source.names.getString(it.name) }
     override fun nested(name: String): ClassSymbol? = if (name in nestedNames) library.classOrNull("$id.$name") else null
@@ -497,7 +536,13 @@ class KotlinClass(id: String, private val source: ProtoSource, private val proto
     }
     override fun alias(name: String): AliasSymbol? = if (proto.typeAliasCount == 0) null else aliases[name]
     override val companion: ClassSymbol? get() = if (proto.hasCompanionObjectName()) nested(source.names.getString(proto.companionObjectName)) else null
-    override val memberNames: Set<String> get() = functions.keys + properties.keys
+
+    /** Leaves out the composable members that a class below this one has without any code for them. */
+    override val memberNames: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val all = functions.keys + properties.keys
+        if (composed.isEmpty() || isInterface) all
+        else all - composed.filterTo(HashSet()) { n -> functions[n].orEmpty().none { it.modality == Modality.ABSTRACT } && properties[n].orEmpty().none { it.modality == Modality.ABSTRACT } }
+    }
     override val entries: List<PropertySymbol> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         entryNames.map { entry ->
             PropertySymbol(entry).also {
