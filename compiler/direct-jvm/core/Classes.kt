@@ -63,7 +63,7 @@ internal class ModuleEmitter(val module: Module, val version: Int, private val r
             for (f in c.allDeclaredFunctions) if (f.isInline) plans.analyze(f)
             c.allDeclaredProperties.forEach(plans::analyze)
         }
-        closures.run(resolved)
+        closures.run(resolved, crew)
         val parts = crew.map(if (before == null) module.files else module.files.filterIndexed { i, _ -> i in outdated }, { it.ast.size }) { FileEmitter(this, it).also(FileEmitter::write) }
         for (part in parts) for (gen in part.gens.values) if (gen.name in kept || gens.put(gen.name, gen) != null) decline("two classes with one name")
         // Several files can ask for the same accessor.

@@ -122,6 +122,12 @@ abstract class ClassSymbol(val id: String, val origin: Origin) {
         return inherit(properties(name), { it.allProperties(name) }, ::overridesProperty).also { propertyScopes[name] = it }
     }
 
+    private val lacking = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    /** Whether an instance has nothing of this name, no getter that Java would have for it and no class either. Most questions have this answer. */
+    fun lacks(name: String, module: Module): Boolean = lacking[name] ?: (allFunctions(name).isEmpty() && allProperties(name).isEmpty() && module.readers(name).all { allFunctions(it).isEmpty() } &&
+        ancestry.keys.all { it.nested(name) == null && it.alias(name) == null }).also { lacking[name] = it }
+
     private inline fun <S : CallableSymbol> inherit(
         own: List<S>, inherited: (ClassSymbol) -> List<Member<S>>, overrides: (S, Subst, S, Subst) -> Boolean,
     ): List<Member<S>> {

@@ -66,13 +66,17 @@ class Flow(
         val common = HashMap<Any, List<Type>>()
         for ((key, types) in facts) {
             val others = other.facts[key] ?: continue
+            if (types === others && (Builtins.any in types || types.all { admitsNull(it) })) {
+                common[key] = types
+                continue
+            }
             val kept = types.filter { t -> t in others }.toMutableList()
             if (kept.size < types.size && kept.size < others.size) for (t in shared(types, others)) if (t !in kept) kept.add(t)
             if (Builtins.any !in kept && types.any { !admitsNull(it) } && others.any { !admitsNull(it) }) kept.add(Builtins.any)
             if (kept.isNotEmpty()) common[key] = kept
         }
         val both = if (implied === other.implied) implied else implied.filter { (l, i) -> other.implied[l] == i }
-        return Flow(common, assigned intersect other.assigned, touched + other.touched, false, all, both)
+        return Flow(common, if (assigned === other.assigned) assigned else assigned intersect other.assigned, if (touched === other.touched) touched else touched + other.touched, false, all, both)
     }
 
     /** The start of a function that stands here, which its callers reach. */

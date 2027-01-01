@@ -383,12 +383,15 @@ class Ast(val file: String, val text: String, parsers: Parsers) : SyntaxSink {
     fun modifier(n: Int, keyword: Int): Boolean = has(child(n, MODIFIER_LIST), keyword)
 
     private val lines: IntArray by lazy {
+        var result = IntArray(text.length / 32 + 8)
         var count = 1
-        for (c in text) if (c == '\n') count++
-        val result = IntArray(count)
-        var line = 1
-        for (i in text.indices) if (text[i] == '\n') result[line++] = i + 1
-        result
+        var at = text.indexOf('\n')
+        while (at >= 0) {
+            if (count == result.size) result = result.copyOf(count * 2)
+            result[count++] = at + 1
+            at = text.indexOf('\n', at + 1)
+        }
+        result.copyOf(count)
     }
 
     private var near = 0

@@ -31,6 +31,7 @@ sealed class Type {
 internal const val VARIABLES = 1
 internal const val PARAMETERS = 2
 internal const val CAPTURED = 4
+internal const val INTERSECTIONS = 8
 
 private fun held(args: List<Arg>): Int {
     var all = 0
@@ -190,6 +191,7 @@ class CapturedType(val arg: Arg, val upper: Type, override val nullable: Boolean
 
 class InterType(val parts: List<Type>) : Type() {
     init {
+        holds = INTERSECTIONS
         for (p in parts) holds = holds or p.holds
     }
 
@@ -368,7 +370,7 @@ internal val InterType.isImpossible: Boolean
 internal val InterType.taken: Type get() = if (parts.all { it.nullable }) Builtins.nothingOrNull else Builtins.nothing
 
 /** Whether something in the type takes values that cannot exist. */
-internal fun Type.takesImpossible(): Boolean = when (this) {
+internal fun Type.takesImpossible(): Boolean = if (holds and INTERSECTIONS == 0) false else when (this) {
     is ClassType -> args.indices.any { i ->
         val a = args[i]
         a.variance != Variance.STAR && (a.type.takesImpossible() || a.type is InterType && a.type.isImpossible && (a.variance == Variance.IN || symbol.params[i].variance == Variance.IN))

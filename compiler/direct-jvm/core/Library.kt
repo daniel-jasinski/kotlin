@@ -96,7 +96,16 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
 
     /** A class of the language itself, which hides one of the same name from a star import. */
     fun builtin(name: String): ClassSymbol? =
-        if (parent != null) parent.builtin(name) else builtinPackages.firstOrNull { "$it/$name" in builtinClasses }?.let { classOrNull("$it/$name") }
+        if (parent != null) parent.builtin(name) else builtinNames[name]?.let { classOrNull(it) }
+
+    private val builtinNames: Map<String, String> by lazy {
+        val names = HashMap<String, String>()
+        for (id in builtinClasses.keys) if (id.substringBeforeLast('/') in builtinPackages) {
+            val name = id.substringAfterLast('/')
+            names.merge(name, id) { a, b -> if (builtinPackages.indexOf(a.substringBeforeLast('/')) < builtinPackages.indexOf(b.substringBeforeLast('/'))) a else b }
+        }
+        names
+    }
 
     fun packageScope(name: String): PackageScope = packages.getOrPut(name) { PackageScope(name) }
 

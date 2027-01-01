@@ -651,7 +651,9 @@ that reason
   types, and keeps its descriptor, so that most walks over a type end at
   its root,
 * a lookup hands on one level of candidates at a time and leaves out the
-  empty ones,
+  empty ones. A class keeps the names that it `lacks`, since most questions
+  about a member have that answer, and a scope keeps the steps of a lookup
+  that starts in it,
 * `Parser` reads most files in one pass over their characters and one over
   their tokens, and writes the tree directly into the arrays of `Ast`. A
   node comes after its children there, so that the left side of an

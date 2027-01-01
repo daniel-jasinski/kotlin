@@ -86,12 +86,11 @@ class Infer {
     /** Variables that the body of a lambda still has to determine. */
     val builders = HashSet<InferVar>()
 
-    class Mark(val constraints: Int, val fixes: Int)
-
-    fun mark() = Mark(undo.size, fixes.size)
-    fun rollback(to: Mark) {
-        while (undo.size > to.constraints) undo.removeLast().removeLast()
-        while (fixes.size > to.fixes) fixes.removeLast().fixed = null
+    /** How many constraints there are, in the upper half, and how many variables with a type. */
+    fun mark(): Long = undo.size.toLong() shl 32 or fixes.size.toLong()
+    fun rollback(to: Long) {
+        while (undo.size > (to ushr 32).toInt()) undo.removeLast().removeLast()
+        while (fixes.size > to.toInt()) fixes.removeLast().fixed = null
     }
 
     private fun push(list: ArrayList<Type>, t: Type) {

@@ -1,6 +1,5 @@
 package org.jetbrains.kotlin.direct
 
-import org.jetbrains.kotlin.load.java.possibleGetMethodNames
 import org.jetbrains.kotlin.load.java.setMethodName
 import org.jetbrains.kotlin.metadata.ProtoBuf
 import org.jetbrains.kotlin.metadata.deserialization.Flags
@@ -1869,10 +1868,12 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun selectName(receiver: Expr, name: String, forWrite: Boolean = false): Expr = selectOrNull(receiver, name, forWrite) ?: decline("unresolved reference: $name")
 
     private fun selectOrNull(receiver: Expr, name: String, forWrite: Boolean): Expr? {
-        val own = memberProperties(receiver, name)
-        if (own.size > 1) decline("ambiguous property")
-        own.singleOrNull()?.let { return it }
-        synthetic(receiver, name)?.let { return it }
+        if (!without(receiver, name)) {
+            val own = memberProperties(receiver, name)
+            if (own.size > 1) decline("ambiguous property")
+            own.singleOrNull()?.let { return it }
+            synthetic(receiver, name)?.let { return it }
+        }
         // Extensions that are members of an instance in sight, then those of the file.
         val low = ArrayList<List<PropertySymbol>>(0)
         for (step in tower()) when (step) {
@@ -2006,8 +2007,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val component = memberTypes(t).any { m -> m.symbol.ancestry.keys.any { it is JavaClass && name in it.components } } && members(t, "get" + name.replaceFirstChar { it.uppercaseChar() }) { c, n -> c.allFunctions(n) }.none { (f) -> f.params.isEmpty() }
         if (name[0].isUpperCase() && !component) return null
         // `getVMParameters` and `getVmParameters` give the same property.
-        if (!component && possibleGetMethodNames(Name.identifier(name)).map { it.identifier }.count { g -> g.startsWith("get") && members(t, g) { c, n -> c.allFunctions(n) }.any { (f, _) -> f.origin == Origin.JAVA && f.params.isEmpty() && f.receiver == null && !f.isStatic } } > 1) decline("two getters of one property")
-        for (getterName in if (component) listOf(name) else possibleGetMethodNames(Name.identifier(name)).map { it.identifier }) {
+        if (!component && module.getters(name).count { g -> g.startsWith("get") && members(t, g) { c, n -> c.allFunctions(n) }.any { (f, _) -> f.origin == Origin.JAVA && f.params.isEmpty() && f.receiver == null && !f.isStatic } } > 1) decline("two getters of one property")
+        for (getterName in if (component) listOf(name) else module.getters(name)) {
             val getter = members(t, getterName) { c, n -> c.allFunctions(n) }.firstOrNull { (f, _) ->
                 (f.origin == Origin.JAVA || (f.isOverride || f.origin == Origin.KOTLIN) && f.receiver == null) && f.contexts == 0 && f.params.isEmpty() && f.typeParams.isEmpty() && !f.isStatic && !f.isSuspend && f.result != Builtins.unit && canSee(f, receiver)
             } ?: continue

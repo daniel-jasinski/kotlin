@@ -1,6 +1,8 @@
 package org.jetbrains.kotlin.direct
 
 import org.jetbrains.kotlin.load.java.JvmAbi
+import org.jetbrains.kotlin.load.java.possibleGetMethodNames
+import org.jetbrains.kotlin.name.Name
 import java.util.concurrent.ConcurrentHashMap
 
 private val defaultImports = listOf(
@@ -195,6 +197,10 @@ internal fun stringArgument(ast: Ast, n: Int): String? {
 abstract class Scope(open val parent: Scope?) {
     /** A [ClassSymbol], [TypeParam] or [AliasSymbol]. */
     open fun classifier(name: String): Any? = null
+
+    /** The steps of a lookup that starts here, once one did. See [CallResolver.tower]. */
+    @Volatile
+    internal var tower: Tower? = null
 }
 
 class ParamScope(val params: List<TypeParam>, parent: Scope) : Scope(parent) {
@@ -360,10 +366,13 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         checkOptions()
         for (file in files) file.declareCallables()
         for (file in files) {
+            for (f in file.functions) ownNames.add(f.name)
+            for (p in file.properties) ownNames.add(p.name)
             for (f in file.functions) functions.getOrPut(file.pack + "/" + f.name) { ArrayList(2) }.add(f)
             for (p in file.properties) properties.getOrPut(file.pack + "/" + p.name) { ArrayList(1) }.add(p)
         }
         if (fragment != null) pairs = Pairs(this).also { it.link(functions, properties) }
+        declared = true
     }
 
     /** The class behind the `expect` class [id], null if the source set does not know it. */
@@ -404,9 +413,22 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
     fun defaultFunctions(name: String): List<FunctionSymbol> = importedFunctions.getOrPut(name) { defaultImports.flatMap { functions(it, name) } }
     fun defaultProperties(name: String): List<PropertySymbol> = importedProperties.getOrPut(name) { defaultImports.flatMap { properties(it, name) } }
 
+    private val getterNames = ConcurrentHashMap<String, List<String>>()
+
+    /** What Java can call the getter of a property. */
+    fun getters(name: String): List<String> = getterNames[name] ?: (if (name.isEmpty() || !Character.isJavaIdentifierStart(name[0])) emptyList() else possibleGetMethodNames(Name.identifier(name)).map { it.identifier }).also { getterNames[name] = it }
+
+    private val readerNames = ConcurrentHashMap<String, List<String>>()
+
+    /** The same, and the name that a property with a letter outside ASCII in front would have. */
+    fun readers(name: String): List<String> = readerNames[name] ?: (getters(name) + ("get" + name.replaceFirstChar { it.uppercaseChar() })).distinct().also { readerNames[name] = it }
+
+    /** The names of all functions and properties outside of classes, of which most that code asks for are none. */
+    private val ownNames = HashSet<String>()
+
     /** The declarations of the module's own sources, over all files of a package. */
-    fun ownFunctions(pack: String, name: String): List<FunctionSymbol> = functions["$pack/$name"].orEmpty()
-    fun ownProperties(pack: String, name: String): List<PropertySymbol> = properties["$pack/$name"].orEmpty()
+    fun ownFunctions(pack: String, name: String): List<FunctionSymbol> = if (name !in ownNames) emptyList() else functions["$pack/$name"].orEmpty()
+    fun ownProperties(pack: String, name: String): List<PropertySymbol> = if (name !in ownNames) emptyList() else properties["$pack/$name"].orEmpty()
     fun ownClass(pack: String, name: String): SourceClass? = classes["$pack/$name"]
 
     /** The direct subclasses of the sealed classes, by name. */
@@ -416,14 +438,14 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
         result
     }
 
-    fun functions(pack: String, name: String): List<FunctionSymbol> = merged(functions["$pack/$name"].orEmpty(), library.packageScope(pack).functions(name)) { own, f ->
+    fun functions(pack: String, name: String): List<FunctionSymbol> = merged(ownFunctions(pack, name), library.packageScope(pack).functions(name)) { own, f ->
         matches(own, Subst.NONE, f, Subst.NONE) && own.params.indices.all { own.params[it].let { p -> p.name == f.params[it].name && p.default == f.params[it].default && (p.vararg == null) == (f.params[it].vararg == null) } }
     }
-    fun properties(pack: String, name: String): List<PropertySymbol> = merged(properties["$pack/$name"].orEmpty(), library.packageScope(pack).properties(name)) { own, p -> matchesProperty(own, Subst.NONE, p, Subst.NONE) }
+    fun properties(pack: String, name: String): List<PropertySymbol> = merged(ownProperties(pack, name), library.packageScope(pack).properties(name)) { own, p -> matchesProperty(own, Subst.NONE, p, Subst.NONE) }
 
     /** A declaration of the module replaces the same one of a library. */
     private inline fun <S : CallableSymbol> merged(own: List<S>, others: List<S>, same: (S, S) -> Boolean): List<S> =
-        if (own.isEmpty() || others.isEmpty()) own + others
+        if (own.isEmpty()) others else if (others.isEmpty()) own
         else own + others.filter { o -> own.none { it.visibility == Visibility.PUBLIC && it.hidden == o.hidden && it.contexts == 0 && same(it, o) } }
     fun classifier(pack: String, name: String): Any? {
         val id = "$pack/$name"
@@ -432,6 +454,17 @@ class Module(val name: String, library: Library, val options: Options, javaFiles
 
     /** `a/b/C/D` for a class nested in a class of package `a.b`. */
     fun classifierByPath(path: String): Any? {
+        if (!declared) return find(path)
+        val hit = paths[path] ?: (find(path) ?: Unit).also { paths[path] = it }
+        return if (hit === Unit) null else hit
+    }
+
+    private val paths = ConcurrentHashMap<String, Any>()
+
+    /** Whether all classes of the module are known. */
+    private var declared = false
+
+    private fun find(path: String): Any? {
         val parts = path.split('/')
         for (split in parts.lastIndex downTo 0) {
             val pack = parts.subList(0, split).joinToString("/")

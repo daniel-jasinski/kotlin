@@ -11,7 +11,12 @@ internal class LocalNames(private val file: SourceFile) {
     private val counts = HashMap<String, Int>()
     private val taken = HashSet<String>()
 
+    /** The first node from each one on that can have a name or change the names in it. */
+    private val named = IntArray(ast.size + 1)
+
     init {
+        named[ast.size] = ast.size
+        for (n in ast.size - 1 downTo 0) named[n] = if (ast.kind(n) in NAMED) n else named[n + 1]
         ast.each(0) { n -> if (ast.kind(n) == CLASS || ast.kind(n) == OBJECT_DECLARATION) type(n, prefix() + ast.name(n)) else declaration(n, file.facade) }
     }
 
@@ -60,6 +65,7 @@ internal class LocalNames(private val file: SourceFile) {
     }
 
     private fun walk(n: Int, around: String) {
+        if (named[n] >= ast.next(n)) return
         when (ast.kind(n)) {
             FUNCTION, PROPERTY -> declaration(n, around)
             CLASS -> { val own = around + "$" + Parentheses.hide(ast.name(n)); names[n] = own; type(n, own) }
@@ -80,3 +86,5 @@ internal class LocalNames(private val file: SourceFile) {
         }
     }
 }
+
+private val NAMED = KindSet(FUNCTION, PROPERTY, CLASS, OBJECT_LITERAL, OBJECT_DECLARATION, ENUM_ENTRY, LAMBDA_EXPRESSION, CALLABLE_REFERENCE_EXPRESSION)

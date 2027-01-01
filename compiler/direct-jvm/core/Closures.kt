@@ -37,18 +37,21 @@ internal class Body(val kind: Kind, val parent: Body?, val cls: SourceClass?) {
 
 /**
  * Finds what every lambda, local function and local class captures, and which
- * variables need a heap cell because two bodies share them. Runs over a whole
- * module after its bodies are resolved, since a local function can be called
- * before the variables it reaches are all known.
+ * variables need a heap cell because two bodies share them. Runs over whole
+ * files after their bodies are resolved, since a local function can be called
+ * before the variables it reaches are all known. No code of another file can
+ * reach what is local.
  */
-internal class Closures(private val inliner: InlinePlans) {
+internal class Closures private constructor(
+    private val inliner: InlinePlans, private val outers: ConcurrentHashMap<SourceClass, Local>, private val outerOf: ConcurrentHashMap<Local, SourceClass>,
+) {
+    constructor(inliner: InlinePlans) : this(inliner, ConcurrentHashMap(), ConcurrentHashMap())
+
     private val homes = HashMap<Local, Body>()
     private val edges = ArrayList<Pair<Body, Any>>()
     private val classBodies = HashMap<SourceClass, Body>()
     private val functionBodies = HashMap<FunctionSymbol, Body>()
     private val lambdaBodies = HashMap<LambdaExpr, Body>()
-    private val outers = ConcurrentHashMap<SourceClass, Local>()
-    private val outerOf = ConcurrentHashMap<Local, SourceClass>()
     private var early: SourceClass? = null
     private var changed = false
 
@@ -78,13 +81,19 @@ internal class Closures(private val inliner: InlinePlans) {
     /** Whether the variable lives in a `Ref` object. */
     fun isCell(l: Local): Boolean = l.crossed && (l.isVar || l.uninitialized)
 
-    fun run(files: Collection<SourceFile>) {
-        for (file in files) {
-            val top = Body(Body.Kind.METHOD, null, null)
-            for (f in file.functions) function(f, Body(Body.Kind.METHOD, null, null))
-            for (p in file.properties) property(p, null, top)
+    fun run(files: Collection<SourceFile>, crew: Crew) {
+        for (part in crew.map(files.toList(), { it.ast.size }) { file -> Closures(inliner, outers, outerOf).also { it.run(file) } }) {
+            classBodies.putAll(part.classBodies)
+            functionBodies.putAll(part.functionBodies)
+            lambdaBodies.putAll(part.lambdaBodies)
         }
-        for (file in files) for (c in file.allClasses()) members(c, null)
+    }
+
+    private fun run(file: SourceFile) {
+        val top = Body(Body.Kind.METHOD, null, null)
+        for (f in file.functions) function(f, Body(Body.Kind.METHOD, null, null))
+        for (p in file.properties) property(p, null, top)
+        for (c in file.allClasses()) members(c, null)
         do {
             changed = false
             for ((b, target) in edges) link(b, target)

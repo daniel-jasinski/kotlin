@@ -31,6 +31,11 @@ class Candidate(
     val outer: Boolean = false,
 )
 
+/** The steps of a name lookup, innermost first. Those of the [locals] come before all others. */
+internal class Tower(val locals: List<CallResolver.Step>, val outer: List<CallResolver.Step>) {
+    val steps = ArrayList<CallResolver.Step>(locals.size + outer.size).also { it.addAll(locals); it.addAll(outer) }
+}
+
 /** A candidate with its arguments matched to parameters and its type parameters replaced by variables. */
 class Applied(
     val candidate: Candidate, val slots: IntArray, val vars: List<InferVar>, val subst: Subst, val paramTypes: List<Type>, val defaults: Boolean,
@@ -45,6 +50,8 @@ class Applied(
         else ClassType(type.symbol, type.args, type.nullable, type.ext, Written(alias, alias.params.indices.map { Arg(Variance.INV, typeArgs[it]) }, false, type.notes), type.contexts)
     }
 }
+
+private val NO_VARIABLES = ArrayList<InferVar>(0)
 
 /** Stands for `_` among the type arguments of a call. */
 internal val INFERRED: Type = InferVar(TypeParam("_", Variance.INV)).type
@@ -173,45 +180,48 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
      * comes last. A step that is a value also offers every extension that takes
      * it as the receiver before the lookup goes on to the next step.
      */
-    protected sealed class Step
-    protected class LocalStep(val scope: Scope) : Step()
-    protected class SelfStep(val scope: Scope?, val companion: ClassSymbol?) : Step()
-    protected class StaticStep(val owner: ClassSymbol) : Step()
-    protected class FileStep(val scope: FileScope) : Step()
+    internal sealed class Step
+    internal class LocalStep(val scope: Scope) : Step()
+    internal class SelfStep(val scope: Scope?, val companion: ClassSymbol?) : Step()
+    internal class StaticStep(val owner: ClassSymbol) : Step()
+    internal class FileStep(val scope: FileScope) : Step()
 
     private val getters = HashMap<String, String>()
-    private var towerScope: Scope? = null
-    private var towerSteps: List<Step> = emptyList()
 
-    protected fun tower(): List<Step> {
-        if (towerScope === scope) return towerSteps
-        val locals = ArrayList<Step>()
-        val outer = ArrayList<Step>()
-        var s: Scope? = scope
-        while (s != null) {
-            when (s) {
-                is LocalScope, is FieldScope -> locals.add(LocalStep(s))
-                is ReceiverScope -> outer.add(SelfStep(s, null))
-                is ClassScope -> {
-                    val own = s.symbol
-                    if (!s.static || own.isObject) outer.add(SelfStep(s, null))
-                    for (c in generateSequence(own) { it.superclass }) {
-                        outer.add(StaticStep(c))
-                        val companion = c.companion?.takeIf { it !== own && (c === own || module.visible(it, scope, file)) } ?: continue
-                        if (c === own) outer.add(StaticStep(companion))
-                        outer.add(SelfStep(null, companion))
+    internal fun tower(): List<Step> = (scope.tower ?: tower(scope)).steps
+
+    private fun tower(from: Scope): Tower {
+        val around = from.parent
+        // A scope that is no class sees the companions that the one around it sees.
+        val built = if (from is LocalScope || from is FieldScope) (around?.let { it.tower ?: tower(it) }).let { Tower(listOf<Step>(LocalStep(from)) + it?.locals.orEmpty(), it?.outer.orEmpty()) } else {
+            val locals = ArrayList<Step>()
+            val outer = ArrayList<Step>()
+            var s: Scope? = from
+            while (s != null) {
+                when (s) {
+                    is LocalScope, is FieldScope -> locals.add(LocalStep(s))
+                    is ReceiverScope -> outer.add(SelfStep(s, null))
+                    is ClassScope -> {
+                        val own = s.symbol
+                        if (!s.static || own.isObject) outer.add(SelfStep(s, null))
+                        for (c in generateSequence(own) { it.superclass }) {
+                            outer.add(StaticStep(c))
+                            val companion = c.companion?.takeIf { it !== own && (c === own || module.visible(it, from, file)) } ?: continue
+                            if (c === own) outer.add(StaticStep(companion))
+                            outer.add(SelfStep(null, companion))
+                        }
                     }
+                    is FileScope -> outer.add(FileStep(s))
                 }
-                is FileScope -> outer.add(FileStep(s))
+                s = s.parent
             }
-            s = s.parent
+            Tower(locals, outer)
         }
-        towerScope = scope
-        towerSteps = locals + outer
-        return towerSteps
+        from.tower = built
+        return built
     }
 
-    protected fun valueOf(s: SelfStep): Expr = (if (s.companion != null) objectRef(s.companion) else implicitThis(s.scope!!)!!).also {
+    internal fun valueOf(s: SelfStep): Expr = (if (s.companion != null) objectRef(s.companion) else implicitThis(s.scope!!)!!).also {
         if (contextual || scopeMarkers(it.type).isNotEmpty()) unnamed.add(it)
     }
 
@@ -294,6 +304,12 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     protected fun give(level: List<Candidate>, take: Take): Boolean = level.isNotEmpty() && take.take(level)
 
+    /** Whether the value surely has no member of this name. */
+    protected fun without(value: Expr, name: String): Boolean {
+        val t = infer.zonk(value.type)
+        return t is ClassType && (t.nullable || t.symbol.lacks(name, module) && plainType(value).let { it !is ClassType || it.symbol === t.symbol || it.symbol.lacks(name, module) })
+    }
+
     private fun implicit(name: String, take: Take): Boolean {
         val steps = tower()
         // Values of function types with receiver, and the instances that can be that receiver.
@@ -309,8 +325,9 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             is SelfStep -> {
                 val self = valueOf(step)
                 if (hiding(name, self, take)) return true
-                if (give(ownFunctions(self, name), take)) return true
-                val own = memberProperties(self, name, called = true)
+                val lacks = without(self, name)
+                if (!lacks && give(ownFunctions(self, name), take)) return true
+                val own = if (lacks) emptyList() else memberProperties(self, name, called = true)
                 if (own.isNotEmpty()) { if (give(invokes(own), take)) return true; own.filterTo(values) { takesReceiver(it) } }
                 for (v in values) if (give(invokeOn(v, self), take)) return true
                 for (v in own) if (outer(v, take)) return true
@@ -344,6 +361,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
 
     private fun explicit(name: String, receiver: Expr, take: Take): Boolean {
         if (hiding(name, receiver, take)) return true
+        if (without(receiver, name)) return extensions(name, receiver, take)
         if (give(ownFunctions(receiver, name), take)) return true
         val own = memberProperties(receiver, name, called = true)
         if (own.isNotEmpty()) {
@@ -372,7 +390,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             }
             is SelfStep -> {
                 val self = valueOf(step)
-                if (admitsNull(infer.zonk(self.type))) continue
+                if (admitsNull(infer.zonk(self.type)) || without(self, name)) continue
                 if (give(extensionsIn(self, name, receiver), take)) return true
                 val own = memberProperties(self, name, called = true)
                 if (own.isNotEmpty()) if (give(own.flatMap { invokeOn(it, receiver) }, take)) return true
@@ -608,8 +626,8 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         }
 
         val generic = if (c.alias != null) c.alias.params else if (fn.isConstructor && fn.owner != null) constructorParams(c) else fn.typeParams
-        val vars = ArrayList<InferVar>()
-        val typeArgs = generic.mapIndexed { i, p -> types?.get(i)?.takeIf { it !== INFERRED } ?: InferVar(p, fn).also { vars.add(it) }.type }
+        val vars: ArrayList<InferVar> = if (generic.isEmpty()) NO_VARIABLES else ArrayList(generic.size)
+        val typeArgs = if (generic.isEmpty()) emptyList() else generic.mapIndexed { i, p -> types?.get(i)?.takeIf { it !== INFERRED } ?: InferVar(p, fn).also { vars.add(it) }.type }
         val own = Subst.of(generic, typeArgs)
         val outer = c.owner?.let { if (fn.isConstructor) Subst.of(it.symbol.params, it.args.map { a -> a.type }) else substOf(it) } ?: Subst.NONE
         val subst = if (c.alias != null) aliased(c, own) else if (own === Subst.NONE) outer else if (outer === Subst.NONE) own else own.then(outer)
@@ -642,7 +660,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
         // Some Java collections have the parameter of the interface, which takes no list of `String?` for one of `String`.
         if (fn.origin == Origin.JAVA && fn.name == "addAll" && c.owner?.args?.singleOrNull()?.type.let { it != null && !(if (it is FlexType) it.lower else it).nullable } &&
             args.any { a -> infer.zonk(a.expr.type).classType?.args?.singleOrNull()?.type?.nullable == true }) decline("collection of values that can be null")
-        val values = (0 until contexts).map { contextValue(paramTypes[it]) ?: return null }
+        val values = if (contexts == 0) emptyList() else (0 until contexts).map { contextValue(paramTypes[it]) ?: return null }
         return Applied(c, slots, vars, subst, paramTypes, defaults, typeArgs, values, file)
     }
 
@@ -795,9 +813,11 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
                 return null
             }
             val fitting = ArrayList<Applied>()
+            // The last one that fits without leaving anything behind.
+            var plain: Applied? = null
             for (c in level) {
                 val m = infer.mark()
-                apply(c, args, types)?.let { fitting.add(it) }
+                apply(c, args, types)?.let { fitting.add(it); if (it.vars.isEmpty() && infer.mark() == m) plain = it }
                 infer.rollback(m)
             }
             // A reference that no candidate can take sends the call to the next level.
@@ -806,7 +826,7 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             if (fitting.size > 1 && fitting.any { f -> args.indices.any { i -> args[i].expr !is Deferred && f.candidate.fn.params[f.slots[i]].let { it.vararg ?: it.type }.let { functionType(it, null) }?.symbol?.isSuspendFunction == true && !isSuspend(args[i].expr.type) } }) decline("overload on a suspend conversion")
             val normal = fitting.filter { !it.candidate.fn.lowPriority }
             val best = specific(normal.ifEmpty { fitting }, args, types)
-            return apply(best.candidate, args, types)!!
+            return if (best === plain) best else apply(best.candidate, args, types)!!
         }
     }
 
