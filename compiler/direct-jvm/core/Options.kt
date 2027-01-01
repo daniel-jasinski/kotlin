@@ -22,7 +22,7 @@ class Fragment(val name: String, val sources: Set<Path>, val parents: List<Fragm
  * An option that this compiler does not follow is declined, and so is a
  * language feature that is not as the language version has it.
  */
-class Options(arguments: List<String> = emptyList()) {
+class Options(internal val arguments: List<String> = emptyList()) {
     /** The markers that need no opt-in in the module. */
     val optIn: Set<String>
 

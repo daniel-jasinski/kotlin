@@ -41,7 +41,7 @@ internal class Body(val kind: Kind, val parent: Body?, val cls: SourceClass?) {
  * module after its bodies are resolved, since a local function can be called
  * before the variables it reaches are all known.
  */
-internal class Closures(private val module: Module, private val inliner: InlinePlans) {
+internal class Closures(private val inliner: InlinePlans) {
     private val homes = HashMap<Local, Body>()
     private val edges = ArrayList<Pair<Body, Any>>()
     private val classBodies = HashMap<SourceClass, Body>()
@@ -81,13 +81,13 @@ internal class Closures(private val module: Module, private val inliner: InlineP
     /** Whether the variable lives in a `Ref` object. */
     fun isCell(l: Local): Boolean = l.crossed && (l.isVar || l.uninitialized)
 
-    fun run() {
-        for (file in module.files) {
+    fun run(files: Collection<SourceFile>) {
+        for (file in files) {
             val top = Body(Body.Kind.METHOD, null, null)
             for (f in file.functions) function(f, Body(Body.Kind.METHOD, null, null))
             for (p in file.properties) property(p, null, top)
         }
-        for (c in module.allClasses()) members(c, null)
+        for (file in files) for (c in file.allClasses()) members(c, null)
         do {
             changed = false
             for ((b, target) in edges) link(b, target)

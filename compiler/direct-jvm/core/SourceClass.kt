@@ -308,7 +308,7 @@ class SourceClass(
         membersBuilt = true
         if (primaryParams.isNotEmpty()) for ((i, n) in primaryParams.withIndex()) {
             if (!ast.has(n, KW_VAL) && !ast.has(n, KW_VAR)) continue
-            val param = primary!!.params[i]
+            val param = (primary ?: decline("constructor of an interface")).params[i]
             val p = PropertySymbol(param.name)
             p.owner = this
             p.file = file

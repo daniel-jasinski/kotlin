@@ -9,8 +9,11 @@ import java.net.URLClassLoader
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.system.exitProcess
+import org.jetbrains.kotlin.direct.Compiled
 import org.jetbrains.kotlin.direct.Decline
 import org.jetbrains.kotlin.direct.DirectCompiler
 import org.jetbrains.kotlin.direct.Options
@@ -20,6 +23,9 @@ private const val IDLE_MINUTES = 30L
 
 /** Few builds have more than one version of the standard library or of the JDK. */
 private const val COMPILERS = 3
+
+/** How many characters the sources can have that the process remembers the compilation of, each of which takes about 13 bytes. */
+private const val REMEMBERED = 30_000_000L
 
 /** Longer than most pauses within a build. */
 private const val PAUSE_SECONDS = 10L
@@ -43,25 +49,47 @@ fun main(args: Array<String>) {
         }
     }
     val compilers = Compilers(classpath)
+    val rest = Rest { if (args.isNotEmpty()) archive.value }
     while (true) {
-        val pause = after(PAUSE_SECONDS) { if (args.isNotEmpty()) archive.value }
-        val idle = after(TimeUnit.MINUTES.toSeconds(IDLE_MINUTES)) { exitProcess(0) }
-        val request = try { Request.read(input) } catch (_: EOFException) {
+        val (id, request) = try { input.readInt() to Request.read(input) } catch (_: EOFException) {
             // The build is over, and with it the last chance. This waits if it has begun.
             if (args.isNotEmpty()) archive.value
             exitProcess(0)
         }
-        pause.cancel(false)
-        idle.cancel(false)
-        val (outcome, text) = try {
-            val refusal = compilers.of(request)(request)
-            if (refusal == null) Outcome.COMPILED to "" else Outcome.REFUSED to refusal
-        } catch (e: Exception) {
-            Outcome.FAILED to e.stackTraceToString()
+        rest.end()
+        thread(name = request.module) {
+            val (outcome, text) = try {
+                compilers.of(request).compile(request)
+            } catch (e: Exception) {
+                Outcome.FAILED to e.stackTraceToString()
+            }
+            synchronized(out) {
+                out.writeInt(id)
+                out.writeByte(outcome.ordinal)
+                out.writeText(text)
+                out.flush()
+            }
+            rest.begin()
         }
-        out.writeByte(outcome.ordinal)
-        out.writeText(text)
-        out.flush()
+    }
+}
+
+/** What the process does while it has nothing to compile: [work] when that takes a while, and in the end nothing more. */
+private class Rest(private val work: () -> Unit) {
+    private var busy = 1
+    private var plans = emptyList<CompletableFuture<Void>>()
+
+    init { begin() }
+
+    @Synchronized
+    fun begin() {
+        if (--busy == 0) plans = listOf(after(PAUSE_SECONDS, work), after(TimeUnit.MINUTES.toSeconds(IDLE_MINUTES)) { exitProcess(0) })
+    }
+
+    @Synchronized
+    fun end() {
+        busy++
+        for (plan in plans) plan.cancel(false)
     }
 }
 
@@ -69,12 +97,14 @@ private fun after(seconds: Long, action: () -> Unit) = CompletableFuture.runAsyn
 
 /** A compiler keeps one standard library and one JDK for good, so each pair of them gets a class loader. */
 private class Compilers(private val own: List<String>) {
+    private val free = Semaphore(Runtime.getRuntime().availableProcessors())
     private var started = false
-    private val loaded = object : LinkedHashMap<List<String>, (Request) -> String?>(8, 0.75f, true) {
-        override fun removeEldestEntry(eldest: Map.Entry<List<String>, (Request) -> String?>) = size > COMPILERS
+    private val loaded = object : LinkedHashMap<List<String>, Loaded>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: Map.Entry<List<String>, Loaded>) = size > COMPILERS
     }
 
-    fun of(request: Request): (Request) -> String? {
+    @Synchronized
+    fun of(request: Request): Loaded {
         val library = request.classpath.filter { File(it).name.startsWith("kotlin-stdlib") }.flatMap { listOf(it, File(it).length().toString(), File(it).lastModified().toString()) }
         val jdk = request.options.filter { it.startsWith("-jdk-home=") || it.startsWith("-Xjdk-release=") }
         return loaded.getOrPut(library + jdk + request.compiler) {
@@ -83,38 +113,66 @@ private class Compilers(private val own: List<String>) {
             val loader = if (!started && files == own) Compilers::class.java.classLoader
             else URLClassLoader(files.map { File(it).toURI().toURL() }.toTypedArray(), ClassLoader.getPlatformClassLoader())
             started = true
-            val type = loader.loadClass(Compilation::class.java.name)
-            val compile = type.getMethod("compile", List::class.java, String::class.java, List::class.java, List::class.java, String::class.java)
-            val compilation = type.getConstructor().newInstance();
-            { r -> compile.invoke(compilation, r.classpath, r.module, r.sources, r.options, r.output) as String? }
+            Loaded(loader.loadClass(Compilation::class.java.name), free)
         }
     }
 }
 
-/** Runs in the class loader of a compiler, so that the server only shares classes of the JDK with it. */
-class Compilation {
-    private val compiler = DirectCompiler()
-    private var known: Any? = null
+/** A [Compilation] in another class loader. */
+private class Loaded(type: Class<*>, free: Semaphore) {
+    private val compilation = type.getConstructor(Semaphore::class.java).newInstance(free)
+    private val compile = type.getMethod("compile", List::class.java, String::class.java, List::class.java, List::class.java, String::class.java, String::class.java)
 
-    /** The result is why the compiler refused the module, or null. */
-    fun compile(classpath: List<String>, module: String, sources: List<String>, options: List<String>, output: String): String? {
-        val libraries = classpath.map { Path.of(it) }
-        // What a directory has can change without a trace on it.
-        val stamp = if (libraries.any { Files.isDirectory(it) }) null else libraries.map { Triple(it, Files.size(it), Files.getLastModifiedTime(it)) }
-        if (stamp == null || stamp != known) compiler.forget()
-        known = stamp
+    fun compile(r: Request): Pair<Outcome, String> {
+        val answer = compile.invoke(compilation, r.classpath, r.module, r.sources, r.options, r.destination, r.output) as Map.Entry<*, *>
+        return (if (answer.key == true) Outcome.COMPILED else Outcome.REFUSED) to answer.value as String
+    }
+}
+
+/** Runs in the class loader of a compiler, so that the server only shares classes of the JDK with it. */
+class Compilation(free: Semaphore) {
+    private val compiler = DirectCompiler(free = free)
+
+    /** What came out of the modules by their destinations, the one that was used last at the end. */
+    private val before = LinkedHashMap<String, Compiled>()
+
+    /**
+     * Writes the files that [destination] does not have like this to [output].
+     * The result is true and the names of the others, or false and why the compiler refused the module.
+     */
+    fun compile(classpath: List<String>, module: String, sources: List<String>, options: List<String>, destination: String, output: String): Map.Entry<Boolean, String> {
+        // Only one compilation at a time can use it.
+        val known = synchronized(before) { before.remove(destination) }
+        var compiled = known
         val classes = try {
-            compiler.compile(libraries, module, sources.map { Path.of(it) }, Options(options))
+            compiler.compile(classpath.map { Path.of(it) }, module, sources.map { Path.of(it) }, Options(options), known).also { compiled = it }.classes
         } catch (e: Decline) {
-            return e.message
+            return java.util.Map.entry(false, e.reason)
+        } finally {
+            compiled?.let { remember(destination, it) }
         }
-        val root = Path.of(output)
-        Files.createDirectories(root)
-        for ((name, bytes) in classes) {
-            val file = root.resolve(name)
+        val (same, others) = classes.entries.partition { (name, bytes) -> isSame(Path.of(destination, name), bytes) }
+        for ((name, bytes) in others) {
+            val file = Path.of(output, name)
             Files.createDirectories(file.parent)
             Files.write(file, bytes)
         }
-        return null
+        return java.util.Map.entry(true, same.joinToString("\n") { it.key })
+    }
+
+    private fun remember(destination: String, compiled: Compiled) = synchronized(before) {
+        before[destination] = compiled
+        var size = before.values.sumOf { it.size.toLong() }
+        val oldest = before.values.iterator()
+        while (size > REMEMBERED) {
+            size -= oldest.next().size
+            oldest.remove()
+        }
+    }
+
+    private fun isSame(file: Path, bytes: ByteArray): Boolean = try {
+        Files.size(file) == bytes.size.toLong() && Files.readAllBytes(file).contentEquals(bytes)
+    } catch (_: IOException) {
+        false
     }
 }

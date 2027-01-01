@@ -37,8 +37,11 @@ when it does not support or cannot prove something. One such place
 declines the whole module. Java files among the sources only tell their
 declarations, as with K2: the caller compiles them with `javac`. The
 compiler declines a standard library from before Kotlin 1.8.20.
-`DirectCompiler(threads)` takes the number of threads, at most 8 by
-default.
+Several threads can use one `DirectCompiler`, each for a module of its
+own. It keeps the symbols of the last 32 class paths as long as the files
+there have the same sizes and times. `DirectCompiler(threads, free)` takes
+the most threads for one module, 2 by default, and a semaphore with the
+processors that all of them share.
 
 `Options` reads the arguments of the K2 command line and declines each
 one that it does not follow:
@@ -95,10 +98,15 @@ A new construct needs a rule for each way K2 can reject it. Without the
 rule, decline. A type that depends on inference can be open until the
 class is written, so read it through `settled`.
 
-Files are parsed, resolved, checked and written in parallel. The number of
-threads changes neither the bytes nor the reason to decline: `Crew.kt`
-returns results in the order of the files, and of several failures the one
-of the first file. `Module.resolveBodies` has these phases:
+Files are parsed, resolved, checked and written in parallel. A module of
+at least 150,000 characters gets a second thread in each of these phases
+if a processor is free then. Two threads are 1.5 to 1.9 times as fast as
+one and take no more time of the processors in total. A third one and
+those after it add less and less, where another module would make full use
+of them. The number of threads changes neither the bytes nor the reason to
+decline: `Crew.kt` returns results in the order of the files, and of
+several failures the one of the first file. `Module.resolveBodies` has
+these phases:
 
 1. One thread settles what one file can ask of another: headers,
    annotations, inferred types of everything that is not private,
@@ -125,6 +133,32 @@ rules:
   number in it is numbered within its file.
 * Options are one immutable object for each compilation.
 * The emitter reads the typed tree and does not write to it.
+
+`compile` also takes what came out of an earlier version of the module. It
+then does not parse a file with the same text again. If all changes are in
+bodies that other files cannot see, or in imports that only such bodies can
+use, then it also keeps the classes of the other files. `Outline` decides
+that from the text: everything around the bodies has to be the same, and a
+body counts if the function or accessor is not inline and has its type
+from elsewhere. The module gets new symbols for all declarations, and the
+changed files get their bodies and classes as always. This relies on
+these rules:
+
+* `SourceFile.expands` has every file whose inline functions a file uses,
+  or whose classes have an accessor for it. Those files get their bodies
+  too, and a file is compiled again with any that it expands, since it has
+  copies of code whose lines can be others now.
+* A class can also need the annotations of what it inherits. They are
+  evaluated without the bodies there.
+* Whatever else a file reads from the bodies or the unfinished classes of
+  another has to go into `expands`, or it has to decline when it is not
+  there. A decline or a failure only means that the whole module is
+  compiled.
+
+A statement more or less in one file took a tenth of the time for the whole
+module, for modules of 170,000 to 1.5 million characters: 10 to 75
+milliseconds on one thread. It takes about 13 bytes of memory for each
+character to keep a module.
 
 ### Multiplatform modules
 
@@ -299,9 +333,15 @@ The action of the plugin runs before that of K2 and ends the task when the
 compiler accepts the module. Nothing is written until then. The plugin
 then deletes the incremental caches of K2, so K2 starts anew when it is
 the next to compile the module. The compiler runs in a process of its own
-for each Gradle daemon, with a heap of 2 GB at most. It takes one module at
-a time and ends after 30 idle minutes. It compiles the whole module after
-each change. When it refuses one, its time comes on top of that of K2.
+for each Gradle daemon, with a heap of 2 GB at most, and ends after 30 idle
+minutes. All tasks that Gradle runs at once share it, with one thread for
+each module and a second one for a large module while the process has less
+to do than processors. So the modules of a build share one warm compiler and
+the symbols of their libraries. The process remembers the last modules, up
+to 30 million characters of source, and compiles only the changed files of
+one where that is enough. Class files that come out as they were are not
+written again. When the compiler refuses a module, its time comes on top of
+that of K2.
 
 When Gradle runs on Java 25 or later, a new process starts from an
 ahead-of-time archive with the loaded classes and the method profiles of
@@ -437,6 +477,16 @@ are `core`, about 2,000 of the accepted upstream tests as one module, and
 random small groups of tests, some of which are declined. It takes about a
 minute.
 
+## Reuse check
+
+Run `bash reuse.sh` from this directory to change `core` and modules made
+of upstream tests step by step. A step adds a statement or an import, or is
+one of the changes of the mutation check. Each version is compiled with what
+the one before left and from nothing, which has to give the same bytes or
+the same reason to decline. The arguments are the number of changes for
+each module, 20 by default, and a seed. The output counts how many versions
+were compiled in part.
+
 ## Speed of the core compiler
 
 Run `bash speed.sh` from this directory to compile the sources of `core`
@@ -449,7 +499,8 @@ memory, where K2 writes them to a directory. Other work on the machine
 changes the numbers a lot, so compare two versions side by side.
 
 The goal is 100,000 lines per second. On the development machine, which
-had other work to do, 8 threads compiled `core`, 23,000 lines in 43 files,
+had other work to do, 8 threads, which was the default then, compiled
+`core`, 23,000 lines in 43 files,
 at medians of 91,000 to 93,000 and at best at 116,000. One thread reached
 39,000 and at best 44,000. K2 reached 2,800 for an earlier `core` of
 17,700 lines. The largest file limits the gain, as one

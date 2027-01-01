@@ -3,15 +3,21 @@ package org.jetbrains.kotlin.direct.gradle
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
-/** One module to compile. The classes go to [output], which does not exist yet. */
+/** One module to compile. What differs from [destination] goes to [output], which is empty. */
 class Request(
-    val compiler: List<String>, val classpath: List<String>, val module: String, val sources: List<String>, val options: List<String>, val output: String,
+    val compiler: List<String>, val classpath: List<String>, val module: String, val sources: List<String>, val options: List<String>, val destination: String, val output: String,
 ) {
     fun write(out: DataOutputStream) {
-        for (list in listOf(compiler, classpath, listOf(module), sources, options, listOf(output))) {
+        for (list in listOf(compiler, classpath, listOf(module), sources, options, listOf(destination), listOf(output))) {
             out.writeInt(list.size)
             list.forEach(out::writeText)
         }
@@ -21,7 +27,7 @@ class Request(
     companion object {
         fun read(input: DataInputStream): Request {
             fun list() = List(input.readInt()) { input.readText() }
-            return Request(list(), list(), list().single(), list(), list(), list().single())
+            return Request(list(), list(), list().single(), list(), list(), list().single(), list().single())
         }
     }
 }
@@ -39,8 +45,8 @@ internal fun DataInputStream.readText(): String = String(readNBytes(readInt()))
 /**
  * The compiler in a process of its own, which stays warm from build to build.
  *
- * It uses several threads for a module, so one process takes the modules of a
- * build one after the other. It ends with the Gradle daemon, or when it has
+ * All tasks of a build share it, so that it is warm for each and keeps one copy
+ * of what they have in common. It ends with the Gradle daemon, or when it has
  * been idle for a while.
  */
 internal object CompilerProcess {
@@ -49,28 +55,68 @@ internal object CompilerProcess {
     /** No module takes this long. A build must not hang because the compiler does. */
     private const val SECONDS = 120L
 
-    private var process: Process? = null
+    private var running: Connection? = null
 
-    /** The process keeps its files in [directory] when it is the first of its kind. */
-    @Synchronized
-    fun compile(request: Request, directory: File) {
-        val process = process?.takeIf { it.isAlive } ?: start(request, directory).also { process = it }
-        val watch = CompletableFuture.runAsync({ process.destroyForcibly() }, CompletableFuture.delayedExecutor(SECONDS, TimeUnit.SECONDS))
-        try {
-            request.write(DataOutputStream(process.outputStream.buffered()))
-            val input = DataInputStream(process.inputStream)
-            val outcome = Outcome.entries[input.readByte().toInt()]
-            val text = input.readText()
-            when (outcome) {
-                Outcome.COMPILED -> {}
-                Outcome.REFUSED -> refuse(text)
-                Outcome.FAILED -> error(text)
+    /**
+     * The result has the files of the destination that stay, by their names in
+     * it. The process keeps its files in [directory] when it is the first of its kind.
+     */
+    fun compile(request: Request, directory: File): List<String> {
+        val connection = synchronized(this) { running?.takeIf { it.isOpen } ?: Connection(start(request, directory)).also { running = it } }
+        val (outcome, text) = connection.ask(request)
+        when (outcome) {
+            Outcome.COMPILED -> return text.lines()
+            Outcome.REFUSED -> refuse(text)
+            Outcome.FAILED -> error(text)
+        }
+    }
+
+    /** Takes the requests of several threads to a process. Its answers come in any order. */
+    private class Connection(private val process: Process) {
+        private val output = DataOutputStream(process.outputStream.buffered())
+        private val waiting = ConcurrentHashMap<Int, CompletableFuture<Pair<Outcome, String>>>()
+        private val last = AtomicInteger()
+
+        @Volatile
+        private var end: IOException? = null
+        val isOpen get() = end == null && process.isAlive
+
+        init {
+            thread(isDaemon = true, name = "direct-jvm answers") {
+                try {
+                    val input = DataInputStream(process.inputStream.buffered())
+                    while (true) waiting.remove(input.readInt())?.complete(Outcome.entries[input.readByte().toInt()] to input.readText())
+                } catch (e: IOException) {
+                    end = e
+                    process.destroyForcibly()
+                    for (answer in waiting.values) answer.completeExceptionally(e)
+                }
             }
-        } catch (e: java.io.IOException) {
-            process.destroyForcibly()
-            throw e
-        } finally {
-            watch.cancel(false)
+        }
+
+        fun ask(request: Request): Pair<Outcome, String> {
+            val id = last.incrementAndGet()
+            val answer = CompletableFuture<Pair<Outcome, String>>()
+            waiting[id] = answer
+            end?.let { throw it }
+            try {
+                synchronized(output) {
+                    output.writeInt(id)
+                    request.write(output)
+                }
+                return answer.get(SECONDS, TimeUnit.SECONDS)
+            } catch (e: ExecutionException) {
+                throw e.cause!!
+            } catch (e: TimeoutException) {
+                process.destroyForcibly()
+                throw e
+            } catch (e: InterruptedException) {
+                // The build is cancelled, which K2 has to notice too.
+                Thread.currentThread().interrupt()
+                throw e
+            } finally {
+                waiting.remove(id)
+            }
         }
     }
 

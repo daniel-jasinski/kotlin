@@ -2,8 +2,12 @@ package org.jetbrains.kotlin.direct
 
 import java.net.URI
 import java.nio.file.FileSystems
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 import org.jetbrains.org.objectweb.asm.AnnotationVisitor
 import org.jetbrains.org.objectweb.asm.ClassReader
@@ -16,11 +20,40 @@ import org.jetbrains.org.objectweb.asm.RecordComponentVisitor
 import org.jetbrains.org.objectweb.asm.TypePath
 import org.jetbrains.org.objectweb.asm.TypeReference
 
+/** How coarse the times of a file system can be, in milliseconds. */
+private const val COARSE = 2000
+private const val FINE = 20
+
 /** The class files a compilation can see: jars and directories after those of [parent], or after the JDK, which is the running one without a [jdk]. With a [release] it has only what Java of that version had. */
 class ClassPath(entries: List<Path>, private val parent: ClassPath? = null, jdk: Path? = null, release: Int? = null) {
     companion object {
         /** The one name of a file or directory. */
         fun key(path: Path): Path = path.toAbsolutePath().normalize()
+
+        /**
+         * What tells the content of a class path from any other: its files with
+         * their sizes and times. It is null when a file is so new that it could
+         * change once more without another time.
+         */
+        fun stamps(entries: List<Path>): List<Any>? {
+            val now = System.currentTimeMillis()
+            var isSettled = true
+            val stamps = ArrayList<Any>()
+            for (entry in entries) Files.walkFileTree(entry, object : SimpleFileVisitor<Path>() {
+                override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
+                    val time = attributes.lastModifiedTime()
+                    // Without anything finer than a millisecond the times are hardly finer than a second or two.
+                    if (time.toMillis() > now - if (time.to(TimeUnit.NANOSECONDS) % 1_000_000 == 0L) COARSE else FINE) isSettled = false
+                    stamps.add(file)
+                    stamps.add(attributes.size())
+                    stamps.add(time)
+                    // Another file with an old time can take the place of one.
+                    attributes.fileKey()?.let(stamps::add)
+                    return if (isSettled) FileVisitResult.CONTINUE else FileVisitResult.TERMINATE
+                }
+            })
+            return stamps.takeIf { isSettled }
+        }
     }
 
     private abstract class Entry {

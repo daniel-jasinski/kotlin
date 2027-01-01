@@ -64,7 +64,10 @@ cp -r lib/build/classes/kotlin/main before
 
 # The module that inlines the function has to follow.
 edit 's/append(action(i))/append(action(i + 1))/' $library
+touch ../earlier
 build inline '^Direct JVM compiler: 3 of 3 ' '^1!2!3!$' --
+# Gradle has nothing to do for classes that stay as they are.
+[[ $(find lib/build/classes/kotlin/main -type f -newer ../earlier) == lib/build/classes/kotlin/main/sample/LibraryKt.class ]] || { echo "FAIL classes written again"; exit 1; }
 
 # K2 reports what is wrong, and nothing of ours is in the way.
 edit 's/fun area(shape: Shape): Int/fun area(shape: Shape): String/' $main

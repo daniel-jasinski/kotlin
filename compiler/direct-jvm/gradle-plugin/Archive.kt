@@ -5,6 +5,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 /** The oldest Java that keeps the profiles of methods too. What an older one keeps is hardly worth the training. */
@@ -87,8 +88,10 @@ fun main(args: Array<String>) {
             sources.add(source.toString())
         }
     }
-    val compilation = Compilation()
+    val compilation = Compilation(Semaphore(1))
     repeat(ROUNDS) {
-        compilation.compile(classpath, "training", sources, listOf("-jvm-target=17", "-jdk-home=" + System.getProperty("java.home")), work.resolve("$it").toString())?.let(::error)
+        val output = work.resolve("$it").toString()
+        val answer = compilation.compile(classpath, "training", sources, listOf("-jvm-target=17", "-jdk-home=" + System.getProperty("java.home")), output, output)
+        if (!answer.key) error(answer.value)
     }
 }

@@ -16,20 +16,14 @@ import org.jetbrains.kotlin.direct.Options
  * [DECLINED], followed by the reason. Every other exception is a defect.
  */
 class DirectBridge {
-    // A compiler serves one thread.
-    private val compilers = ThreadLocal.withInitial { DirectCompiler() }
+    private val compiler = DirectCompiler()
 
     fun compile(request: Array<String>): Map<String, ByteArray> {
         val classpath = request[0].split(File.pathSeparator).map { Path.of(it) }
-        val compiler = compilers.get()
-        // A jar does not change during a run. A directory holds the fresh output of another test module.
-        val stable = classpath.all { it.toString().endsWith(".jar") }
         return try {
             compiler.compile(classpath, request[1], request.drop(3).map { Path.of(it) }, Options(request[2].split('\n').filter { it.isNotEmpty() }))
         } catch (e: Decline) {
             throw UnsupportedOperationException("$DECLINED${e.reason.lineSequence().first()}")
-        } finally {
-            if (!stable) compiler.forget()
         }
     }
 

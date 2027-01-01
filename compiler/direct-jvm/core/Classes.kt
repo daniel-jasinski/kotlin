@@ -28,18 +28,29 @@ private val finals = setOf("getClass()Ljava/lang/Class;", "notify()V", "notifyAl
 private const val PUBLIC = Opcodes.ACC_PUBLIC
 private const val SYNTHETIC = Opcodes.ACC_SYNTHETIC
 
-/** Writes the classes of a module. Those of one source file are the work of one thread. */
-internal class ModuleEmitter(val module: Module, val version: Int) {
+/**
+ * Writes the classes of a module whose files [resolved] have their bodies.
+ * Those of one source file are the work of one thread. If there are [before],
+ * only the files at the places [outdated] get new ones.
+ */
+internal class ModuleEmitter(val module: Module, val version: Int, private val resolved: Collection<SourceFile>, private val before: Compiled? = null, private val outdated: Set<Int> = emptySet()) {
     val hierarchy = Hierarchy(module)
     val plans = InlinePlans(module)
-    val closures = Closures(module, plans)
+    val closures = Closures(plans)
     val serialization: Serialization? = if (module.options.serialization) Serialization(module) else null
 
     /** The classes of the whole module, known when each has its members. */
     private val gens = LinkedHashMap<String, ClassGen>()
     fun written(name: String): ClassGen? = gens[name]
 
-    fun emit(crew: Crew): Map<String, ByteArray> {
+    /** The names of the classes that stay as they are. */
+    private val kept = HashSet<String>().apply { before?.files?.forEachIndexed { i, file -> if (i !in outdated) addAll(file.classes) } }
+
+    /** The declarations of a class that stays as it is, or null for any other. */
+    fun kept(name: String): ClassFile? = if (name in kept) before!!.header(name) else null
+
+    /** The next compilation with the same [key] can take over what it does not change. */
+    fun emit(crew: Crew, key: Any?): Compiled {
         for (file in module.files) {
             for (f in file.functions) if (f.isInline) plans.analyze(f)
             file.properties.forEach(plans::analyze)
@@ -51,12 +62,13 @@ internal class ModuleEmitter(val module: Module, val version: Int) {
             for (f in c.allDeclaredFunctions) if (f.isInline) plans.analyze(f)
             c.allDeclaredProperties.forEach(plans::analyze)
         }
-        closures.run()
-        val parts = crew.map(module.files, { it.ast.size }) { FileEmitter(this, it).also(FileEmitter::write) }
-        for (part in parts) for (gen in part.gens.values) if (gens.put(gen.name, gen) != null) decline("two classes with one name")
+        closures.run(resolved)
+        val parts = crew.map(if (before == null) module.files else module.files.filterIndexed { i, _ -> i in outdated }, { it.ast.size }) { FileEmitter(this, it).also(FileEmitter::write) }
+        for (part in parts) for (gen in part.gens.values) if (gen.name in kept || gens.put(gen.name, gen) != null) decline("two classes with one name")
         // Several files can ask for the same accessor.
         val asked = parts.flatMapTo(LinkedHashSet()) { part -> part.asked.map { (what, name) -> what to name } }
         for ((what, name) in asked) (gens[what.first] ?: decline("accessor in a missing class")).accessor(name, what.second)
+        for (part in parts) for ((what, _) in part.asked) part.expand(gens.getValue(what.first).file)
         for (gen in gens.values) gen.openUp()
         val done = HashMap<String, ByteArray>()
         val waiting = parts.flatMap { it.waiting }.associateByTo(LinkedHashMap()) { it.gen.name }
@@ -64,14 +76,15 @@ internal class ModuleEmitter(val module: Module, val version: Int) {
             c.part.fill(c) { name ->
                 done.getOrPut(name) {
                     waiting.remove(name)?.let(::fill)
-                    (gens[name] ?: decline("class of an inline function is missing")).finish()
+                    gens[name]?.finish() ?: if (name in kept) before!!.classes.getValue("$name.class") else decline("class of an inline function is missing")
                 }
             }
         }
         while (waiting.isNotEmpty()) fill(waiting.remove(waiting.keys.first())!!)
-        for (part in parts) for (gen in part.gens.values) gens.putIfAbsent(gen.name, gen)
+        for (part in parts) for (gen in part.gens.values) if (gens.putIfAbsent(gen.name, gen) == null && gen.name in kept) decline("two classes with one name")
         val all = gens.values.toList()
         val result = LinkedHashMap<String, ByteArray>()
+        for (name in kept) result["$name.class"] = before!!.classes.getValue("$name.class")
         val hidden = all.any { Parentheses.isHidden(it.name) }
         if (hidden && module.files.any { Parentheses.isHidden(it.ast.text) }) decline("private character beside a parenthesis in a class name")
         val shared = all.filter { it.shared != null }.groupBy { it.file.multifile!! }
@@ -81,7 +94,16 @@ internal class ModuleEmitter(val module: Module, val version: Int) {
         }
         val shown = if (hidden) result.entries.associateTo(LinkedHashMap()) { (name, bytes) -> Parentheses.show(name) to Parentheses.show(bytes) } else result
         shown["META-INF/${fileName(module.name)}.kotlin_module"] = moduleFile(module.files.filter { it.isFacade })
-        return shown
+        // All files of such a class have a part in it.
+        for (same in module.files.filter { it.multifile != null }.groupBy { it.multifile }.values) for (file in same) file.expands += same - file
+        val places = HashMap<SourceFile, Int>()
+        module.files.forEachIndexed { i, file -> places[file] = i }
+        val made = parts.associateBy { it.file }
+        val files = module.files.mapIndexed { i, file ->
+            val part = made[file] ?: return@mapIndexed before!!.files[i]
+            CompiledFile(file.ast, part.gens.keys + listOfNotNull(file.multifile?.takeIf(shared::containsKey)), file.expands.mapTo(HashSet(0), places::getValue))
+        }
+        return Compiled(shown, key.takeIf { !hidden }, files)
     }
 
     /**
@@ -128,7 +150,7 @@ internal class Waiting(val part: FileEmitter, val of: SourceClass, val gen: Clas
 internal enum class Keeps { PUBLIC, OWN }
 
 /** Writes the classes that come from one source file. */
-internal class FileEmitter(private val whole: ModuleEmitter, private val file: SourceFile) {
+internal class FileEmitter(private val whole: ModuleEmitter, val file: SourceFile) {
     val module = whole.module
     val hierarchy = whole.hierarchy
     val plans = whole.plans
@@ -155,6 +177,9 @@ internal class FileEmitter(private val whole: ModuleEmitter, private val file: S
     /** The class and method that hold each local function. */
     val homes = HashMap<FunctionSymbol, String>()
     val homeNames = HashMap<FunctionSymbol, String>()
+
+    /** Remembers that [other] has something for this file. */
+    fun expand(other: SourceFile) { if (other !== file) file.expands.add(other) }
 
     fun gen(name: String): ClassGen = gens[name] ?: decline("class not yet written")
     fun classFile(name: String): ClassInfo? = files.getOrPut(name) { module.library.classFile(name) }
@@ -224,6 +249,9 @@ internal class FileEmitter(private val whole: ModuleEmitter, private val file: S
     /** Whether the class needs the actual types of the inline function that makes it. */
     fun reifies(name: String): Boolean = gens[name]?.reifies == true
 
+    private fun accessOf(file: ClassInfo, member: String): Int? =
+        if ('(' in member) file.methods.find { it.name + it.desc == member }?.access else file.fields.find { it.name + it.desc == member }?.access
+
     /**
      * The class that has a member which code in another module could not use,
      * or null if it could. [from] is the class that uses the member.
@@ -233,8 +261,11 @@ internal class FileEmitter(private val whole: ModuleEmitter, private val file: S
         while (true) {
             val gen = whole.written(holder)
             if (gen == null) {
-                val file = classFile(holder) ?: return null
-                val access = (if (desc[0] == '(') file.method(name, desc)?.access else file.fields.find { it.name == name && it.desc == desc }?.access)
+                val kept = whole.kept(holder)
+                val file = kept ?: classFile(holder) ?: return null
+                val access = accessOf(file, name + desc)
+                // It would need another method now.
+                if (kept != null && access != null && access and PUBLIC == 0) decline("member of a class that stays as it is")
                 // A class without a source is copied as a whole, and the copy inherits the member too.
                 if (access != null && access and Opcodes.ACC_PROTECTED != 0 && name != "<init>" && (owner != from.name || from.symbol != null)) decline("protected member in an inline function")
                 if (access != null) return null
@@ -242,7 +273,7 @@ internal class FileEmitter(private val whole: ModuleEmitter, private val file: S
                 continue
             }
             val access = gen.declared[name + desc]
-            if (access != null) return gen.takeIf { access and PUBLIC == 0 && !(gen.travels && (gen === from || access and Opcodes.ACC_PRIVATE == 0)) }
+            if (access != null) return gen.takeIf { access and PUBLIC == 0 && !(gen.travels && (gen === from || access and Opcodes.ACC_PRIVATE == 0)) }?.also { expand(it.file) }
             holder = hierarchy.superName(holder) ?: return null
         }
     }
@@ -600,8 +631,10 @@ internal class FileEmitter(private val whole: ModuleEmitter, private val file: S
         for ((copied, gen) in made) {
             if (copied.superName in names) decline("class of an inline function has another as its parent")
             fun seen(owner: String, member: String) {
-                val c = whole.written(owner) ?: return
-                if (c.host != gen.host && c.declared[member]?.let { it and Opcodes.ACC_PRIVATE != 0 } == true) decline("private member in a class of an inline function")
+                val c = whole.written(owner)
+                if (c?.host == gen.host) return
+                val access = (if (c != null) c.declared[member] else whole.kept(owner)?.let { accessOf(it, member) }) ?: return
+                if (access and Opcodes.ACC_PRIVATE != 0) decline("private member in a class of an inline function")
             }
             copied.write(gen.cw, version, FINAL or Opcodes.ACC_SUPER or PUBLIC, true, names, signatures, ::seen) { to, kind, p, opcode, slot ->
                 MethodGen(gen, to, env, 0, "()V", from.name).reifiedOperation(kind, module.library.marked(p, kind, copy.types) ?: decline("class reification"), opcode, slot)

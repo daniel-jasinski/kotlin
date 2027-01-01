@@ -26,6 +26,9 @@ class SourceFile(val module: Module, val ast: Ast, val number: Int, val fragment
     val scope = FileScope(this)
     val bodies = FileBodies(module, this)
 
+    /** The files whose inline functions this one uses, or whose classes get a method for it. */
+    val expands = HashSet<SourceFile>()
+
     /** Local and anonymous classes, in the order their bodies were resolved. */
     val localClasses = ArrayList<SourceClass>()
     val facade: String

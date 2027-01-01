@@ -1,5 +1,12 @@
 package org.jetbrains.kotlin.direct
 
+/** How many parameters the operators have that take a fixed number. */
+internal val operators = mapOf(
+    "unaryPlus" to 0, "unaryMinus" to 0, "not" to 0, "inc" to 0, "dec" to 0, "iterator" to 0, "hasNext" to 0, "next" to 0,
+    "plus" to 1, "minus" to 1, "times" to 1, "div" to 1, "rem" to 1, "rangeTo" to 1, "rangeUntil" to 1, "contains" to 1, "compareTo" to 1, "equals" to 1,
+    "plusAssign" to 1, "minusAssign" to 1, "timesAssign" to 1, "divAssign" to 1, "remAssign" to 1, "getValue" to 2, "setValue" to 3, "provideDelegate" to 2,
+)
+
 /**
  * Rules of the language that resolving a program does not run into. A program
  * that breaks one is declined, so that K2 can report it.
@@ -904,12 +911,6 @@ class Checks(private val module: Module) {
         }
         if (KW_OPEN in m && KW_OVERRIDE in m && c.modality == Modality.FINAL && c.kind == ClassKind.OBJECT) decline("open member of an object")
     }
-
-    private val operators = mapOf(
-        "unaryPlus" to 0, "unaryMinus" to 0, "not" to 0, "inc" to 0, "dec" to 0, "iterator" to 0, "hasNext" to 0, "next" to 0,
-        "plus" to 1, "minus" to 1, "times" to 1, "div" to 1, "rem" to 1, "rangeTo" to 1, "rangeUntil" to 1, "contains" to 1, "compareTo" to 1, "equals" to 1,
-        "plusAssign" to 1, "minusAssign" to 1, "timesAssign" to 1, "divAssign" to 1, "remAssign" to 1, "getValue" to 2, "setValue" to 3, "provideDelegate" to 2,
-    )
 
     private fun operator(f: FunctionSymbol, c: SourceClass?) {
         if (c == null && f.receiver == null) decline("operator without a receiver")

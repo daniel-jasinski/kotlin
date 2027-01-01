@@ -528,6 +528,11 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (reach() == 2 && !(viaSuper && s.visibility == Visibility.PROTECTED) && fromKotlin(s) && s.visibility != Visibility.LOCAL && generateSequence(s.owner) { it.outer }.none { it is SourceClass && it.home != null } && reachOf(s) < widest) decline("hidden declaration in a public inline function")
     }
 
+    /** Remembers the file whose code goes into this one with a use of [s]. */
+    private fun expand(s: CallableSymbol) {
+        if (s.origin == Origin.SOURCE && (s.isInline || s is PropertySymbol && s.setterInline) && s.file !== file) file.expands.add(s.file!!)
+    }
+
     /** An inline function of a local class cannot use the members of a private class, not even of the one around it. */
     private fun ofPrivate(s: CallableSymbol, dispatch: Expr?) {
         if (s.owner.let { it == null || it === Builtins.any.symbol } || generateSequence(inlined?.owner) { it.outer }.none { it is SourceClass && it.home != null }) return
@@ -1505,6 +1510,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (p.setterVisibility == Visibility.PROTECTED && p.visibility != Visibility.PROTECTED && e.dispatch?.let { d -> plainType(d).let { it != null && infer.zonk(it) != infer.zonk(d.type) } } == true) decline("invisible setter")
         if (p.origin == Origin.JAVA && p.javaGetter != null && p.javaSetter == null) decline("value reassigned")
         if (k != null) flow = flow.forget(k)
+        expand(p)
         return SetProp(p, e.dispatch, e.receiver, value, e.viaSuper).also { it.contexts = e.contexts }
     }
 
@@ -1908,6 +1914,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (limits().limited) copied(p)
         if (p.name == "isInitialized" && p.pack == "kotlin" && p.origin != Origin.SOURCE) return isInitialized(receiver)
         val t = infer.approximate(infer.zonk(subst(p.type)), true)
+        expand(p)
         val e = GetProp(p, dispatch, receiver, t)
         e.declared = t
         e.contexts = values
@@ -2046,6 +2053,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (p.origin == Origin.JAVA && dispatch != null && throughRaw(p, dispatch, p.javaGetter != null)) return GetProp(p, dispatch, null, rawMember(p.type)).also { it.declared = it.type; it.owner = owner }
         val exact = if (owner == null) p.type else substOf(owner)(p.type)
         val declared = infer.approximate(exact, true)
+        expand(p)
         val e = GetProp(p, dispatch, null, declared, dispatch is SuperRef)
         e.declared = declared
         e.owner = owner
@@ -3187,6 +3195,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     /** The function to call: the one that declares the defaults, when the call leaves out parameters of an override. */
     private fun called(fn: FunctionSymbol, values: Array<Expr?>): FunctionSymbol {
+        expand(fn)
         val missing = values.indices.filter { values[it] == null && fn.params[it].vararg == null && !fn.params[it].default }
         if (missing.isEmpty()) return fn
         val sources = missing.map { fn.defaultSource(it)!!.symbol }.distinct()

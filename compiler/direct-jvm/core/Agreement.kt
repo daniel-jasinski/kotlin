@@ -8,11 +8,12 @@ package org.jetbrains.kotlin.direct
 internal class Agreement(private val there: Module, private val here: Module) {
     private val classes = HashMap<SourceClass, SourceClass>()
 
-    fun check() {
+    /** Checks the files at the places [some], or all. */
+    fun check(some: Set<Int>?) {
         val files = here.files.associateBy { it.number }
         val pairs = there.files.map { it to files.getValue(it.number) }
         for ((a, b) in pairs) for ((x, y) in both(classes(a), classes(b), SourceClass::node)) know(x, y)
-        for ((a, b) in pairs) if (a.fragment === there.fragment) file(a, b)
+        for ((a, b) in pairs) if (a.fragment === there.fragment && (some == null || a.number in some)) file(a, b)
     }
 
     private fun differs(what: String): Nothing = decline("common code with another meaning for the platform: $what")

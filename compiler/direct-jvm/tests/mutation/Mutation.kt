@@ -193,7 +193,7 @@ private val swaps = mapOf(
 private val types = listOf("Int", "String", "Any", "Any?", "Unit", "Nothing", "Long", "List<Int>", "() -> Unit")
 
 /** One change to the program, with the name of the rule that made it. */
-private fun mutate(text: String, random: Random): Pair<String, String>? {
+internal fun mutate(text: String, random: Random): Pair<String, String>? {
     val tokens = token.findAll(text).map { it.value }.toMutableList()
     fun code(i: Int) = tokens[i].let { it.isNotBlank() && !it.startsWith("//") && !it.startsWith("/*") }
     val real = tokens.indices.filter(::code)

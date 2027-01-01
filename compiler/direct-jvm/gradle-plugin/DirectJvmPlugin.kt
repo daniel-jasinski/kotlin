@@ -26,6 +26,9 @@ private const val LANGUAGE = "2.5"
 /** The oldest Java that the compiler runs on. */
 private const val JAVA = 17
 
+/** How the names of directories start that keep the classes of a module until the compiler has accepted it. */
+private const val STAGED = "direct"
+
 /** How the names of the compiler plugin start that the compiler does itself. */
 private const val SERIALIZATION = "kotlin-serialization"
 private const val SERVICES = "META-INF/services/"
@@ -98,15 +101,22 @@ internal class DirectAttempt(private val report: Provider<Report>, private val r
     }
 
     private fun attempt(task: KotlinCompile) {
-        val staged = task.temporaryDir.resolve("direct")
-        staged.deleteRecursively()
-        CompilerProcess.compile(request(task, staged), archives)
+        // A build that was cancelled can have left one, and its compilation can still write there.
+        task.temporaryDir.listFiles().orEmpty().filter { it.name.startsWith(STAGED) }.forEach { it.deleteRecursively() }
+        val staged = Files.createTempDirectory(task.temporaryDir.toPath(), STAGED).toFile()
+        val destination = task.destinationDirectory.get().asFile
+        val same = CompilerProcess.compile(request(task, destination, staged), archives).mapTo(HashSet()) { destination.resolve(it) }
         // Without its caches K2 starts anew when it is the one to compile next.
         for (state in listOf(task.taskBuildCacheableOutputDirectory, task.taskBuildLocalStateDirectory)) empty(state.get().asFile)
-        val destination = task.destinationDirectory.get().asFile
-        empty(destination)
-        staged.listFiles()!!.forEach { Files.move(it.toPath(), destination.toPath().resolve(it.name)) }
-        staged.delete()
+        // Gradle does not have to read again what nothing touches.
+        destination.mkdirs()
+        destination.walkBottomUp().filter { it != destination && it !in same && !(it.isDirectory && it.list()!!.isNotEmpty()) }.forEach(::delete)
+        for (file in staged.walk().filter { it.isFile }) {
+            val place = destination.resolve(file.relativeTo(staged)).toPath()
+            Files.createDirectories(place.parent)
+            Files.move(file.toPath(), place)
+        }
+        staged.deleteRecursively()
     }
 
     private fun empty(directory: File) {
@@ -114,7 +124,9 @@ internal class DirectAttempt(private val report: Provider<Report>, private val r
         for (file in directory.listFiles()!!) if (!file.deleteRecursively()) error("$file cannot be deleted")
     }
 
-    private fun request(task: KotlinCompile, output: File): Request {
+    private fun delete(file: File) { if (!file.delete()) error("$file cannot be deleted") }
+
+    private fun request(task: KotlinCompile, destination: File, output: File): Request {
         if (Runtime.version().feature() < JAVA) refuse("Gradle runs on Java older than $JAVA")
         if (!task.scriptSources.isEmpty) refuse("scripts")
         if (rewritten.get()) refuse("atomicfu, which looks for the instructions of K2")
@@ -164,7 +176,7 @@ internal class DirectAttempt(private val report: Provider<Report>, private val r
         // A value can come as an argument of its own.
         for (argument in ArgumentUtils.convertArgumentsToStringList(arguments)) if (argument.startsWith("-")) options += argument else options += "${options.removeLast()}=$argument"
         options += flags
-        return Request(compiler.map { it.path }, classpath, module, sources, options, output.path)
+        return Request(compiler.map { it.path }, classpath, module, sources, options, destination.path, output.path)
     }
 
     /**

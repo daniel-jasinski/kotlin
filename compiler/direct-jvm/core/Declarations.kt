@@ -1,18 +1,31 @@
 package org.jetbrains.kotlin.direct
 
 /**
- * Resolves every body of a module. Each file is the work of one thread, so
- * whatever other files can ask of it is settled before.
+ * Resolves the bodies of a module, or only those that the classes of the files
+ * [some] need. Each file is the work of one thread, so whatever other files can
+ * ask of it is settled before. The result is the files whose bodies are there.
  */
-internal fun Module.resolveBodies(crew: Crew) {
+internal fun Module.resolveBodies(crew: Crew, some: Collection<SourceFile>? = null): Set<SourceFile> {
     for (file in files) file.bodies.headers()
     for (file in files) file.bodies.annotated()
     for (file in files) file.bodies.offers()
     pairs?.check()
     // What the source set sees of another one is checked there.
-    val own = if (complete) files else files.filter { it.fragment === fragment }
-    crew.map(own, { it.ast.size }) { it.bodies.resolve() }
+    val own = (some ?: files).filter { complete || it.fragment === fragment }
+    // Only what becomes a class needs code from elsewhere.
+    val partial = some != null && complete
+    val resolved = LinkedHashSet<SourceFile>()
+    var next: List<SourceFile> = own
+    while (next.isNotEmpty()) {
+        crew.map(next, { it.ast.size }) { it.bodies.resolve() }
+        resolved += next
+        next = if (!partial) emptyList() else next.flatMapTo(LinkedHashSet()) { it.expands - resolved }.toList()
+    }
+    // What a class inherits can have its annotations there.
+    val parents = if (!partial) emptySet() else own.flatMap { it.allClasses() + it.localClasses }.flatMapTo(LinkedHashSet()) { it.ancestry.keys }
+    for (c in parents) if (c is SourceClass && c.file !in resolved) c.file.bodies.annotated(c)
     crew.map(own, { it.ast.size }) { it.bodies.check() }
+    return resolved
 }
 
 /** The file whose bodies the thread resolves. No other file may have to resolve anything for it. */
@@ -87,11 +100,15 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
             is PropertySymbol -> annotations.property(s)
             is SourceClass -> for (c in s.within) {
                 annotations.header(c)
-                for (f in c.constructors) annotations.constructor(c, f)
-                for (e in c.entries) annotations.entry(e, c)
-                (c.allDeclaredFunctions.filter { it.node >= 0 } + c.allDeclaredProperties).forEach(::replaced)
+                annotated(c)
             }
         }
+    }
+
+    fun annotated(c: SourceClass) {
+        for (f in c.constructors) annotations.constructor(c, f)
+        for (e in c.entries) annotations.entry(e, c)
+        (c.allDeclaredFunctions.filter { it.node >= 0 } + c.allDeclaredProperties).forEach(::replaced)
     }
 
     /** Checks what depends on the types that bodies tell. */
