@@ -14,7 +14,7 @@ private const val STACK = 256L shl 20
  * have the order of the items, and of several failures the one of the first
  * item counts.
  */
-internal class Crew(private val size: Int, private val free: Semaphore) {
+internal class Crew(val size: Int, private val free: Semaphore) {
     private class Job<T, R>(val item: T) {
         @Volatile
         var result: Result<R>? = null

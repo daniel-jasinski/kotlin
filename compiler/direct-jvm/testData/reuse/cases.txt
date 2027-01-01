@@ -179,3 +179,63 @@ a.kt -> fun f() = 1
 a.kt => @Deprecated("", level = DeprecationLevel.ERROR) fun f() = 1
 b.kt -> fun g(x: Int = f()) = x
 c.kt -> val c = g()
+== a private function of a library that the module does not use (kept)
+lib.kt -> package lib.a; fun f() = 1
+lib2.kt -> package lib.b; fun g() = 1
+lib2.kt => package lib.b; fun g() = 1; private fun h() = 2
+a.kt -> import lib.a.f; fun test() { println(f()) }
+== another class in the package of one that the module uses (kept)
+lib.kt -> package lib; class A
+lib2.kt => package lib; class B
+a.kt -> import lib.A; fun test() { println(A()) }
+== the result type of a function of a library
+lib.kt -> package lib; fun f() = 1
+lib.kt => package lib; fun f() = 1L
+a.kt -> import lib.f; fun test() { println(f()) }
+== a class of a library under a name that a star import looks for
+lib.kt -> package lib; fun f() = 1
+lib2.kt => package lib; class Unused
+a.kt -> import lib.*; fun test() { println(f()) }; fun other(x: List<Any>) = x.size
+== a class of a library that takes the place of another one
+lib.kt -> package lib.a; class A
+lib2.kt -> package lib.b; fun f() = 1
+lib2.kt => package lib.b; fun f() = 1; class Pair<A, B>(val x: A, val y: B)
+a.kt -> import lib.b.*; fun test(): Any = Pair(1, f())
+== a new file of a package with a better overload
+lib.kt -> package lib; fun f(x: Any) = 1
+lib2.kt => package lib; fun f(x: Int) = ""
+a.kt -> import lib.*; fun test() { println(f(1)) }
+== the code of an inline function of a library
+lib.kt -> package lib; inline fun f() = 1
+lib.kt => package lib; inline fun f() = 2
+a.kt -> import lib.f; fun test() { println(f()) }
+== the code behind an inline function of a library
+lib.kt -> package lib; inline fun f(crossinline g: () -> Int) = object { fun h() = g() + 1 }.h()
+lib.kt => package lib; inline fun f(crossinline g: () -> Int) = object { fun h() = g() + 2 }.h()
+a.kt -> import lib.f; fun test() { println(f { 1 }) }
+== a class above one of a library
+lib.kt -> package lib; open class A { open fun f() = 1 }
+lib2.kt -> package lib; open class B : A()
+lib.kt => package lib; open class A { open fun f() = 1L }
+a.kt -> import lib.B; fun test() { println(B().f()) }
+== a class that a library has too
+lib.kt -> package lib; fun f() = 1
+lib2.kt => package main; class A
+a.kt -> package main; class A; fun test() { println(A()) }
+== a package that a library no longer has
+lib.kt -> package lib.a; fun f() = 1
+lib2.kt -> package lib.b; fun g() = 1
+lib2.kt => 
+a.kt -> import lib.b.*; import lib.a.f; fun test() { println(f()) }
+== a marker of a library
+lib.kt -> package lib; annotation class M
+lib2.kt -> package lib; @M fun f() = 1
+lib.kt => package lib; @RequiresOptIn annotation class M
+a.kt -> import lib.f; fun test() { println(f()) }
+== a library and a source at once
+lib.kt -> package lib.a; fun f() = 1
+lib2.kt -> package lib.b; fun g() = 1
+lib2.kt => package lib.b; fun g() = ""
+a.kt -> import lib.a.f; fun test() { println(f()) }
+b.kt -> fun other() = 1
+b.kt => fun other() = 2

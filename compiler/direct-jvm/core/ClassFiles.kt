@@ -9,6 +9,8 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
+import org.jetbrains.kotlin.metadata.deserialization.MetadataVersion
+import org.jetbrains.kotlin.metadata.jvm.deserialization.ModuleMapping
 import org.jetbrains.org.objectweb.asm.AnnotationVisitor
 import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.ClassVisitor
@@ -25,21 +27,32 @@ private const val COARSE = 2000
 private const val FINE = 20
 
 /** The class files a compilation can see: jars and directories after those of [parent], or after the JDK, which is the running one without a [jdk]. With a [release] it has only what Java of that version had. */
-class ClassPath(entries: List<Path>, private val parent: ClassPath? = null, jdk: Path? = null, release: Int? = null) {
+class ClassPath private constructor(private val entries: List<Entry>, private val keys: List<Path>, private val parent: ClassPath?, internal val inquiries: Inquiries?) {
+    constructor(entries: List<Path>, jdk: Path?, release: Int?) : this(entries.map(::open) + java(jdk, release), entries.map(::key), null, null)
+
+    /** The [entries] with the names [paths] after those of [parent]. With [stamps] it keeps what it is asked. */
+    internal constructor(entries: List<Entry>, paths: List<Path>, parent: ClassPath, stamps: List<List<Any>>?) :
+        this(entries, paths.map(::key), parent, stamps?.let { Inquiries(it, entries.map(Entry::contents)) })
+
     companion object {
         /** The one name of a file or directory. */
         fun key(path: Path): Path = path.toAbsolutePath().normalize()
 
         /**
-         * What tells the content of a class path from any other: its files with
-         * their sizes and times. It is null when a file is so new that it could
-         * change once more without another time.
+         * What tells the content of each of the [entries] from any other: its
+         * files with their sizes and times, after its path. It is null when a file is so new
+         * that it could change once more without another time.
          */
-        fun stamps(entries: List<Path>): List<Any>? {
+        fun stamps(entries: List<Path>): List<List<Any>>? {
             val now = System.currentTimeMillis()
+            return entries.map { stamp(it, now) ?: return null }
+        }
+
+        private fun stamp(entry: Path, now: Long): List<Any>? {
             var isSettled = true
-            val stamps = ArrayList<Any>()
-            for (entry in entries) Files.walkFileTree(entry, object : SimpleFileVisitor<Path>() {
+            val stamps = ArrayList<Any>(4)
+            stamps.add(entry)
+            Files.walkFileTree(entry, object : SimpleFileVisitor<Path>() {
                 override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
                     val time = attributes.lastModifiedTime()
                     // Without anything finer than a millisecond the times are hardly finer than a second or two.
@@ -54,27 +67,63 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null, jdk:
             })
             return stamps.takeIf { isSettled }
         }
+
+        /** The jar or directory at [path]. */
+        internal fun open(path: Path): Entry = if (Files.isDirectory(path)) Dir(path) else Jar(path)
+
+        /** The classes of the JDK. For its own version it has more of them than the API. */
+        private fun java(jdk: Path?, release: Int?): Entry {
+            if (release == null) return Jdk(jdk)
+            val home = jdk ?: key(Path.of(System.getProperty("java.home")))
+            val own = home.resolve("release").takeIf { Files.exists(it) }?.let { Files.readAllLines(it) }.orEmpty().find { it.startsWith("JAVA_VERSION=") }
+                ?.substringAfter('"')?.takeWhile { it.isDigit() } ?: decline("JDK of unknown version")
+            return if (own == release.toString()) Jdk(jdk) else OldJdk(home, release)
+        }
     }
 
-    private abstract class Entry {
+    /** Class files that several class paths can share. It is opened with the first question. */
+    internal abstract class Entry {
         abstract fun read(name: String): ByteArray?
         abstract fun has(name: String): Boolean
         abstract val packages: Set<String>
         abstract val resources: List<String>
+
+        /** What the Kotlin modules in it say. */
+        val mappings: List<ModuleMapping> by lazy {
+            resources.filter { it.endsWith(".kotlin_module") }.mapNotNull(::read).map { ModuleMapping.loadModuleMapping(it, "module", true, true, MetadataVersion.INSTANCE) {} }
+        }
+
+        /** With each package also those around it. */
+        val contents: Contents by lazy {
+            val all = HashSet<String>()
+            for (name in packages) {
+                if (name.isEmpty()) all.add(name)
+                var prefix = name
+                while (prefix.isNotEmpty() && all.add(prefix)) prefix = prefix.substringBeforeLast('/', "")
+            }
+            val parts = HashMap<String, ArrayList<Pair<String, String>>>()
+            for (mapping in mappings) for ((name, found) in mapping.packageFqName2Parts) {
+                val list = parts.getOrPut(name.replace('.', '/')) { ArrayList() }
+                for (part in found.parts) list.add(part to (found.getMultifileFacadeName(part) ?: part))
+            }
+            Contents(all, parts, mappings.all { it.moduleData.optionalAnnotations.isEmpty() } && resources.none { it.endsWith(".kotlin_builtins") })
+        }
     }
 
     private class Jar(path: Path) : Entry() {
-        private val zip = ZipFile(path.toFile())
-        override val packages = HashSet<String>()
-        override val resources = ArrayList<String>()
-
-        init {
+        private val zip by lazy { ZipFile(path.toFile()) }
+        private val listed by lazy {
+            val packages = HashSet<String>()
+            val resources = ArrayList<String>()
             for (entry in zip.entries()) {
                 val name = entry.name
                 if (name.endsWith(".class")) packages.add(name.substringBeforeLast('/', ""))
                 else if (name.endsWith(".kotlin_module") || name.endsWith(".kotlin_builtins")) resources.add(name)
             }
+            packages to resources
         }
+        override val packages: Set<String> get() = listed.first
+        override val resources: List<String> get() = listed.second
 
         override fun read(name: String): ByteArray? {
             if (name.substringBeforeLast('/', "") !in packages && !name.endsWith(".kotlin_builtins") && !name.endsWith(".kotlin_module")) return null
@@ -86,14 +135,9 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null, jdk:
     }
 
     private class Dir(private val root: Path) : Entry() {
-        private val files = HashSet<String>()
-
-        init {
-            Files.walk(root).use { all -> all.filter { Files.isRegularFile(it) }.forEach { files.add(root.relativize(it).toString().replace('\\', '/')) } }
-        }
-
-        override val packages = files.filter { it.endsWith(".class") }.mapTo(HashSet()) { it.substringBeforeLast('/', "") }
-        override val resources = files.filter { it.endsWith(".kotlin_module") }
+        private val files by lazy { Files.walk(root).use { all -> all.filter { Files.isRegularFile(it) }.map { root.relativize(it).toString().replace('\\', '/') }.toList() }.toHashSet() }
+        override val packages by lazy { files.filter { it.endsWith(".class") }.mapTo(HashSet()) { it.substringBeforeLast('/', "") } }
+        override val resources by lazy { files.filter { it.endsWith(".kotlin_module") } }
         override fun read(name: String): ByteArray? = if (name in files) Files.readAllBytes(root.resolve(name)) else null
         override fun has(name: String): Boolean = name in files
     }
@@ -163,35 +207,36 @@ class ClassPath(entries: List<Path>, private val parent: ClassPath? = null, jdk:
         override fun has(name: String): Boolean = name in files
     }
 
-    /** The classes of the JDK. For its own version it has more of them than the API. */
-    private fun java(jdk: Path?, release: Int?): Entry {
-        if (release == null) return Jdk(jdk)
-        val home = jdk ?: key(Path.of(System.getProperty("java.home")))
-        val own = home.resolve("release").takeIf { Files.exists(it) }?.let { Files.readAllLines(it) }.orEmpty().find { it.startsWith("JAVA_VERSION=") }
-            ?.substringAfter('"')?.takeWhile { it.isDigit() } ?: decline("JDK of unknown version")
-        return if (own == release.toString()) Jdk(jdk) else OldJdk(home, release)
+    private val packages = entries.flatMapTo(HashSet()) { it.contents.packages }
+
+    fun hasPackage(name: String): Boolean {
+        inquiries?.aboutPackage(name)
+        return name in packages || parent != null && parent.hasPackage(name)
     }
 
-    private val entries: List<Entry> = entries.map { if (Files.isDirectory(it)) Dir(it) else Jar(it) } + if (parent == null) listOf(java(jdk, release)) else emptyList()
-    private val keys = entries.map(::key)
-    private val packages = HashSet<String>().apply {
-        for (entry in this@ClassPath.entries) for (name in entry.packages) {
-            if (name.isEmpty()) add(name)
-            var prefix = name
-            while (prefix.isNotEmpty() && add(prefix)) prefix = prefix.substringBeforeLast('/', "")
-        }
-    }
-
-    fun hasPackage(name: String): Boolean = name in packages || parent != null && parent.hasPackage(name)
-    fun has(name: String): Boolean = parent != null && parent.has(name) || entries.any { it.has(name) }
+    fun has(name: String): Boolean = parent != null && parent.has(name) || find(name) < entries.size
 
     /** The entry that has the file, or null when it comes from the JDK. */
-    fun home(name: String): Path? = parent?.home(name) ?: entries.indexOfFirst { it.has(name) }.let { keys.getOrNull(it) }
-    fun read(name: String): ByteArray? = parent?.read(name) ?: entries.firstNotNullOfOrNull { it.read(name) }
+    fun home(name: String): Path? = parent?.home(name) ?: keys.getOrNull(find(name))
 
-    /** The files of this layer alone. */
-    fun resources(suffix: String): List<ByteArray> =
-        entries.flatMap { entry -> entry.resources.filter { it.endsWith(suffix) }.mapNotNull { entry.read(it) } }
+    fun read(name: String): ByteArray? {
+        parent?.read(name)?.let { return it }
+        for ((i, entry) in entries.withIndex()) entry.read(name)?.let { inquiries?.read(name, i, it); return it }
+        inquiries?.has(name, entries.size)
+        return null
+    }
+
+    /** The place of the first entry that has the file, or the number of entries. */
+    private fun find(name: String): Int = entries.indexOfFirst { it.has(name) }.let { if (it < 0) entries.size else it }.also { inquiries?.has(name, it) }
+
+    /** What the Kotlin modules of this layer say, and the files of builtins in it. */
+    internal val mappings: List<ModuleMapping> get() = entries.flatMap { it.mappings }
+    internal fun parts(): Map<String, List<Pair<String, String>>> {
+        val result = HashMap<String, List<Pair<String, String>>>()
+        for (entry in entries) for ((name, parts) in entry.contents.parts) result.merge(name, parts) { a, b -> a + b }
+        return result
+    }
+    internal fun builtins(): List<ByteArray> = entries.flatMap { entry -> entry.resources.filter { it.endsWith(".kotlin_builtins") }.mapNotNull(entry::read) }
 }
 
 class ClassFileMethod(val access: Int, val name: String, val desc: String, val signature: String?, val throws: List<String> = emptyList()) {

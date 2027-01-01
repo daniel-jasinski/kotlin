@@ -58,7 +58,7 @@ class AliasSymbol(val id: String, val params: List<TypeParam>, expand: () -> Typ
 open class Library(val path: ClassPath, private val parent: Library? = null, private val newest: Int = Int.MAX_VALUE, val progressive: Boolean = false, val strictJsr305: Boolean = false) {
     private val classes = ConcurrentHashMap<String, Any>()
     private val packages = ConcurrentHashMap<String, PackageScope>()
-    private val parts = HashMap<String, MutableList<Pair<String, String>>>()
+    private val parts = path.parts()
     private val builtins = HashMap<String, ProtoSource>()
     /** Annotation classes that platforms without one do without. They have no class file here. */
     private val optional = HashMap<String, Pair<NameResolver, ProtoBuf.Class>>()
@@ -66,16 +66,11 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
     private val builtinClasses = HashMap<String, Pair<ProtoSource, ProtoBuf.Class>>()
 
     init {
-        for (bytes in path.resources(".kotlin_module")) {
-            val mapping = ModuleMapping.loadModuleMapping(bytes, "module", true, true, MetadataVersion.INSTANCE) {}
-            for ((name, found) in mapping.packageFqName2Parts) {
-                val list = parts.getOrPut(name.replace('.', '/')) { ArrayList() }
-                for (part in found.parts) list.add(part to (found.getMultifileFacadeName(part) ?: part))
-            }
+        for (mapping in path.mappings) {
             val names = mapping.moduleData.nameResolver
             for (c in mapping.moduleData.optionalAnnotations) names.getQualifiedClassName(c.fqName).let { optional[it] = names to c; optionalPackages.add(it.substringBeforeLast('/', "")) }
         }
-        for (bytes in path.resources(".kotlin_builtins")) {
+        for (bytes in path.builtins()) {
             val input = ByteArrayInputStream(bytes)
             java.io.DataInputStream(input).let { data -> repeat(data.readInt()) { data.readInt() } }
             val proto = ProtoBuf.PackageFragment.parseFrom(input, BuiltInSerializerProtocol.extensionRegistry)
@@ -282,6 +277,7 @@ open class Library(val path: ClassPath, private val parent: Library? = null, pri
 
     /** The callables and aliases of one package, over all the files that contribute to it. */
     inner class PackageScope(val name: String) {
+        init { path.inquiries?.aboutPackage(name) }
         private val above = parent?.packageScope(name)
         private val names: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { above?.names.orEmpty() + parts[name].orEmpty().map { it.first } }
         private val sources: List<ProtoSource> by lazy(LazyThreadSafetyMode.PUBLICATION) {

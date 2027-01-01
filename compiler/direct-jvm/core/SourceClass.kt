@@ -105,6 +105,13 @@ class SourceClass(
     var localName: String? = null
 
     var notes: List<Note> = emptyList()
+        get() {
+            reader?.let { reader = null; it() }
+            return field
+        }
+
+    /** Finds the [notes] when something asks for them, where not every class has them from the start. */
+    internal var reader: (() -> Unit)? = null
     override val restrictsSuspension: Boolean get() = notes.any { it.id == "kotlin/coroutines/RestrictsSuspension" }
 
     /** What an annotation class tells Java about itself. */

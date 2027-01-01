@@ -6,9 +6,10 @@ import java.util.BitSet
  * The [classes] of a module, with what the next compilation of it can take
  * over: the trees of the [files] that are still the same, and their classes too
  * if no change in another file means anything for them. Two compilations with
- * one [key] differ in nothing but those files.
+ * one [key] differ in nothing but those files and the class path, of which it
+ * knows the answers to the [inquiries].
  */
-class Compiled internal constructor(val classes: Map<String, ByteArray>, internal val key: Any?, internal val files: List<CompiledFile>) {
+class Compiled internal constructor(val classes: Map<String, ByteArray>, internal val key: Any?, internal val inquiries: Inquiries?, internal val files: List<CompiledFile>) {
     private val headers = HashMap<String, ClassFile>()
     internal val known = files.associateBy { it.ast.file }
 

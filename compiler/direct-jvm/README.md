@@ -39,7 +39,8 @@ declarations, as with K2: the caller compiles them with `javac`. The
 compiler declines a standard library from before Kotlin 1.8.20.
 Several threads can use one `DirectCompiler`, each for a module of its
 own. It keeps the symbols of the last 32 class paths as long as the files
-there have the same sizes and times. `DirectCompiler(threads, free)` takes
+there have the same sizes and times. Class paths share the list of what is
+in a jar. `DirectCompiler(threads, free)` takes
 the most threads for one module, 2 by default, and a semaphore with the
 processors that all of them share.
 
@@ -164,13 +165,28 @@ always. This relies on these rules:
   copies of code whose lines can be others now.
 * A class can also need the annotations of what it inherits. They are
   evaluated without the bodies there.
+* On one thread, the files that stay as they are evaluate annotations and
+  find types in bodies only when something asks for them. Two threads
+  settle all of that before, as for a whole module.
 * Whatever else a file reads from the bodies or the unfinished classes of
   another has to go into `expands`, or it has to decline when it is not
   there. A decline or a failure only means that the whole module is
   compiled.
 
+A changed library does not always mean anything for the module either.
+`ClassPath` notes all that it is asked in its `Inquiries`: the files that
+it read, with a hash of each, those that it did not have, and the packages.
+When jars or directories are others than before, it asks those again. As
+long as all answers are the same, the classes stay. Otherwise the whole
+module is compiled. This relies on two rules:
+
+* A `Library` learns about its class path through `ClassPath` alone, and
+  only from methods that note the question.
+* A library can answer from what it has loaded for another module. So the
+  notes belong to the class path, and a module takes over all of them.
+
 A statement more or less in one file took a tenth of the time for the whole
-module, for modules of 170,000 to 1.5 million characters: 10 to 75
+module, for modules of 300,000 to 1.5 million characters: 8 to 24
 milliseconds on one thread. It takes about 13 bytes of memory for each
 character to keep a module.
 
@@ -354,7 +370,8 @@ to do than processors. So the modules of a build share one warm compiler and
 the symbols of their libraries. The process remembers the last modules, up
 to 30 million characters of source, and compiles only the files of one that
 a change affects. Class files that come out as they were are not
-written again. When the compiler refuses a module, its time comes on top of
+written again. A module that depends on a changed one keeps its classes too
+if nothing differs that it looked at. When the compiler refuses a module, its time comes on top of
 that of K2.
 
 When Gradle runs on Java 25 or later, a new process starts from an
@@ -381,6 +398,18 @@ lines in one module, took 0.7 to 1.3 seconds once the process was warm.
 K2 took a minute with a new daemon and then 15 seconds. After an edit to
 one file it took 0.5 to 0.7 seconds, and the incremental compilation of K2
 0.7 to 1.0.
+
+In warm builds of three open-source projects, one more function in a file
+took this long, all compile tasks together. K2 compiled incrementally.
+
+| project | modules compiled | K2 | plugin |
+|---|---|---|---|
+| clikt | 3 | 1.6 to 1.7 s | 0.21 s |
+| mordant | 3 | 2.0 s | 0.17 to 0.21 s |
+| http4k | 42 | 1.8 to 2.0 s | 0.9 to 1.1 s |
+
+Gradle itself needs more than that: one to two seconds for each of the
+small builds, and six for http4k.
 
 K2 compiles without an attempt:
 
@@ -498,9 +527,15 @@ of upstream tests step by step. A step adds a statement or an import, adds,
 removes, renames, moves or changes a declaration, removes a file, or is one
 of the changes of the mutation check. Each version is compiled with what
 the one before left and from nothing, which has to give the same bytes or
-the same reason to decline. The arguments are the number of changes for
+the same reason to decline. Then it changes class files of a library of
+`core`: it removes them, adds ones that the module looked for, or takes
+methods or annotations away. The arguments are the number of changes for
 each module, 20 by default, and a seed. The output counts how many versions
-were compiled in part.
+were compiled in part, and how many kept all classes.
+
+`testData/reuse/cases.txt` has one change for each rule. Files whose names
+start with `lib` are a library there, and a case that ends with `(kept)`
+must not compile anything.
 
 ## Speed of the core compiler
 

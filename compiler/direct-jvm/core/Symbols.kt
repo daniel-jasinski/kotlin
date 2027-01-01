@@ -599,7 +599,7 @@ object Builtins {
     @Synchronized
     fun platform(standard: List<Path>, jdk: Path?, release: Int?): Library {
         if (source.isEmpty()) {
-            library = Library(ClassPath(standard, jdk = jdk, release = release))
+            library = Library(ClassPath(standard, jdk, release))
             source = standard
             this.jdk = jdk
             this.release = release

@@ -46,19 +46,23 @@ fun main(args: Array<String>) {
         Sources("tests $i", classpath, own.distinctBy { Files.readString(it).lines().first { line -> line.startsWith("package ") } })
     }
     val count = args[1].toInt()
-    if (!cases(File(args[5]), classpath)) exitProcess(1)
-    if (!reuse(listOf(Sources("core", classpath, core)) + some, count, args[2].toLong(), 4)) exitProcess(1)
+    if (!cases(File(args[5]), classpath) || !friends(classpath)) exitProcess(1)
+    val modules = listOf(Sources("core", classpath, core)) + some
+    if (!reuse(modules, count, args[2].toLong(), 4)) exitProcess(1)
+    if (!libraries(modules.take(1), count, args[2].toLong(), 1)) exitProcess(1)
 }
 
 /**
  * Compiles the cases in [list], each before and after a change of some files.
  * A file with a lot of code of its own makes the module large enough to keep most of it.
+ * Files whose names start with `lib` are a library of it.
  */
 private fun cases(list: File, classpath: List<Path>): Boolean {
     val compiler = DirectCompiler()
     val whole = ArrayList<String>()
     var different = 0
     var part = 0
+    var kept = 0
     for (case in list.readText().split(Regex("^== ", RegexOption.MULTILINE)).drop(1)) {
         val folder = Files.createTempDirectory("reuse")
         try {
@@ -70,14 +74,25 @@ private fun cases(list: File, classpath: List<Path>): Boolean {
                 files[1][name] = text
             }
             files.forEach { it["rest.kt"] = List(60) { i -> "private fun unrelated$i(a$i: Int): Int { return a$i + $i }" }.joinToString("\n") }
+            val library = Files.createDirectory(folder.resolve("library"))
+            val path = classpath + listOf(library)
             fun sources(i: Int): List<Path> {
                 for ((name, text) in files[i]) folder.resolve(name).let { Files.deleteIfExists(it); if (text.isNotEmpty()) Files.writeString(it, text.split("; ").joinToString("\n")) }
-                return files[i].filterValues { it.isNotEmpty() }.keys.map { folder.resolve(it) }
+                val (own, others) = files[i].filterValues { it.isNotEmpty() }.keys.map { folder.resolve(it) }.partition { !it.fileName.toString().startsWith("lib") }
+                if (others.isNotEmpty()) {
+                    library.toFile().listFiles()!!.forEach { it.deleteRecursively() }
+                    for ((name, bytes) in compiler.compile(classpath, "library", others, Options())) library.resolve(name).let { Files.createDirectories(it.parent); Files.write(it, bytes) }
+                    // The compiler does not trust the times of newer files.
+                    Thread.sleep(30)
+                }
+                return own
             }
-            val before = compiler.compile(classpath, "main", sources(0), Options(), null)
+            val before = compiler.compile(path, "main", sources(0), Options(), null)
             val after = sources(1)
-            val expected = attempt { compiler.compile(classpath, "main", after, Options(), null) }
-            val made = attempt { compiler.compile(classpath, "main", after, Options(), before) }
+            val expected = attempt { DirectCompiler().compile(path, "main", after, Options(), null) }
+            val made = attempt { compiler.compile(path, "main", after, Options(), before) }
+            if (made === before) kept++
+            if (lines[0].endsWith("(kept)") && made !== before) { different++; println("NOT KEPT ${lines[0]}") }
             difference(expected, made)?.let { different++; println("DIFFERENT ${lines[0]}: $it") }
             if (made is Compiled && made.files.any { it in before.files }) part++ else whole.add(lines[0] + if (made is String) ": $made" else "")
         } catch (e: Decline) {
@@ -87,11 +102,11 @@ private fun cases(list: File, classpath: List<Path>): Boolean {
             folder.toFile().deleteRecursively()
         }
     }
-    println("cases: $part compiled in part, $different wrong, as a whole:\n  " + whole.joinToString("\n  "))
+    println("cases: $part compiled in part or not at all, $kept of them not at all, $different wrong, as a whole:\n  " + whole.joinToString("\n  "))
     return different == 0
 }
 
-private fun attempt(compile: () -> Compiled): Any = try { compile() } catch (e: Decline) { e.reason } catch (e: Exception) { "CRASH $e at ${e.stackTrace.firstOrNull()}" }
+internal fun attempt(compile: () -> Compiled): Any = try { compile() } catch (e: Decline) { e.reason } catch (e: Exception) { "CRASH $e at ${e.stackTrace.firstOrNull()}" }
 
 /** Whether it makes no difference for any of the [modules]. */
 fun reuse(modules: List<Sources>, count: Int, seed: Long, threads: Int): Boolean {
@@ -265,7 +280,7 @@ private fun add(text: String, random: Random): Pair<String, String>? {
     return "statement $statement" to lines.joinToString("\n")
 }
 
-private fun difference(expected: Any, actual: Any): String? {
+internal fun difference(expected: Any, actual: Any): String? {
     if (expected !is Compiled || actual !is Compiled) return if (expected is String && expected == actual) null else "${expected as? String ?: "accepted"} and ${actual as? String ?: "accepted"}"
     if (expected.classes.keys != actual.classes.keys) return "classes ${(expected.classes.keys - actual.classes.keys).take(3)} and ${(actual.classes.keys - expected.classes.keys).take(3)}"
     return expected.classes.keys.firstOrNull { !expected.classes.getValue(it).contentEquals(actual.classes.getValue(it)) }?.let { name ->

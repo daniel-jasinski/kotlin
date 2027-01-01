@@ -1,5 +1,6 @@
 package org.jetbrains.kotlin.direct
 
+import java.lang.ref.WeakReference
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -30,6 +31,7 @@ class DirectCompiler @JvmOverloads constructor(private val threads: Int = THREAD
     private val libraries = object : LinkedHashMap<Any, Lazy<Library>>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: Map.Entry<Any, Lazy<Library>>) = size > LIBRARIES
     }
+    private val entries = HashMap<Any, WeakReference<ClassPath.Entry>>()
 
     /** The [sources] are Kotlin and Java files. The latter only tell their declarations. */
     @JvmOverloads
@@ -60,16 +62,24 @@ class DirectCompiler @JvmOverloads constructor(private val threads: Int = THREAD
         val fragments = options.fragments
         val homes = if (fragments.isEmpty()) emptyList() else kotlin.map { home(it, fragments) }
         fun module(library: Library) = Module(moduleName, library, options, declared.map(::JavaFile), fragments.lastOrNull()).also { it.add(trees, homes) }
-        val (stamp, shared) = shared(classpath, options)
-        var library = shared
+        val (standard, others) = classpath.partition { it.fileName.toString().startsWith("kotlin-stdlib") }
+        val stamps = ClassPath.stamps(others)
+        val settled = ClassPath.stamps(standard)
+        // All that the classes depend on but for the Kotlin sources and the other libraries.
+        val settings = if (stamps == null || settled == null) null else listOf(settled, moduleName, java, options.arguments.filterNot(Options::listsSources), declared)
+        val isLike = settings != null && settings == before?.key && kotlin.indices.all { i -> known[kotlin[i].toString()].let { it == null || it.home == homes.getOrNull(i)?.name } }
+        // The libraries can have changed where the module does not look.
+        val inquiries = if (isLike) before.inquiries?.over(stamps!!) { entry(others[it], stamps[it]) } else null
+        if (inquiries != null && fresh.isEmpty() && trees.size == before!!.files.size) return before
+        var library = shared(standard, others, settled, stamps, options)
         var module = module(library)
         // A library that other modules use can know such a class from there.
         val hides = module.hiding.isNotEmpty()
         if (hides) {
-            library = library(classpath, options)
+            library = library(standard, others.map(ClassPath::open), others, null, options)
             module = module(library)
         }
-        val key = if (stamp == null || hides || module.files.size != trees.size) null else listOf(stamp, moduleName, java, options.arguments.filterNot(Options::listsSources), declared)
+        val key = settings.takeIf { !hides && module.files.size == trees.size }
         fun emit(some: Set<Int>?): Compiled {
             val crew = crew(some?.toList() ?: kotlin.indices.toList())
             val resolved = module.resolveBodies(crew, some?.map(module.files::get))
@@ -80,13 +90,13 @@ class DirectCompiler @JvmOverloads constructor(private val threads: Int = THREAD
                 view.resolveBodies(crew, some?.let { view.files.filter { file -> file.number in it } })
                 Agreement(view, module).check(some)
             }
-            return ModuleEmitter(module, options.target + CLASS_VERSIONS, resolved, before.takeIf { some != null }, some.orEmpty()).emit(crew, key)
+            return ModuleEmitter(module, options.target + CLASS_VERSIONS, resolved, before.takeIf { some != null }, some.orEmpty()).emit(crew, key, library.path.inquiries)
         }
-        val isLike = key != null && key == before?.key && module.files.all { file -> known[file.ast.file].let { it == null || it.home == file.fragment?.name } }
-        val outdated = if (isLike) Changes(before, trees, declared.flatMapTo(HashSet()) { it.split(Changes.SPLIT) }).find() else null
+        val outdated = if (key != null && inquiries != null) Changes(before!!, trees, declared.flatMapTo(HashSet()) { it.split(Changes.SPLIT) }).find() else null
         if (outdated != null) {
-            if (outdated.isEmpty() && trees.size == before!!.files.size) return before
             try {
+                // What stays as it is depends on the answers that it had.
+                library.path.inquiries!!.add(inquiries!!)
                 return emit(outdated)
             } catch (_: Exception) {
                 // The module as a whole shows whether anything is wrong with it, and what.
@@ -104,20 +114,27 @@ class DirectCompiler @JvmOverloads constructor(private val threads: Int = THREAD
         return fragments.singleOrNull { key in it.sources } ?: if (fragments.last().name.isEmpty()) fragments.last() else decline("file outside the source sets")
     }
 
-    /** The library that earlier modules with the same class path had, if nothing there has changed, and what stands for its content, if anything does. */
-    private fun shared(classpath: List<Path>, options: Options): Pair<Any?, Library> {
-        val stamps = ClassPath.stamps(classpath) ?: return null to library(classpath, options)
-        val key = listOf(stamps, options.jdk, options.release, options.target, options.progressive, options.strictJsr305)
-        return key to synchronized(libraries) { libraries.getOrPut(key) { lazy { library(classpath, options) } } }.value
+    /** The library that earlier modules with the same class path had, if nothing there has changed. */
+    private fun shared(standard: List<Path>, others: List<Path>, settled: Any?, stamps: List<List<Any>>?, options: Options): Library {
+        if (settled == null || stamps == null) return library(standard, others.map(ClassPath::open), others, null, options)
+        val key = listOf(settled, stamps, options.jdk, options.release, options.target, options.progressive, options.strictJsr305)
+        return synchronized(libraries) { libraries.getOrPut(key) { lazy { library(standard, others.indices.map { entry(others[it], stamps[it]) }, others, stamps, options) } } }.value
     }
 
-    private fun library(classpath: List<Path>, options: Options): Library {
-        val (standard, others) = classpath.partition { it.fileName.toString().startsWith("kotlin-stdlib") }
+    /** The jar or directory at [path], which the libraries of most modules have in common. */
+    private fun entry(path: Path, stamp: Any): ClassPath.Entry = synchronized(entries) {
+        entries[stamp]?.get() ?: ClassPath.open(path).also { entry ->
+            entries.values.removeIf { it.get() == null }
+            entries[stamp] = WeakReference(entry)
+        }
+    }
+
+    private fun library(standard: List<Path>, entries: List<ClassPath.Entry>, paths: List<Path>, stamps: List<List<Any>>?, options: Options): Library {
         if (standard.isEmpty()) decline("no standard library")
         val platform = Builtins.platform(standard, options.jdk, options.release)
         // Without this class it is older than Kotlin 1.8.20 and lacks functions that the class files call.
         if (platform.classOrNull("kotlin/enums/EnumEntries") == null) decline("old standard library")
-        return Library(ClassPath(others, platform.path), platform, options.target + CLASS_VERSIONS, options.progressive, options.strictJsr305)
+        return Library(ClassPath(entries, paths, platform.path, stamps), platform, options.target + CLASS_VERSIONS, options.progressive, options.strictJsr305)
     }
 
     private fun parse(path: String, text: String): Ast {

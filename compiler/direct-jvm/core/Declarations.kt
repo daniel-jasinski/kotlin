@@ -3,20 +3,30 @@ package org.jetbrains.kotlin.direct
 /**
  * Resolves the bodies of a module, or only those that the classes of the files
  * [some] need. Each file is the work of one thread, so whatever other files can
- * ask of it is settled before. The result is the files whose bodies are there.
+ * ask of it is settled before. A thread that is alone settles for [some] files
+ * only what it is asked for. The result is the files whose bodies are there.
  */
 internal fun Module.resolveBodies(crew: Crew, some: Collection<SourceFile>? = null): Set<SourceFile> {
-    for (file in files) file.bodies.headers()
-    for (file in files) file.bodies.annotated()
-    for (file in files) file.bodies.offers()
-    pairs?.check()
     // What the source set sees of another one is checked there.
     val own = (some ?: files).filter { complete || it.fragment === fragment }
+    val settled = HashSet<SourceFile>()
+    fun settle(all: Collection<SourceFile>) {
+        for (file in all) file.bodies.annotated()
+        for (file in all) file.bodies.offers()
+        settled += all
+    }
+    for (file in files) file.bodies.headers()
+    if (some != null && crew.size == 1) {
+        for (file in files) file.bodies.later()
+        settle(own)
+    } else settle(files)
+    pairs?.check()
     // Only what becomes a class needs code from elsewhere.
     val partial = some != null && complete
     val resolved = LinkedHashSet<SourceFile>()
     var next: List<SourceFile> = own
     while (next.isNotEmpty()) {
+        settle(next - settled)
         crew.map(next, { it.ast.size }) { it.bodies.resolve() }
         resolved += next
         next = if (!partial) emptyList() else next.flatMapTo(LinkedHashSet()) { it.expands - resolved }.toList()
@@ -34,6 +44,7 @@ private val working = ThreadLocal<SourceFile>()
 /** Resolves the bodies of a file, on demand where a declaration takes its type from one. */
 class FileBodies(private val module: Module, private val file: SourceFile) : BodyInference {
     private val running = HashSet<Any>()
+    private var onDemand = false
     private var inferred: PropertySymbol? = null
     private val checks = Checks(module)
     private val annotations = Annotations(module, ::resolver)
@@ -45,12 +56,20 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
     /** The classes whose constructors and initializers are resolved. */
     private val constructed = HashSet<SourceClass>()
 
+    /** Has the file tell everything only when it is asked. */
+    fun later() {
+        onDemand = true
+        for (c in file.allClasses()) c.reader = { annotations.header(c) }
+    }
+
     fun headers() { for (c in file.allClasses()) checks.header(c) }
 
     fun annotated() {
         file.settle()
         annotations.file(file)
-        for (c in file.allClasses()) annotations.header(c)
+        for (c in file.allClasses()) {
+            if (onDemand) c.notes else annotations.header(c)
+        }
     }
 
     /** Finds the types and constants that only a body tells, unless they are private to the file. */
@@ -120,7 +139,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
         delegationCycles(classes)
     }
 
-    private fun alone() { if (working.get().let { it != null && it !== file }) decline("type from a body in another file") }
+    private fun alone() { if (!onDemand && working.get().let { it != null && it !== file }) decline("type from a body in another file") }
 
     private fun place(c: ClassSymbol?): Place? {
         var k = c as? SourceClass

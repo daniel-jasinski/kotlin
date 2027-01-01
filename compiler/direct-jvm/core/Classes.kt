@@ -50,7 +50,7 @@ internal class ModuleEmitter(val module: Module, val version: Int, private val r
     fun kept(name: String): ClassFile? = if (name in kept) before!!.header(name) else null
 
     /** The next compilation with the same [key] can take over what it does not change. */
-    fun emit(crew: Crew, key: Any?): Compiled {
+    fun emit(crew: Crew, key: Any?, inquiries: Inquiries?): Compiled {
         for (file in module.files) {
             for (f in file.functions) if (f.isInline) plans.analyze(f)
             file.properties.forEach(plans::analyze)
@@ -101,7 +101,7 @@ internal class ModuleEmitter(val module: Module, val version: Int, private val r
             val part = made[file] ?: return@map before!!.known.getValue(file.ast.file)
             CompiledFile(file.ast, file.fragment?.name, part.gens.keys + listOfNotNull(file.multifile?.takeIf(shared::containsKey)), file.expands.mapTo(HashSet(0)) { it.ast.file })
         }
-        return Compiled(shown, key.takeIf { !hidden }, files)
+        return Compiled(shown, key.takeIf { !hidden }, inquiries, files)
     }
 
     /**
