@@ -808,6 +808,8 @@ class Checks(private val module: Module) {
         if (c == null && m.any { it in inheritance || it == KW_OVERRIDE || it == KW_PROTECTED }) decline("top-level modifier")
         member(c, m, f, hasBody)
         if (f.isExternal && (hasBody || f.modality == Modality.ABSTRACT || c?.isInterface == true || c?.value == true || f.isInline || f.isSuspend || f.isTailrec || c?.companionObject == true && f.traits?.static == true && c.outer!!.isInterface)) decline("external")
+        // K2 leaves the function out of the class that the files share.
+        if (f.isExternal && c == null && f.file?.multifile != null && f.visibility != Visibility.PRIVATE) decline("external function in a multifile class")
         if (f.isExpect && (hasBody || f.isExternal || f.isTailrec || f.visibility == Visibility.PRIVATE)) decline("expect function with a body")
         if (!hasBody && f.modality != Modality.ABSTRACT && !f.isExternal && !f.isExpect) decline("function without a body")
         if (hasBody && KW_ABSTRACT in m) decline("abstract function with a body")
