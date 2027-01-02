@@ -1,5 +1,8 @@
 # Upstream box tests that pass with the direct compiler. box.sh fails when a listed test
 # stops passing or an unlisted test passes; "--update" adds tests and never removes one.
+compiler/direct-jvm/testData/box/addToChosenCollection.kt
+compiler/direct-jvm/testData/box/addToIndexedCollection.kt
+compiler/direct-jvm/testData/box/addWhereSetDoesNotFit.kt
 compiler/direct-jvm/testData/box/aliasConstructors.kt
 compiler/direct-jvm/testData/box/annotationLists.kt
 compiler/direct-jvm/testData/box/annotationsFromJava.kt
@@ -9,22 +12,40 @@ compiler/direct-jvm/testData/box/assignedInConditions.kt
 compiler/direct-jvm/testData/box/atomics.kt
 compiler/direct-jvm/testData/box/bareTypes.kt
 compiler/direct-jvm/testData/box/boundsAfterValues.kt
+compiler/direct-jvm/testData/box/builderWithProjections.kt
 compiler/direct-jvm/testData/box/buildersInBranches.kt
 compiler/direct-jvm/testData/box/buildersInBuilders.kt
 compiler/direct-jvm/testData/box/capturedOnce.kt
 compiler/direct-jvm/testData/box/capturedTypes.kt
 compiler/direct-jvm/testData/box/capturedValueClasses.kt
+compiler/direct-jvm/testData/box/classBehindImportedInterface.kt
 compiler/direct-jvm/testData/box/commonSmartCasts.kt
 compiler/direct-jvm/testData/box/commonSupertypes.kt
 compiler/direct-jvm/testData/box/companionFieldsOfInterfaces.kt
+compiler/direct-jvm/testData/box/companionPropertyAfterQuestion.kt
+compiler/direct-jvm/testData/box/companionPropertyAsOperand.kt
+compiler/direct-jvm/testData/box/companionPropertyBehindClass.kt
+compiler/direct-jvm/testData/box/companionPropertyInWhen.kt
+compiler/direct-jvm/testData/box/companionPropertyTakenApart.kt
 compiler/direct-jvm/testData/box/constantsDeclaredLater.kt
 compiler/direct-jvm/testData/box/constantsInLibraries.kt
 compiler/direct-jvm/testData/box/contextParameters.kt
 compiler/direct-jvm/testData/box/copiedDefaults.kt
 compiler/direct-jvm/testData/box/dataObjects.kt
 compiler/direct-jvm/testData/box/declaredTypesOfComponents.kt
+compiler/direct-jvm/testData/box/delegateBesideAbstractClass.kt
+compiler/direct-jvm/testData/box/delegateBesideRepeatedDefaults.kt
+compiler/direct-jvm/testData/box/delegateBesideRepeatedGenericMembers.kt
+compiler/direct-jvm/testData/box/delegateBesideRepeatedMembers.kt
+compiler/direct-jvm/testData/box/delegateForUnrelatedInterface.kt
+compiler/direct-jvm/testData/box/delegateOfCollectionBesideRepeatedMembers.kt
+compiler/direct-jvm/testData/box/delegateOfDefaultsBesideRepeatedMembers.kt
+compiler/direct-jvm/testData/box/delegateOfExtensionsBesideRepeatedMembers.kt
+compiler/direct-jvm/testData/box/delegateTypedByArgument.kt
+compiler/direct-jvm/testData/box/delegateTypedByDeclaration.kt
 compiler/direct-jvm/testData/box/delegatedExtensions.kt
 compiler/direct-jvm/testData/box/delegatedJavaMembers.kt
+compiler/direct-jvm/testData/box/delegatedParameterAnnotations.kt
 compiler/direct-jvm/testData/box/delegatesTypedBySetters.kt
 compiler/direct-jvm/testData/box/deprecationLevels.kt
 compiler/direct-jvm/testData/box/destructuringByName.kt
@@ -122,6 +143,7 @@ compiler/direct-jvm/testData/box/nullsForCopiedLambdas.kt
 compiler/direct-jvm/testData/box/nullsForDefaultLambdas.kt
 compiler/direct-jvm/testData/box/objectsInCopiedObjects.kt
 compiler/direct-jvm/testData/box/openCalls.kt
+compiler/direct-jvm/testData/box/openLambdaThatAssigns.kt
 compiler/direct-jvm/testData/box/optInMarkers.kt
 compiler/direct-jvm/testData/box/overloadByLambdaResult.kt
 compiler/direct-jvm/testData/box/overloadByReference.kt
@@ -358,6 +380,8 @@ compiler/direct-jvm/testData/box/realCode/shapes97.kt
 compiler/direct-jvm/testData/box/realCode/shapes98.kt
 compiler/direct-jvm/testData/box/realCode/shapes99.kt
 compiler/direct-jvm/testData/box/records.kt
+compiler/direct-jvm/testData/box/referenceOfOpenResult.kt
+compiler/direct-jvm/testData/box/referenceToGenericMember.kt
 compiler/direct-jvm/testData/box/referencesAsArguments.kt
 compiler/direct-jvm/testData/box/referencesAsJavaInterfaces.kt
 compiler/direct-jvm/testData/box/referencesToLocalFunctions.kt
@@ -394,8 +418,10 @@ compiler/direct-jvm/testData/box/valueClassBounds.kt
 compiler/direct-jvm/testData/box/valueClassBoundsAsObjects.kt
 compiler/direct-jvm/testData/box/valueClassBoundsInClasses.kt
 compiler/direct-jvm/testData/box/valueClassBoundsInCollections.kt
+compiler/direct-jvm/testData/box/valueClassInDefaultImpls.kt
 compiler/direct-jvm/testData/box/valueClassesOfLibraries.kt
 compiler/direct-jvm/testData/box/varargInOverrides.kt
+compiler/direct-jvm/testData/box/varargOfCovariant.kt
 compiler/direct-jvm/testData/box/variablesOfCoroutines.kt
 compiler/direct-jvm/testData/box/whenGuards.kt
 compiler/testData/codegen/box/annotations/annotationWithDefaultArgInDifferentModule.kt

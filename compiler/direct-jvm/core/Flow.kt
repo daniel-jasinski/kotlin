@@ -105,6 +105,9 @@ internal fun assignedNames(ast: Ast, n: Int): Set<String> {
     return names
 }
 
+/** How many assignments to names a subtree has. */
+internal fun assignmentCount(ast: Ast, n: Int): Int = (n until ast.next(n)).count { assignedName(ast, it) != null }
+
 /** The name that this node assigns, if it is an assignment to a name. */
 private fun assignedName(ast: Ast, n: Int): String? {
     var target = when (ast.kind(n)) {

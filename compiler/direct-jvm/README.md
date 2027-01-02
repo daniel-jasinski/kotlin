@@ -411,7 +411,7 @@ in the local Gradle cache, or the version that `COMPOSE` names.
 
 K2 could compile 52 of 86 open-source modules around Compose in a test
 with the plugin. 35 of them have composable code, and the compiler accepts
-25 of those, and 14 of the other 17.
+33 of those, and 14 of the other 17.
 
 ## Gradle plugin
 

@@ -586,7 +586,7 @@ class Checks(private val module: Module) {
         if (concrete && s is FunctionSymbol && s.name == "remove" && s.origin != Origin.SOURCE && s.params.size == 1 && plain(substOf(m.owner)(s.params[0].type)) == Builtins.int &&
             c.ancestry.keys.any { a -> a.origin == Origin.SOURCE && a.functions("remove").any { it.modality == Modality.ABSTRACT && it.params.singleOrNull()?.type == Builtins.int } }) decline("abstract member is not implemented")
         if (s.modality == Modality.ABSTRACT) {
-            if (concrete && !implemented(c, s.owner!!) && !hasJavaBody(c.superclass, s) && !(s is FunctionSymbol && inheritsCode(c, s, substOf(m.owner)))) decline("abstract member is not implemented")
+            if (concrete && !implemented(c, s.owner!!) && !delegatedTo(c, m) && !hasJavaBody(c.superclass, s) && !(s is FunctionSymbol && inheritsCode(c, s, substOf(m.owner)))) decline("abstract member is not implemented")
         }
         else if (concrete && s.origin == Origin.BUILTIN && javaMethod(c.superclass, s).let { it != null && it and org.jetbrains.org.objectweb.asm.Opcodes.ACC_ABSTRACT != 0 }) decline("abstract member is not implemented")
         // Two unrelated supertypes that both bring the member need an override that decides.
@@ -628,6 +628,19 @@ class Checks(private val module: Module) {
         val parent = c.superclass ?: return false
         if (!parent.ancestry.containsKey(owner)) return false
         return parent.modality == Modality.OPEN && parent.kind != ClassKind.ENUM || parent is SourceClass && implemented(parent, owner)
+    }
+
+    /** Whether a delegate brings a member that overrides [m], an abstract one which another supertype declares again. */
+    private fun delegatedTo(c: SourceClass, m: Member<*>): Boolean {
+        val s = m.symbol
+        val mine = substOf(m.owner)
+        for (t in c.delegated) for (k in t.symbol.ancestry.keys) {
+            if (!k.isInterface) continue
+            val theirs = substOf(c.ancestry[k] ?: continue)
+            if (s is FunctionSymbol) { if (k.functions(s.name).any { overrides(it, theirs, s, mine) && plain(theirs(it.result)) == plain(mine(s.result)) && it.isSuspend == s.isSuspend && it.typeParams.isEmpty() && s.typeParams.isEmpty() }) return true }
+            else if (s is PropertySymbol && k.properties(s.name).any { overridesProperty(it, theirs, s, mine) && plain(theirs(it.type)) == plain(mine(s.type)) && it.isVar == s.isVar }) return true
+        }
+        return false
     }
 
     private val mapSearches = setOf("get", "getOrDefault", "containsKey", "containsValue", "remove")

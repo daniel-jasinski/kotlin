@@ -273,6 +273,8 @@ class Qualifier(val symbol: ClassSymbol?, val pack: String?, val alias: AliasSym
     val aliased get() = alias != null
     /** The class or alias from further out that is a value under this name, where [symbol] is none. */
     var behind: Any? = null
+    /** The class before the dot, whose companion can have a property of the same name as [symbol]. */
+    var within: ClassSymbol? = null
 }
 
 /** An argument whose meaning depends on its parameter: a lambda or an overloaded reference. */

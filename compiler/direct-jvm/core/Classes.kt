@@ -1293,9 +1293,9 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         val own = if (outer === c.params) s.typeParams else s.typeParams.map { p -> TypeParam(p.name, p.variance, p.reified).also { it.boundsBy { p.bounds.map(known::invoke) } } }
         return when {
             s is FunctionSymbol && s.isSuspend -> w.method(outer + own, types + continuation(known(s.result)), Builtins.anyOrNull)
-            s is FunctionSymbol -> w.method(outer + own, types, known(s.result).takeIf { s.resultDesc() != NONE }, !isPrimitive(s.resultDesc()))
+            s is FunctionSymbol -> w.method(outer + own, types, known(s.result).takeIf { s.resultDesc() != NONE }, isBoxed(s.resultDesc()))
             setter -> w.method(outer + own, types + known((s as PropertySymbol).type), null)
-            else -> w.method(outer + own, types, known((s as PropertySymbol).type), !isPrimitive(resultOf(getterDesc(s))))
+            else -> w.method(outer + own, types, known((s as PropertySymbol).type), isBoxed(resultOf(getterDesc(s))))
         }
     }
 

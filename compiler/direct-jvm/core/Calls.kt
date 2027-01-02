@@ -342,15 +342,18 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             }
             is FileStep -> {
                 val s = step.scope
-                val found = s.classifier(name)
-                val at = if (found == null) -1 else s.classifierLevel(name)
+                var found = s.classifier(name)
+                var at = if (found == null) -1 else s.classifierLevel(name)
                 val properties = s.propertyLevels(name)
                 var i = 0
                 for (level in s.functionLevels(name)) {
                     if (i == STARS && s.hides(name)) { if (give(constructors(found), take)) return true; decline("class hidden by one of the language") }
                     if (level.isNotEmpty() || i == at) if (give(level.filter { it.receiver == null }.map { extension(it, null) } + if (i == at) constructors(found) else emptyList(), take)) return true
                     if (properties[i].isNotEmpty()) if (calls(properties[i].filter { it.receiver == null && supplied(it, null) && !file.bodies.isInferring(it) }.map { topProperty(it) }, values, selves, take)) return true
-                    if (i == at) if (invokeObject(found, take)) return true
+                    if (i == at) {
+                        if (invokeObject(found, take)) return true
+                        s.behind(name, found, i)?.let { found = it; at = i + 1 }
+                    }
                     i++
                 }
                 if (at >= i) { if (give(constructors(found), take)) return true; if (invokeObject(found, take)) return true }
@@ -1418,7 +1421,6 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
             if (target?.ext == true && p.wanted.let { it is VarType && it.v.lowers.size <= 1 } && ast.has(ast.child(n, FUNCTION_LITERAL), VALUE_PARAMETER_LIST) && followsFunction(n)) decline("lambda with the type of another value")
             // As an argument, a lambda does not name the receiver of its type.
             if (target?.ext == true && p.wanted !is VarType && ast.child(ast.child(n, FUNCTION_LITERAL), VALUE_PARAMETER_LIST).let { it >= 0 && ast.children(it, VALUE_PARAMETER).size == target.args.size - 1 }) decline("lambda that names its receiver")
-            if (builders.isNotEmpty() && target != null && target.args.dropLast(1).any { a -> infer.zonk(a.type).classType?.args.orEmpty().any { it.variance == Variance.OUT || it.variance == Variance.IN } }) decline("projection in builder inference")
             val early = p.expr.early
             val definite = p.expr.definite
             if (definite && (early != null || target == null || shape != null)) decline("lambda for an interface of Java with explicit type arguments")
@@ -1490,6 +1492,10 @@ abstract class CallResolver(val module: Module, val file: SourceFile) {
     private fun output(a: Arg): Type = if (a.variance == Variance.STAR) Builtins.anyOrNull else infer.zonk(a.type)
     private fun plainArgs(c: ClassType): ClassType = ClassType(c.symbol, c.args.map { Arg(Variance.INV, if (it.variance == Variance.STAR) Builtins.anyOrNull else it.type) }, false)
 }
+
+/** The class of the package with the [name] of an imported interface, which was [found] at the [level] of imports. Nobody can create the interface, so a call means the class. */
+internal fun FileScope.behind(name: String, found: Any?, level: Int): ClassSymbol? =
+    if (level == 0 && found is ClassSymbol && found.isInterface && found.kind != ClassKind.ANNOTATION && !found.functional) (file.module.classifier(file.pack, name) as? ClassSymbol)?.takeIf { it !== found } else null
 
 internal fun FileScope.classifierLevel(name: String): Int {
     if (named(name).any { file.module.classifierByPath(it.path) != null }) return 0

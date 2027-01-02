@@ -3,10 +3,12 @@ compiler/direct-jvm/testData/box/annotationLists.kt
 compiler/direct-jvm/testData/box/annotationsFromJava.kt
 compiler/direct-jvm/testData/box/assignedInConditions.kt
 compiler/direct-jvm/testData/box/buildersInBuilders.kt
+compiler/direct-jvm/testData/box/classBehindImportedInterface.kt
 compiler/direct-jvm/testData/box/companionFieldsOfInterfaces.kt
 compiler/direct-jvm/testData/box/constantsInLibraries.kt
 compiler/direct-jvm/testData/box/copiedDefaults.kt
 compiler/direct-jvm/testData/box/delegatedJavaMembers.kt
+compiler/direct-jvm/testData/box/delegatedParameterAnnotations.kt
 compiler/direct-jvm/testData/box/finallyInLibraries.kt
 compiler/direct-jvm/testData/box/friendModules.kt
 compiler/direct-jvm/testData/box/hiddenConstructors.kt

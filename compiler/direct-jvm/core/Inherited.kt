@@ -25,8 +25,10 @@ private fun ClassGen.annotate(copy: CallableSymbol, s: CallableSymbol) {
         for ((i, all) in method.paramAnnotations) {
             val notes = notes(all)
             if (notes.isEmpty()) continue
-            if (s.origin != Origin.JAVA || copy !is FunctionSymbol) decline("annotation of an inherited member")
-            copy.params[i].notes = notes
+            // A method of Kotlin has its receiver among the parameters.
+            val extended = s.origin == Origin.KOTLIN && s.receiver != null
+            if (extended && i == s.contexts || copy is PropertySymbol && i < s.contexts) decline("annotation of an inherited member")
+            if (copy is FunctionSymbol) copy.params[if (extended && i > s.contexts) i - 1 else i].notes = notes else (copy as PropertySymbol).setterParamNotes = notes
         }
         val notes = notes(method.annotations)
         if (copy is FunctionSymbol) copy.notes = notes else if (m.setter) (copy as PropertySymbol).setterNotes = notes else (copy as PropertySymbol).getterNotes = notes

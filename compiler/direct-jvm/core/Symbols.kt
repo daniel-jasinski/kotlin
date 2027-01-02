@@ -242,6 +242,9 @@ internal fun mentionsParam(t: Type, wanted: (TypeParam) -> Boolean): Boolean = w
     else -> false
 }
 
+/** Whether the type is written with a projection that has a type parameter in it. */
+internal fun projects(t: Type): Boolean = t.classType?.args.orEmpty().any { it.variance != Variance.STAR && (it.variance != Variance.INV && recursive(it.type) || projects(it.type)) }
+
 /** What is internal to another module is not there for the members of this one. */
 private fun isOutOfReach(f: CallableSymbol, g: CallableSymbol) = g.visibility == Visibility.INTERNAL && g.origin == Origin.KOTLIN && f.origin == Origin.SOURCE
 
