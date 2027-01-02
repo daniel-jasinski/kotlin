@@ -134,4 +134,19 @@ internal fun assignedAfter(ast: Ast, root: Int, n: Int): Set<String> {
     return names
 }
 
+/**
+ * Whether [root] can assign [name] after the closure at [n] is made. In the
+ * closure that is only what comes to its end after [here], since each run of
+ * it starts with nothing known.
+ */
+internal fun assignedAfter(ast: Ast, root: Int, n: Int, name: String, here: Int): Boolean {
+    for (i in n until ast.next(root)) if (ast.next(i) > here && assignedName(ast, i) == name) return true
+    var up = n
+    while (up != root) {
+        up = ast.parent(up)
+        if ((ast.kind(up) == FOR || ast.kind(up) == WHILE || ast.kind(up) == DO_WHILE) && (up until n).any { assignedName(ast, it) == name }) return true
+    }
+    return false
+}
+
 internal val assignments = KindSet(EQ, PLUSEQ, MINUSEQ, MULTEQ, DIVEQ, PERCEQ)

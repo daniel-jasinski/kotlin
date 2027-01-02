@@ -84,6 +84,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     var root = -1
+    fun declares(l: Local): Boolean = l.node in root until ast.next(root)
+
     /** What the code of a closure at [n] knows, which runs at some later time. */
     private fun inClosure(n: Int): Flow = flow.forgetNames(changedLater(n)).alive()
 
@@ -641,7 +643,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (!isVar && declared == null && value !is Cast) l.alias = key(value)?.takeIf(Flow::fixed)
         define(l)
         // A declared type hides what the initializer is, except that a variable keeps the smart cast of a value.
-        if (smart(value) && l.alias == null && (isVar || declared == null)) learnAssigned(l, value)
+        if (smart(value) && l.alias == null && (isVar || declared == null) && !(value is GetLocal && shifts(value.local))) learnAssigned(l, value)
         implies(l, value, if (isVar) declared == null && (value is GetLocal || value is GetProp) else declared == null || value !is GetLocal && value !is GetProp)
         return SetLocal(l, value, declares = true)
     }
@@ -652,7 +654,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         flow = flow.imply(l, Implied(
             value.yes?.takeIf { tells }?.since(flow).orEmpty(),
             value.no?.takeIf { tells }?.since(flow).orEmpty(),
-            if (linked && admitsNull(l.type)) nonNull(value, flow).since(flow) else emptyList(),
+            if (linked && admitsNull(l.type) && !(value is GetLocal && shifts(value.local))) nonNull(value, flow).since(flow) else emptyList(),
         ))
     }
 
@@ -666,7 +668,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun learnAssigned(l: Local, value: Expr) {
         l.never = value.type.let { !it.nullable && it.isClass("kotlin/Nothing") }
-        if (stable(l)) learnAssigned(l, l.type, value)
+        if (stable(l, read = false)) learnAssigned(l, l.type, value)
     }
 
     private fun learnAssigned(key: Any, declared: Type, value: Expr) {
@@ -1565,16 +1567,21 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     // ---- names ----
 
-    private fun stable(l: Local): Boolean = l.delegate == null && !l.shared && (!l.isVar || l.owner != null && !changes(l))
+    /** Whether a closure assigns the variable, so that no other one can stand for it. */
+    private fun shifts(l: Local): Boolean = l.raced.isNotEmpty() || l.isVar && closureUpTo(l).let { it != null && (it < 0 || l.name in changedLater(it)) }
+
+    /** Whether the variable is still what is known of it. What the code learns can count later if it does not count where it is not [read]. */
+    private fun stable(l: Local, read: Boolean = true): Boolean = l.delegate == null && !l.shared && (!l.isVar || l.owner != null && !changes(l, read))
 
     /**
      * Whether the variable can stop being what is known of it. A closure that
-     * reads it must not run after an assignment to it. Elsewhere only the
-     * closures count that are there already and assign something else.
+     * reads it must not run after an assignment to it, but for those before in
+     * the closure itself. They count like those of the closures that are there
+     * already, which must not assign something else.
      */
-    private fun changes(l: Local): Boolean {
+    private fun changes(l: Local, read: Boolean): Boolean {
         val closure = closureUpTo(l)
-        if (closure != null && l.name in (if (closure < 0) foreign else changedLater(closure))) return true
+        if (closure != null && l.name in (if (closure < 0) foreign else changedLater(closure)) && (closure < 0 || read && assignedAfter(ast, root, closure, l.name, here))) return true
         if (l.isVar && frame !== l.owner && besides(l)) return true
         return l.raced.isNotEmpty() && (racing(l) || flow.facts[l].orEmpty().any { known -> !l.raced.all { t -> infer.check { infer.sub(t, known) } } })
     }
@@ -1616,8 +1623,9 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         return if (f == null) -1 else closure
     }
 
-    fun key(e: Expr): Any? = when (e) {
-        is GetLocal -> e.local.alias ?: if (stable(e.local)) e.local else null
+    /** What the facts about the value of an expression are under. Without [read] they are still to be learned. */
+    fun key(e: Expr, read: Boolean = true): Any? = when (e) {
+        is GetLocal -> e.local.alias ?: if (stable(e.local, read)) e.local else null
         is ThisRef -> e.owner
         is GetProp -> {
             val p = e.prop
@@ -1627,8 +1635,8 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         }
         is ObjectRef -> e.symbol
         is Block -> null
-        is Cast -> if (!e.safe) key(e.value) else null
-        is NotNull -> key(e.value)
+        is Cast -> if (!e.safe) key(e.value, read) else null
+        is NotNull -> key(e.value, read)
         else -> null
     }
 
@@ -1653,7 +1661,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     }
 
     private fun selectableType(e: Expr): Type = when (e) {
-        is GetLocal -> refined(key(e), refined(e.local, e.local.type))
+        is GetLocal -> refined(key(e), refined(e.local.takeIf { stable(it) }, e.local.type))
         is GetProp -> refined(key(e), e.declared!!)
         else -> e.type
     }
@@ -1838,7 +1846,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun target(c: Any): ClassSymbol = when (c) {
         is ClassSymbol -> c.also { if (!module.visible(it, scope, file)) decline("invisible class"); if (it.optionalTargets != null) decline("annotation class that can only annotate") }
-        is AliasSymbol -> { if (!module.visible(c, scope, file)) decline("invisible alias"); (c.target as? ClassType)?.takeIf { !it.nullable }?.symbol ?: decline("alias qualifier") }
+        is AliasSymbol -> { if (!module.visible(c, scope, file)) decline("invisible alias"); checkUse(c); (c.target as? ClassType)?.takeIf { !it.nullable }?.symbol ?: decline("alias qualifier") }
         else -> decline("type parameter as a value")
     }
 
@@ -2081,8 +2089,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         if (needed.isNotEmpty()) module.checkUse(file, if (here >= 0) here else root, Needs(needed, emptyList()))
     }
 
-    private fun checkUse(c: ClassSymbol) {
-        if (c.optIn.isNotEmpty()) module.checkUse(file, if (here >= 0) here else root, Needs(emptyList(), c.optIn))
+    private fun checkUse(c: ClassSymbol) = checkMarkers(c.optIn)
+    private fun checkUse(a: AliasSymbol) = checkMarkers(a.optIn)
+    private fun checkMarkers(markers: List<String>) {
+        if (markers.isNotEmpty()) module.checkUse(file, if (here >= 0) here else root, Needs(emptyList(), markers))
     }
 
     /** The expression that is being resolved. */
@@ -2350,7 +2360,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val t = when (value) { is GetLocal -> value.local.type; is GetProp -> value.declared ?: value.type; else -> value.type }
         fun check(t: Type) { if (!t.isClass("kotlin/Nothing") && incompatible(t, target)) decline("impossible type test") }
         if (building(t)) later { check(infer.zonk(t)) } else check(t)
-        val k = key(value)
+        val k = key(value, read = false)
         var learned = flow.learn(k, target)
         if (!admitsNull(target)) learned = nonNull(value, learned)
         val other = if (target == Builtins.any && !admitsNull(value.type)) flow.learn(k, Builtins.nothing) else flow
@@ -2401,7 +2411,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val target = declared ?: completed(short!!, value).with(ast.has(ast.last(n), NULLABLE_TYPE))
         // A literal keeps its own type, so that `1 as Long` fails.
         (value.type as? LitType)?.let { convertOrDecline(value, it.default()) }
-        val k = key(value)
+        val k = key(value, read = false)
         val e = Cast(value, target, safe, if (safe) target.with(true) else target)
         if (!safe) flow = flow.learn(k, target).let { if (admitsNull(target)) it else nonNull(value, it) }
         return e
@@ -3025,6 +3035,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     /** Checks that the call may use the function and its receivers. */
     private fun allowed(fn: FunctionSymbol, a: Applied, args: List<CallArg>, types: List<Type>?) {
         checkUse(fn, a.candidate.dispatch)
+        a.candidate.alias?.let(::checkUse)
         if (file.optsInWithin) (if (here >= 0) here else root).let { n -> later { checkUse(a.vars.map { it.type } + a.candidate.owner?.args.orEmpty().map { it.type } + listOfNotNull(a.candidate.receiver?.type), n) } }
         if (fn.origin == Origin.JAVA && (fn.typeParams.isNotEmpty() || fn.params.any { it.type.classType?.args.orEmpty().isNotEmpty() }) && a.candidate.dispatch?.let { isRaw(infer.zonk(it.type)) } == true) decline("generic method of a raw type")
         existing(a.candidate.dispatch)
@@ -3479,10 +3490,10 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
 
     private fun nonNull(e: Expr, f: Flow): Flow {
         var out = f
-        key(e)?.let { out = out.learn(it, Builtins.any) }
-        if (e is GetLocal && stable(e.local)) out = out.learn(e.local, Builtins.any)
+        key(e, read = false)?.let { out = out.learn(it, Builtins.any) }
+        if (e is GetLocal && stable(e.local, read = false)) out = out.learn(e.local, Builtins.any)
         out = out.learn(e.present)
-        if (e is Cast && e.safe) key(e.value)?.let { out = out.learn(it, e.target) }
+        if (e is Cast && e.safe) key(e.value, read = false)?.let { out = out.learn(it, e.target) }
         if (e is Cast) out = nonNull(e.value, out)
         return out
     }
@@ -3507,13 +3518,13 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
         val e = nullSafeEquality(a, b, negated)?.takeIf { !identity } ?: Equals(a, b, identity, negated)
         var same = flow
         var different = flow
-        fun none(e: Expr, f: Flow): Flow = ((infer.zonk(e.type) as? FlexType)?.upper?.takeIf { admitsNull(it) }?.let { f.learn(key(e), it) } ?: f).learn(key(e), if (admitsNull(e.type)) Builtins.nothingOrNull else Builtins.nothing)
+        fun none(e: Expr, f: Flow): Flow = ((infer.zonk(e.type) as? FlexType)?.upper?.takeIf { admitsNull(it) }?.let { f.learn(key(e, read = false), it) } ?: f).learn(key(e, read = false), if (admitsNull(e.type)) Builtins.nothingOrNull else Builtins.nothing)
         if (isNull(b)) { different = nonNull(a, different); same = none(a, same) } else if (isNull(a)) { different = nonNull(b, different); same = none(b, same) }
         else {
             if (!admitsNull(q)) same = nonNull(a, same)
             if (!admitsNull(p)) same = nonNull(b, same)
             // A literal or a value that can be null says nothing about the class of the other one.
-            if ((identity || overridesNoEquals(p)) && b !is Const && !admitsNull(q)) key(a)?.let { same = same.learn(it, q) }
+            if ((identity || overridesNoEquals(p)) && b !is Const && !admitsNull(q)) key(a, read = false)?.let { same = same.learn(it, q) }
         }
         // `x?.isEmpty() == true` also says that x is not null.
         if (b is Const && b.value is Boolean) same = same.learn(a.present)
@@ -4207,6 +4218,7 @@ class BodyResolver(module: Module, file: SourceFile, start: Scope, first: Frame)
     private fun topLevel(s: CallableSymbol): Named = holder(s).let { o -> Named(s, o?.first, o?.second, null) }
 
     private fun created(found: Any?): List<Named> {
+        if (found is AliasSymbol) checkUse(found)
         var view: ClassType? = null
         val c = when (found) {
             is ClassSymbol -> found

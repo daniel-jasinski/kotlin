@@ -302,7 +302,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
     private fun settled(r: BodyResolver, frame: Frame, before: Set<Any>) {
         val touched = r.currentFlow.touched - before
         // No other property of a file depends on whether an initializer ever gives a value.
-        if (r.currentFlow.dead && frame.owner != null || touched.any { it !is PropertySymbol || !it.isVar || !it.initialized() }) decline("initializer with side effects on values")
+        if (r.currentFlow.dead && frame.owner != null || touched.any { if (it is PropertySymbol) !it.isVar || !it.initialized() else it !is Local || !r.declares(it) }) decline("initializer with side effects on values")
     }
 
     /** Resolves an initializer ahead of the constructor it is part of, or outside any class. */

@@ -9,6 +9,7 @@ compiler/direct-jvm/testData/box/annotationsFromJava.kt
 compiler/direct-jvm/testData/box/annotationsOfMissingAccessors.kt
 compiler/direct-jvm/testData/box/argumentsFromJavaSubclass.kt
 compiler/direct-jvm/testData/box/assignedInConditions.kt
+compiler/direct-jvm/testData/box/assignedInItsFunction.kt
 compiler/direct-jvm/testData/box/atomics.kt
 compiler/direct-jvm/testData/box/bareTypes.kt
 compiler/direct-jvm/testData/box/boundsAfterValues.kt
@@ -66,6 +67,7 @@ compiler/direct-jvm/testData/box/hidesLibraryClass.kt
 compiler/direct-jvm/testData/box/inferredTypeArguments.kt
 compiler/direct-jvm/testData/box/inheritedMembersBehindOptIn.kt
 compiler/direct-jvm/testData/box/inheritedOverloadsByBound.kt
+compiler/direct-jvm/testData/box/initializersWithVariables.kt
 compiler/direct-jvm/testData/box/inlineClassFromOtherFile.kt
 compiler/direct-jvm/testData/box/inlineDefaultLambdas.kt
 compiler/direct-jvm/testData/box/inlineLocalTypes.kt
@@ -92,6 +94,7 @@ compiler/direct-jvm/testData/box/literalsDecidedLate.kt
 compiler/direct-jvm/testData/box/literalsInBranches.kt
 compiler/direct-jvm/testData/box/localClassesInReifiedFunctions.kt
 compiler/direct-jvm/testData/box/longJumps.kt
+compiler/direct-jvm/testData/box/markedAliases.kt
 compiler/direct-jvm/testData/box/moduleOptIn.kt
 compiler/direct-jvm/testData/box/multifileClassAcrossModules.kt
 compiler/direct-jvm/testData/box/multiplatform/actualInTheMiddle.kt
@@ -3576,6 +3579,7 @@ compiler/testData/codegen/box/inference/tryWithAssignmentAndNothingTypedCatch.kt
 compiler/testData/codegen/box/inference/unsafeVarianceCodegen.kt
 compiler/testData/codegen/box/inference/whenAtAssignment.kt
 compiler/testData/codegen/box/inference/whenAtAssignmentWithSmartCast.kt
+compiler/testData/codegen/box/inference/whenAtAssignmentWithSmartCastInsideCapturedLambda.kt
 compiler/testData/codegen/box/initializers/correctOrder1.kt
 compiler/testData/codegen/box/initializers/correctOrder2.kt
 compiler/testData/codegen/box/initializers/correctOrder3.kt
@@ -8295,6 +8299,7 @@ compiler/testData/codegen/boxJvm/javaInterop/notNullAssertions/functionAssertion
 compiler/testData/codegen/boxJvm/javaInterop/notNullAssertions/functionWithBigArity.kt
 compiler/testData/codegen/boxJvm/javaInterop/notNullAssertions/incWithNullabilityAssertionOnExtensionReceiver.kt
 compiler/testData/codegen/boxJvm/javaInterop/notNullAssertions/incWithNullabilityAssertionOnExtensionReceiverInPrivateOperator.kt
+compiler/testData/codegen/boxJvm/javaInterop/notNullAssertions/kt18911.kt
 compiler/testData/codegen/boxJvm/javaInterop/notNullAssertions/kt24258.kt
 compiler/testData/codegen/boxJvm/javaInterop/notNullAssertions/kt24258nn.kt
 compiler/testData/codegen/boxJvm/javaInterop/notNullAssertions/localEntities.kt
@@ -9049,6 +9054,7 @@ compiler/testData/codegen/boxJvm/reflection/equality/typeParameters.kt
 compiler/testData/codegen/boxJvm/reflection/equality/typeParametersWithClearCaches.kt
 compiler/testData/codegen/boxJvm/reflection/functions/declaredVsInheritedFunctions.kt
 compiler/testData/codegen/boxJvm/reflection/functions/enumValuesValueOf.kt
+compiler/testData/codegen/boxJvm/reflection/functions/functionFromStdlib.kt
 compiler/testData/codegen/boxJvm/reflection/functions/functionReferenceErasedToKFunction.kt
 compiler/testData/codegen/boxJvm/reflection/functions/inlineClassFunctionsWithSameMangling.kt
 compiler/testData/codegen/boxJvm/reflection/functions/inlineClassMembersWithJvmInlineInCommon.kt
