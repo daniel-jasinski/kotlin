@@ -1,0 +1,7 @@
+# Valid programs that the direct compiler leaves to K2.
+
+# An annotation that the plugin does not find, or finds in another way.
+rules.local
+rules.byAlias
+# Members of an interface that both the class and a delegate implement.
+rules.delegateWithMembers

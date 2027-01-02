@@ -30,7 +30,7 @@ private const val JAVA = 17
 private const val STAGED = "direct"
 
 /** How the names of the compiler plugins start that the compiler knows. Of the second it does a part, and refuses what needs the rest. */
-private val KNOWN = listOf("kotlin-serialization", "kotlin-compose-compiler-plugin")
+private val KNOWN = listOf("kotlin-serialization", "kotlin-compose-compiler-plugin", "poko-compiler-plugin-0.23.2.jar")
 
 /** Options that builds give as two arguments. */
 private val SPLIT = setOf("-P", "-opt-in")

@@ -314,6 +314,7 @@ internal class Annotations(private val module: Module, private val resolver: (So
         fun of(to: String) = notes(carried[to].orEmpty())
         p.notes = of("property")
         p.annotated = "property" in carried
+        if (p.annotated && param != null) owner!!.poko?.annotate(p, carried.getValue("property").map { it.symbol.id })
         p.fieldNotes = of("field").filter { it.id != "kotlin/jvm/JvmField" }
         p.getterNotes = of("get")
         p.setterNotes = of("set")

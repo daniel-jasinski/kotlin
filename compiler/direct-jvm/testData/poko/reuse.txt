@@ -1,0 +1,29 @@
+// What the members of a class that has them from Poko depend on.
+== a superclass that fixes a member
+a.kt -> @dev.drewhamilton.poko.Poko class A(val n: Int) : B()
+b.kt -> open class B
+b.kt => open class B { final override fun toString() = "b" }
+== another annotation of this name (part)
+a.kt -> import dev.drewhamilton.poko.*; @Poko class A(val n: Int)
+b.kt -> class B
+b.kt => annotation class Poko
+== a class that gets the members (part)
+a.kt -> fun text(a: A) = a.toString() + a.hashCode() + (a == A(1))
+b.kt -> class A(val n: Int)
+b.kt => @dev.drewhamilton.poko.Poko class A(val n: Int)
+== a property that no longer counts (part)
+a.kt -> class B : A(1, 2) { override fun toString() = super.toString() }
+b.kt -> import dev.drewhamilton.poko.*; @Poko open class A(val n: Int, val m: Int)
+b.kt => import dev.drewhamilton.poko.*; @Poko open class A(val n: Int, @Poko.Skip val m: Int)
+== a value class in a property (part)
+a.kt -> @dev.drewhamilton.poko.Poko class A(val v: V)
+b.kt -> @JvmInline value class V(val x: Int)
+b.kt => @JvmInline value class V(val x: String)
+== an alias that turns into an array (part)
+a.kt -> import dev.drewhamilton.poko.*; @Poko class A(@Poko.ReadArrayContent val v: V)
+b.kt -> typealias V = IntArray
+b.kt => typealias V = Array<String>
+== a class around that hides the annotation
+a.kt -> import dev.drewhamilton.poko.*; class O : B() { @Poko class A(val n: Int) }
+b.kt -> open class B
+b.kt => open class B { annotation class Poko }

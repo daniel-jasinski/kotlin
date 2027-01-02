@@ -4,7 +4,7 @@ This is a standalone research compiler for a subset of Kotlin/JVM. Keep
 the standard Kotlin compiler for builds: this one rejects many valid
 programs and can accept invalid ones. It does not run compiler plugins and
 has no diagnostics or incremental compilation. It does the work of the
-plugins for kotlinx.serialization and Compose itself. "Gradle plugin"
+plugins for kotlinx.serialization, Compose and Poko itself. "Gradle plugin"
 describes how a build tries it and falls back to the standard compiler.
 
 There are two compilers here. `core` is the one under development, and
@@ -61,8 +61,8 @@ one that it does not follow:
 * `-opt-in` and `-Xfriend-paths`.
 * `-language-version` and `-api-version` with the version that the
   language has anyway.
-* `-Xplugin` for the plugins of kotlinx.serialization and Compose.
-  "Serialization" and "Compose" have more.
+* `-Xplugin` for the plugins of kotlinx.serialization, Compose and Poko.
+  "Serialization", "Compose" and "Poko" have more.
 * `-Xmulti-platform` with `-Xfragments`, `-Xfragment-sources`,
   `-Xfragment-refines` and `-Xexpect-actual-classes`, which tell the
   source sets of a multiplatform module. "Multiplatform modules" has more.
@@ -319,8 +319,8 @@ A build can use the classes where K2's would go, with these limits:
 * K2 does not inline from a newer class file, so what uses the module has
   to target the same version of Java or a later one.
 * No compiler plugin runs. The compiler declines a module with an
-  `-Xplugin` option for any but those for kotlinx.serialization and
-  Compose. The caller must not leave the option out for a module that needs a plugin: the plugin's
+  `-Xplugin` option for any but those for kotlinx.serialization,
+  Compose and Poko. The caller must not leave the option out for a module that needs a plugin: the plugin's
   work would then be missing in silence.
 * The compiler gives no warnings. K2 has some for many modules that this
   compiler accepts, and they are lost.
@@ -413,6 +413,31 @@ K2 could compile 52 of 86 open-source modules around Compose in a test
 with the plugin. 35 of them have composable code, and the compiler accepts
 33 of those, and 14 of the other 17.
 
+## Poko
+
+With `-Xplugin` and the jar of the Poko plugin, a class with `@Poko` gets
+the `equals`, `hashCode` and `toString` that the plugin gives it. Only the
+name `poko-compiler-plugin-0.23.2.jar` counts, as another release can have
+other rules. `core/Poko.kt` has the rules, and the code is that of a data
+class. The option `pokoAnnotation` names another annotation. The compiler
+declines:
+
+* what the plugin reports as an error, such as `@Poko` on a data class
+* `@Poko` on a local class or through an alias
+* `ReadArrayContent` on what is no array. With Kotlin 2.5.0 the plugin
+  fails there
+* a superclass from Java with a member such as `equals(Object)`, where the
+  plugin fails too
+* a class that is serializable, or that delegates an interface with one of
+  the three members
+
+Run `bash poko.sh` from this directory to compile the programs in
+`testData/poko` with both compilers and to compare what they print. It
+also checks that an earlier output changes nothing.
+`tests/poko/refused.txt` lists the valid programs that the compiler leaves
+to K2. The script needs the plugin and its annotations in the local Gradle
+cache, or in `POKO_PLUGIN` and `POKO_CP`.
+
 ## Gradle plugin
 
 `gradle-plugin` has a plugin that lets `core` try each Kotlin/JVM
@@ -497,8 +522,8 @@ K2 compiles without an attempt:
 * with another version of Kotlin than 2.5.0, whose rules the compiler
   follows, or when Gradle runs on Java older than 17
 * scripts and the stubs of kapt
-* a module with a compiler plugin other than those for serialization and
-  Compose, even one that finds nothing to do there. KSP is none: it generates sources in
+* a module with a compiler plugin other than those for serialization,
+  Compose and Poko, even one that finds nothing to do there. KSP is none: it generates sources in
   a task before the compilation, and K2 finds no plugin in the file that
   KSP adds to the task
 * a module of a project with the atomicfu plugin

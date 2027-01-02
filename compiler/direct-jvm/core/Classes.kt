@@ -2141,6 +2141,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
         for (n in packed(c.notes) + c.javaNotes) write(n) { d, visible -> cw.visitAnnotation(d, visible) }
         if (c.record) for (p in c.allDeclaredProperties) if (p.param != null) cw.visitRecordComponent(p.fieldName!!, raw(fieldDesc(p)), SignatureWriter(suppresses(p.notes, c)).field(p.type, false))
         if (!c.isInterface) for (f in c.constructors) if (c.value) valueConstructor(c, f) else constructor(c, f)
+        c.poko?.check()
         for (f in c.writtenFunctions) if (f.intrinsic == null) function(f) else if (f.intrinsic == SERIALIZER) serializer(c, f) else if (c.value) valueMember(c, f) else data(c, f)
         if (c.allDeclaredFunctions.any { it.defaultsApart }) composeDefaults(c)
         if (companion != null) standIns(companion)
@@ -2451,9 +2452,11 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
     // ---- data classes ----
 
     private fun data(c: SourceClass, f: FunctionSymbol) {
-        val fields = c.allDeclaredProperties.filter { it.param != null }
+        val fields = c.poko?.fields ?: c.allDeclaredProperties.filter { it.param != null }
+        // An array counts with what is in it where Poko is asked to look.
+        fun deep(p: PropertySymbol) = c.poko?.readsContent(p) == true
         fun load(g: MethodGen, p: PropertySymbol, from: Int = 0) { g.load(OBJECT, from); g.mv.visitFieldInsn(Opcodes.GETFIELD, name, p.fieldName, fieldDesc(p)) }
-        val what = f.intrinsic!!.removePrefix("data:")
+        val what = f.intrinsic!!.substringAfter(':')
         val access = access(f.visibility) or if (f.modality == Modality.OPEN) 0 else FINAL
         when {
             what.startsWith("component") -> {
@@ -2515,7 +2518,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
                 for ((i, p) in fields.withIndex()) {
                     text((if (i == 0) (c.localName ?: c.name) + "(" else ", ") + p.name + "=")
                     load(g, p)
-                    appendText(g, shown(p))
+                    if (deep(p)) { content(g, p, "ToString"); appendText(g, "Ljava/lang/String;") } else appendText(g, shown(p))
                 }
                 text(")")
                 g.virtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
@@ -2525,7 +2528,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
                 for ((i, p) in fields.withIndex()) {
                     if (i > 0) { g.int(31); g.op(Opcodes.IMUL) }
                     load(g, p)
-                    hash(g, fieldDesc(p))
+                    if (deep(p)) content(g, p, "HashCode") else hash(g, fieldDesc(p))
                     if (i > 0) g.op(Opcodes.IADD)
                 }
                 g.ret("I")
@@ -2547,7 +2550,7 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
                 for (p in fields) {
                     load(g, p)
                     load(g, p, other)
-                    unequal(g, fieldDesc(p), different)
+                    if (deep(p)) { content(g, p, "Equals"); g.mv.visitJumpInsn(Opcodes.IFEQ, different) } else unequal(g, fieldDesc(p), different)
                 }
                 g.mv.visitLabel(same)
                 g.int(1)
@@ -2557,6 +2560,13 @@ internal class ClassGen(val module: FileEmitter, val name: String, val file: Sou
                 g.ret("Z")
             }
         }
+    }
+
+    /** Does [what] with the content of the array in the property [p], as the functions `contentDeep…` of Kotlin do. */
+    private fun content(g: MethodGen, p: PropertySymbol, what: String) {
+        val d = arrayParam(raw(fieldDesc(p)))
+        val desc = when (what) { "Equals" -> "($d$d)Z"; "HashCode" -> "($d)I"; else -> "($d)Ljava/lang/String;" }
+        if (d.length == 2) g.static("java/util/Arrays", what.replaceFirstChar { it.lowercaseChar() }, desc) else g.static("kotlin/collections/ArraysKt", "contentDeep$what", desc)
     }
 
     private val annotationInstances = HashMap<ClassSymbol, String>()

@@ -34,6 +34,9 @@ class Options(internal val arguments: List<String> = emptyList()) {
     /** Whether that plugin runs before the one for kotlinx.serialization. K2 starts with the last one. */
     val composesFirst: Boolean
 
+    /** The annotation that gives a class the members of a data class, if the plugin for Poko is there. */
+    val poko: String?
+
     /** Whether a lambda gets a class of its own that knows how it looks in the source. */
     val lambdaClasses: Boolean
 
@@ -111,6 +114,8 @@ class Options(internal val arguments: List<String> = emptyList()) {
         var serialization = false
         var compose = false
         var composesFirst = false
+        var poko = false
+        var pokoAnnotation = "dev/drewhamilton/poko/Poko"
         val homes = ArrayList<String>()
         val edges = ArrayList<String>()
         val common = ArrayList<String>()
@@ -141,9 +146,16 @@ class Options(internal val arguments: List<String> = emptyList()) {
                 "-Xplugin" -> for (jar in value.split(',')) when {
                     isSerialization(jar) -> serialization = true
                     isCompose(jar) -> { compose = true; composesFirst = serialization }
+                    Path.of(jar).fileName.toString() == POKO_PLUGIN -> poko = true
                     else -> decline("option $argument")
                 }
-                "-P" -> if (value.split(',').any { it.substringBefore('=') !in composing }) decline("option $argument")
+                "-P" -> for (part in value.split(',')) if (part.startsWith("plugin:dev.drewhamilton.poko:")) when (part.substringBefore('=').substringAfterLast(':')) {
+                    "enabled" -> if (part.substringAfter('=') != "true") decline("option $argument")
+                    "pokoAnnotation" -> pokoAnnotation = part.substringAfter('=')
+                    // Only an editor asks for something else.
+                    "firIdeMode" -> Unit
+                    else -> decline("option $argument")
+                } else if (part.substringBefore('=') !in composing) decline("option $argument")
                 "-Xno-call-assertions" -> results = false
                 "-Xno-receiver-assertions" -> receivers = false
                 "-Xwarning-level" -> if (!value.endsWith(":warning") && !value.endsWith(":disabled")) decline("option $argument")
@@ -169,6 +181,7 @@ class Options(internal val arguments: List<String> = emptyList()) {
         this.serialization = serialization
         this.compose = compose
         this.composesFirst = composesFirst
+        this.poko = pokoAnnotation.takeIf { poko }
         this.lambdaClasses = lambdas
         this.samClasses = sams
         this.assertions = assertions
@@ -240,6 +253,9 @@ class Options(internal val arguments: List<String> = emptyList()) {
     companion object {
         /** Whether the [argument] only names files that are sources anyway. */
         internal fun listsSources(argument: String) = argument.startsWith("-Xfragment-sources=") || argument.startsWith("-Xcommon-sources=")
+
+        /** The release of the Poko plugin that this compiler does the same as. */
+        private const val POKO_PLUGIN = "poko-compiler-plugin-0.23.2.jar"
 
         /** Options of the Compose plugin that are about nothing but composable functions. */
         private val composing = listOf("sourceInformation", "traceMarkersEnabled", "generateFunctionKeyMetaClasses", "generateFunctionKeyMetaAnnotations", "nonSkippingGroupOptimization", "featureFlag", "targetRuntimeVersion", "suppressKotlinVersionCompatibilityCheck")

@@ -122,9 +122,12 @@ internal fun Module.published(file: SourceFile, node: Int, scope: Scope): Boolea
 
 internal const val PUBLISHED = "kotlin/PublishedApi"
 
-internal fun Module.annotationClass(file: SourceFile, a: Int, scope: Scope): ClassSymbol? {
+internal fun Module.annotationClass(file: SourceFile, a: Int, scope: Scope): ClassSymbol? = annotation(file, a, scope) as? ClassSymbol
+
+/** The class or alias that the annotation [a] names. */
+internal fun Module.annotation(file: SourceFile, a: Int, scope: Scope): Any? {
     val ast = file.ast
-    return named(file, ast.child(ast.child(ast.child(a, CONSTRUCTOR_CALLEE), TYPE_REFERENCE), USER_TYPE), scope) as? ClassSymbol
+    return named(file, ast.child(ast.child(ast.child(a, CONSTRUCTOR_CALLEE), TYPE_REFERENCE), USER_TYPE), scope)
 }
 
 /** Common annotations that need no look at their class. Another class of such a name is refused elsewhere. */

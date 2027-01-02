@@ -361,6 +361,7 @@ class SourceClass(
             }
         }
         if (data) dataMembers()
+        poko = Poko.of(this, outside)?.also(::pokoMembers)
         if (value) valueMembers()
         if (kind == ClassKind.ENUM) enumMembers()
         if (offersSerializer && isObject) serializer(this)
@@ -405,6 +406,18 @@ class SourceClass(
     }
 
     val statics = ArrayList<FunctionSymbol>()
+
+    /** What the plugin for Poko does for the class. */
+    internal var poko: Poko? = null
+        private set
+
+    private fun pokoMembers(poko: Poko) {
+        for (name in poko.missing { functionTable[it].orEmpty() }) add(when (name) {
+            "equals" -> synthetic(name, Builtins.boolean, listOf(Param("other", Builtins.anyOrNull)), "poko:equals").also { it.isOperator = true }
+            "hashCode" -> synthetic(name, Builtins.int, emptyList(), "poko:hashCode")
+            else -> synthetic(name, Builtins.string, emptyList(), "poko:toString")
+        }.also { it.isOverride = true; it.modality = Modality.OPEN; it.returnStatus = org.jetbrains.kotlin.metadata.ProtoBuf.ReturnValueStatus.UNSPECIFIED })
+    }
 
     private fun dataMembers() {
         if (!isObject) dataFields()

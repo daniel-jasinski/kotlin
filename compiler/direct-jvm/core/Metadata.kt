@@ -241,8 +241,8 @@ internal class MetadataWriter(private val emitter: FileEmitter, private val gen:
     private fun Level.function(f: FunctionSymbol, name: String, desc: String): Message {
         val result = Message()
         val local = inner(f.typeParams)
-        val kind = if (f in gen.fromDelegates) ProtoBuf.MemberKind.DELEGATION else if (f.intrinsic != null && !f.intrinsic!!.startsWith("serial:")) ProtoBuf.MemberKind.SYNTHESIZED else ProtoBuf.MemberKind.DECLARATION
-        val status = if (f.intrinsic != null && f.modality == Modality.OPEN) ProtoBuf.ReturnValueStatus.MUST_USE else status(f)
+        val kind = if (f in gen.fromDelegates) ProtoBuf.MemberKind.DELEGATION else if (f.intrinsic != null && !f.intrinsic!!.startsWith("serial:") && !f.intrinsic!!.startsWith("poko:")) ProtoBuf.MemberKind.SYNTHESIZED else ProtoBuf.MemberKind.DECLARATION
+        val status = if (f.intrinsic != null && f.modality == Modality.OPEN && f.returnStatus == null) ProtoBuf.ReturnValueStatus.MUST_USE else status(f)
         val flags = Flags.getFunctionFlags(
             notes(f).isNotEmpty(), visibility(f.visibility), modality(f.modality), kind, f.isOperator, f.isInfix, f.isInline, f.isTailrec,
             f.isExternal, f.isSuspend, false, true, false, status,

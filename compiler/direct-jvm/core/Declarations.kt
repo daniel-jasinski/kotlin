@@ -672,7 +672,7 @@ class FileBodies(private val module: Module, private val file: SourceFile) : Bod
                 for (v in r.memberTypes(r.inferredType(e))) if (v.symbol.allFunctions(n).let { all -> val whole = all.none { it.symbol === f }; all.any { g -> g.symbol.origin == Origin.JAVA && g.symbol.params.size == f.params.size && g.symbol.typeParams.size != f.typeParams.size && (whole || f.params.indices.all { f.params[it].type.classType?.symbol === g.symbol.params[it].type.classType?.symbol }) } }) decline("delegate with another generic signature")
             }
             for (k in type.symbol.ancestry.keys) for (n in k.memberNames) for (p in k.properties(n)) p.complete()
-            if (c.data && type.symbol.ancestry.keys.any { it !== Builtins.any.symbol && it.isInterface && it.memberNames.any { n -> n == "equals" || n == "hashCode" || n == "toString" } }) decline("data class with a delegate for a generated member")
+            if ((c.data || c.poko != null) && type.symbol.ancestry.keys.any { it !== Builtins.any.symbol && it.isInterface && it.memberNames.any { n -> n == "equals" || n == "hashCode" || n == "toString" } }) decline("data class with a delegate for a generated member")
             val same = (e.real as? GetLocal)?.local?.let { l -> c.allDeclaredProperties.find { it.param != null && it.param!!.local === l && it.hasField && !it.isVar } }
             if (same != null) { c.delegates.add(type to same); continue }
             val field = PropertySymbol("\$\$delegate_${c.delegates.size}")
